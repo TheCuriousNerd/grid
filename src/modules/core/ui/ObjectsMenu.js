@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
@@ -2951,7 +2952,8 @@ export class ObjectsMenu {
                 this._draggedEntityIds = entityIds;
                 row.classList.add('drag-source');
                 if (event.dataTransfer) {
-                    event.dataTransfer.effectAllowed = 'move';
+                    // Grid Editor reads a copy. Hierarchy targets still negotiate a move.
+                    event.dataTransfer.effectAllowed = entity.type === 'core:file' ? 'copyMove' : 'move';
                     event.dataTransfer.setData(
                         OBJECTS_MENU_ENTITY_DRAG_MIME,
                         JSON.stringify(entityIds)

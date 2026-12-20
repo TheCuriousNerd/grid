@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeVMCFrame } from './vmc.js';
 import { AVATAR_TRACKING_GROUPS, avatarTrackingBoneGroup } from './avatar-tracking.js';
 

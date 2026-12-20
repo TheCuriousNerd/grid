@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Pure policy for local desktop-capture selections. Electron source objects
 // (and especially their OS source ids) stay inside this registry; renderer-
 // visible summaries contain only a fresh Grid capability and bounded labels.

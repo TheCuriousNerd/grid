@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const PROVIDER_METHODS = Object.freeze([
     'validateAuthorityTransition',
     'validateCommandPermission',

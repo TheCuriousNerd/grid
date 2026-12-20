@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // A sandbox can control only one Grid-managed audio/video object selected by
 // the user and confirmed for this runtime. File bytes and transport URLs stay
 // behind core.files; opaque handles never name arbitrary entities.

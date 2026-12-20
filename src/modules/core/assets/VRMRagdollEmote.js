@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { VRMRagdollWorld } from './VRMRagdollConstraints.js';
 import { normalizeRagdollStart, RAGDOLL_HIP_OFFSET_LIMIT } from '../../../../shared/avatar-emotes.js';

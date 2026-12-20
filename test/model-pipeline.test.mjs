@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import assert from 'node:assert/strict';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
-import createSpzModule from '@adobe/spz';
+import createSpzModule from '../packages/spz/decoder.js';
 import * as spark from '@sparkjsdev/spark';
 
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
@@ -156,48 +157,32 @@ function makeMinimalGLBBlob() {
     return new Blob([buffer], { type: 'model/gltf-binary' });
 }
 
-let spzModulePromise = null;
-
-async function makeMinimalSpzBlob({
-    shDegree = 4,
-    version = CURRENT_SPZ_VERSION,
-    numPoints = 1
-} = {}) {
-    spzModulePromise ||= createSpzModule();
-    const spz = await spzModulePromise;
-    const shStride = (((shDegree + 1) ** 2) - 1) * 3;
-    const positions = new Float32Array(numPoints * 3);
-    const scales = new Float32Array(numPoints * 3);
-    const rotations = new Float32Array(numPoints * 4);
-    const alphas = new Float32Array(numPoints);
-    const colors = new Float32Array(numPoints * 3);
-    const sh = new Float32Array(numPoints * shStride);
-    for (let index = 0; index < numPoints; index++) {
-        positions.set([1 + index, 2, 3], index * 3);
-        scales.set([Math.log(0.5), 0, Math.log(2)], index * 3);
-        rotations[index * 4 + 3] = 1;
-        colors.set([0.2, -0.1, 0.3], index * 3);
-        if (shDegree >= 4) sh[index * shStride + 45] = 0.75;
-    }
-    const bytes = spz.saveSpzToBuffer({
-        numPoints,
-        shDegree,
-        antialiased: true,
-        extensions: [],
-        positions,
-        scales,
-        rotations,
-        alphas,
-        colors,
-        sh
-    }, {
-        version,
-        from: spz.CoordinateSystem.RUB,
-        sh1Bits: 5,
-        shRestBits: 4
-    });
-    return new Blob([bytes], { type: 'model/vnd.spz' });
+// Fixed samples generated with the former npm encoder. The decoder under
+// test must never produce its own compatibility fixtures.
+function makeMinimalSpzBlob({ shDegree = 4, version = CURRENT_SPZ_VERSION, numPoints = 1 } = {}) {
+    const url = new URL('./fixtures/spz/v' + version + '-sh' + shDegree + '-' + numPoints + '.spz', import.meta.url);
+    return new Blob([fs.readFileSync(url)], { type: 'model/vnd.spz' });
 }
+
+test('source-built SPZ decoder applies the Adobe coordinate extension and omits encoding', async () => {
+    const spz = await createSpzModule();
+    assert.equal(spz.LATEST_SPZ_HEADER_VERSION, CURRENT_SPZ_VERSION);
+    assert.equal(spz.SpzHasExtensionSupport(), true);
+    assert.equal(spz.saveSpzToBuffer, undefined);
+    // Add an RDF coordinate record between the v4 header and stream table.
+    const bytes = new Uint8Array(await makeMinimalSpzBlob().arrayBuffer());
+    const extended = new Uint8Array(bytes.length + 12);
+    extended.set(bytes.subarray(0, 32));
+    extended.set(bytes.subarray(32), 44);
+    extended[14] |= 2;
+    const view = new DataView(extended.buffer);
+    view.setUint32(16, 44, true);
+    view.setUint32(32, 0xadbe0003, true);
+    view.setUint32(36, 4, true);
+    view.setUint32(40, 6, true);
+    const cloud = spz.loadSpzFromBuffer(extended, { to: spz.CoordinateSystem.RUB });
+    assert.deepEqual([...cloud.positions], [1, -2, -3]);
+});
 
 function gaussianPlyBlob() {
     return new Blob([`ply

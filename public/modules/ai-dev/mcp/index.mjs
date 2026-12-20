@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Standalone stdio MCP companion: Node built-ins only, so Grid can copy this
 // out of an Electron package without exposing its server or renderer runtime.
 import fs from 'node:fs';

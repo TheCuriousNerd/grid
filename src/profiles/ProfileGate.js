@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
@@ -21,7 +22,7 @@ export class ProfileGate {
         // Display state for the corner switch. Until the user touches it the
         // switch follows whichever profile the panel is currently offering, so
         // it shows that profile's saved preference rather than a guess.
-        this._discoverable = true;
+        this._discoverable = false;
         this._discoverableTouched = false;
         this._discoverRequest = 0;
         // Machine-wide, unlike discoverability: null until the backend answers
@@ -248,7 +249,7 @@ export class ProfileGate {
 
         const label = this.document.createElement('span');
         label.className = 'profile-discover-label';
-        label.textContent = 'Discoverable';
+        label.textContent = 'Local discovery · Let nearby users find me (no internet listing)';
 
         const button = this.document.createElement('button');
         button.type = 'button';
@@ -295,7 +296,7 @@ export class ProfileGate {
             .catch(() => null)
             .then((saved) => {
                 if (token !== this._discoverRequest || this._discoverableTouched) return;
-                this._setDiscoverable(saved === null || saved === undefined ? true : saved);
+                this._setDiscoverable(saved === true);
             });
     }
 
@@ -434,7 +435,7 @@ export class ProfileGate {
         }
         this._heading(
             firstRun ? 'Create your Grid profile' : 'Make a new profile',
-            'This password encrypts the signing identity stored on this machine.'
+            'This password protects your signing identity only. Spaces, messages and files can remain readable on the server or device.'
         );
         this._renderNotice();
         // A profile that does not exist yet has nothing stored, so the switch

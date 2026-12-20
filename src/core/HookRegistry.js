@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Named extension points ("hooks") that modules can plug into without
 // patching each other. Unlike bus events (fire-and-forget notifications),
 // hooks are interception points: handlers run in priority order and can

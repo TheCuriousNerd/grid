@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /** Native, keyboard-accessible disclosure with profile-local open state. */
 export function createSettingsDisclosure(grid, key, title, { open = false } = {}) {
     const section = document.createElement('details');

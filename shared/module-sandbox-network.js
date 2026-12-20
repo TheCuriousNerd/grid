@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Pure data contracts shared by the renderer and the packaged Node transport.
 // Keep this file under shared/: renderer source files are not packaged in ASAR.
 export const SANDBOX_NETWORK_LIMITS = Object.freeze({

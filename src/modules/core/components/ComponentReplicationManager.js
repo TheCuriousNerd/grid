@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     COMPONENT_REPLICATION_PROTOCOL_VERSION,
     DEFAULT_REPLICATION_BUDGETS,

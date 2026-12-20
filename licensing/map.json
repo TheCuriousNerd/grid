@@ -1,0 +1,118 @@
+{
+  "groups": {
+    "runtime": {
+      "terms": "GPL-3.0-only plus permissions 1–3",
+      "paths": [
+        "src/**/*.js",
+        "public/modules/ai-dev/**/*.{js,mjs,json}",
+        "electron/**/*.{js,cjs}",
+        "server/**/*.js",
+        "server/core-image-trusted-keys.json",
+        "shared/**/*.js",
+        "index.html",
+        "public/broadcast-output.html",
+        "public/browser-shell.html",
+        "user_settings_default.json",
+        "packages/lazy-val/index.cjs",
+        "packages/lazy-val/package.json",
+        "package.json",
+        "package-lock.json",
+        "vite.config.js",
+        "build/entitlements.mac.plist",
+        "scripts/*.{js,cjs,mjs,py}"
+      ],
+      "except": [
+        "public/modules/ai-dev/test/**",
+        "public/modules/ai-dev/workspace/module.js",
+        "public/modules/ai-dev/workspace/references/hello-grid.js",
+        "src/modules/core/ui/icons/icons.generated.js",
+        "scripts/licensing.mjs"
+      ]
+    },
+    "support": {
+      "terms": "GPL-3.0-only",
+      "paths": [
+        "public/modules/ai-dev/test/**/*.{js,mjs,json}",
+        "test/**/*.{js,mjs,html,spz}",
+        "scripts/licensing.mjs",
+        ".github/workflows/*.yml",
+        ".gitattributes",
+        ".gitignore",
+        ".npmrc",
+        ".claude/launch.json",
+        "docs/module-registry/index.json"
+      ]
+    },
+    "playerStats": {
+      "terms": "MIT",
+      "paths": [
+        "public/modules/player-stats/**"
+      ]
+    },
+    "templates": {
+      "terms": "MIT",
+      "paths": [
+        "public/modules/hello-grid.js",
+        "public/modules/sandbox-hello.js",
+        "public/modules/sandbox-content-demo.js",
+        "public/modules/sandbox-workbench.js",
+        "public/modules/ai-dev/workspace/module.js",
+        "public/modules/ai-dev/workspace/references/hello-grid.js"
+      ]
+    },
+    "prose": {
+      "terms": "CC-BY-4.0 for original prose, MIT for original teaching snippets only",
+      "paths": [
+        "*.md",
+        ".github/ISSUE_TEMPLATE/*.yml",
+        ".github/pull_request_template.md",
+        "docs/**/*.md",
+        "public/modules/ai-dev/**/*.md",
+        "packages/spz/README.md",
+        "licensing/INTERFACES.md",
+        "licensing/DISTRIBUTION.md",
+        "licensing/README.md"
+      ],
+      "except": [
+        "CONTRIBUTING.md"
+      ]
+    },
+    "upstream": {
+      "terms": "Retain component-specific terms and notices",
+      "paths": [
+        "public/decoders/**",
+        "public/icons/grid/**",
+        "src/modules/core/ui/icons/icons.generated.js",
+        "packages/spz/decoder.js",
+        "packages/spz/LICENSES.txt",
+        "third-party/**",
+        "licensing/texts/*.txt"
+      ]
+    },
+    "brand": {
+      "terms": "GPL-3.0-only for original logo artwork. Trademark policy is separate.",
+      "paths": [
+        "logo.png"
+      ]
+    },
+    "policy": {
+      "terms": "Preserve the exact text and identity of each policy document",
+      "paths": [
+        "LICENSE.md",
+        "CONTRIBUTING.md",
+        "licensing/BRANDING.md",
+        "licensing/TERMS.md",
+        "licensing/PERMISSIONS.md",
+        "licensing/map.json",
+        "licensing/checksums.json"
+      ]
+    },
+    "screenshots": {
+      "terms": "CC-BY-4.0 for original screenshot material only. Preserve embedded third-party terms, including Tabler MIT, and separate brand rights.",
+      "paths": [
+        "output/visual-qa/icon-gallery.jpg",
+        "output/visual-qa/objects-icons.jpg"
+      ]
+    }
+  }
+}

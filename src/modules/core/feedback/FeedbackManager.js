@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
 import { openOutboundLink } from '../ui/OutboundLinks.js';
 
@@ -79,7 +80,7 @@ export class FeedbackManager {
                 mode: null,
                 standalone: true,
                 repositoryUrl: null,
-                repositoryPrivate: true,
+                repositoryPrivate: null,
                 limits: {}
             };
             return this.lastStatus;

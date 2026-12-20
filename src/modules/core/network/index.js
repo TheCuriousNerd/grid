@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { NetworkManager } from './NetworkManager.js';
 import { RoomChatManager } from './RoomChatManager.js';
 import { resolveUserTarget } from '../console/CommandUtils.js';

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { LegacyManager } from './LegacyManager.js';
 import { builtinMigrations, getLegacyModels } from './builtinMigrations.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';

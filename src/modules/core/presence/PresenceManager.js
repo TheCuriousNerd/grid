@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, sharedProfile, visible } from '../users/Privacy.js';
 import * as THREE from 'three';
 import { normalizeAvatarPhysics } from '../../../../shared/avatar-emotes.js';
 import { ACTIVE_AVATAR, avatarEntityId, isActiveAvatar } from './AvatarEditing.js';
@@ -179,6 +181,7 @@ export class PresenceManager {
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
         this._markAppearanceChanged();
+        privacy(this.grid)?.network?.refreshPrivacy?.();
         // Peers pick the change up from the next broadcast, which the dirty
         // flag turns into a full one; the local self avatar updates now.
         this.selfAvatar?.setPresence?.({
@@ -284,6 +287,12 @@ export class PresenceManager {
         // module's private emitter — otherwise a dead manager keeps
         // handling presence broadcasts and re-spawning avatars.
         this._networkHandlers = {
+            'message': msg => {
+                if (msg.data?.type !== 'presence') return;
+                const peer = this.grid.modules.get('core.network')?.api?.getPeerById?.(msg.from);
+                if (!peer?.publicKeyVerified || msg.data.payload?.publicKey !== peer.publicKey) return;
+                this._handlePresenceUpdate(msg.data.payload, msg.from);
+            },
             'broadcast': (msg) => {
                 if (msg.data?.type === 'presence') {
                     this._handlePresenceUpdate(msg.data.payload, msg.from);
@@ -345,6 +354,7 @@ export class PresenceManager {
     // visibility prefers showing a peer it cannot place; a caller deciding
     // whether to hand that peer bytes must not.
     _isColocated(presence, { requireActivity = false } = {}) {
+        if (presence?.poseHidden && !requireActivity) return false;
         const spaces = this.grid.modules.get('core.spaces');
         const local = spaces?.api?.getContext?.();
         if (!local) return !requireActivity;
@@ -492,9 +502,7 @@ export class PresenceManager {
             this._appearanceDirty = true;
         }
 
-        // Note: We always broadcast presence to connected peers.
-        // "Discoverable" only controls whether NEW peers can find us,
-        // not whether we're visible to already-connected peers.
+        // No periodic announcements from hidden sessions without a direct link.
 
         // Update position from camera
         this._updateLocalPositionFromCamera();
@@ -561,7 +569,7 @@ export class PresenceManager {
         const signature = JSON.stringify(payload);
         if (signature === this._lastMotionSignature) return;
         this._lastMotionSignature = signature;
-        network.api.broadcast({ type: 'presence', payload });
+        this._sendPresence(network, payload, false);
     }
 
     /**
@@ -583,7 +591,74 @@ export class PresenceManager {
             payload.avatarDisc = this._wireDisc(payload.avatarDisc, full);
             if (full) this._lastFullAppearanceAt = now;
         }
-        network.api.broadcast({ type: 'presence', payload });
+        this._sendPresence(network, payload, true);
+    }
+
+    // A room hint permits two visitors to find one another before either
+    // sends an activity record. It is advisory, never an authorization token.
+    // Suppress hints for unauthorized visitors to our own layers.
+    _roomHint() {
+        const c = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        if (!c) return null;
+        const room = c.type === 'plaza' ? 'plaza' : JSON.stringify([
+            c.type === 'personal' ? this.localPresence.publicKey : c.owner, c.targetLayer ?? 0
+        ]);
+        if (room !== this._hintRoom) {
+            this._hintRoom = room;
+            this._matches = new Map();
+            this._hint = null;
+            void globalThis.crypto?.subtle?.digest('SHA-256', new TextEncoder().encode(JSON.stringify([room, this.localPresence.publicKey]))).then(bytes => {
+                if (!this._destroyed && this._hintRoom === room) {
+                    this._hint = hex(bytes);
+                    this._markAppearanceChanged();
+                }
+            });
+        }
+        return this._hint;
+    }
+
+    _sendPresence(network, payload, appearance) {
+        const policy = privacy(this.grid);
+        if (!policy) {
+            // Legacy adapters without a roster can only carry broadcast frames.
+            // Never fall back to those frames while the users module reloads.
+            if (!network.api.getPeers) network.api.broadcast({ type: 'presence', payload });
+            return;
+        }
+        const p = policy.settings;
+        const hint = this._roomHint();
+        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        for (const peer of network.api.getPeers()) {
+            const key = peer.publicKey;
+            if (!peer.publicKeyVerified || !key || policy.blocked(key)) continue;
+            if (!network.manager.discoverable && !network.manager.joinedLinks.has(peer.linkId)) continue;
+            const allowed = context && (context.type !== 'personal' ||
+                this.grid.modules.get('core.permissions')?.api?.canUserVisitLayer?.(key, context.targetLayer ?? 0) === true);
+            const remote = this.remotePresences.get(key);
+            const here = allowed && hint && remote?.roomHint && this._matches.get(key) === remote.roomHint;
+            const friend = policy.friend(key);
+            const avatar = visible(p.avatar, friend);
+            const voice = this.grid.modules.get('core.voice')?.manager?.peerConnections?.has(peer.id);
+            if (!appearance && !here && !voice) continue;
+            const out = {
+                publicKey: this.localPresence.publicKey,
+                speaking: !!voice && payload.speaking === true,
+                audioLevel: voice ? payload.audioLevel || 0 : 0,
+                gaze: here && p.gaze ? payload.gaze : null
+            };
+            if (here && p.pose) Object.assign(out, {
+                position: payload.position, rotation: payload.rotation, motion: payload.motion
+            });
+            if (appearance) Object.assign(out, sharedProfile(payload, p, friend), {
+                userId: payload.userId, timestamp: payload.timestamp,
+                roomHint: allowed ? hint : null,
+                activity: here ? payload.activity : { context: 'elsewhere' },
+                avatarModel: avatar && here ? payload.avatarModel : null,
+                avatarPhysics: avatar && here ? payload.avatarPhysics : null,
+                poseHidden: !here || !p.pose
+            });
+            network.api.sendMessage(peer.id, { type: 'presence', payload: out });
+        }
     }
 
     // --- Composed discs on the wire ---
@@ -762,6 +837,12 @@ export class PresenceManager {
 
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence) return;
+        const policy = privacy(this.grid);
+        if (policy) {
+            const peer = policy.network?.getPeerById(fromPeerId);
+            if (!peer || policy.blocked(peer.publicKey)
+                || (presence.publicKey && peer.publicKey !== presence.publicKey)) return;
+        }
         if (Object.hasOwn(presence, 'avatarPhysics')) presence = { ...presence, avatarPhysics: normalizeAvatarPhysics(presence.avatarPhysics) };
         if (Object.hasOwn(presence, 'avatarModel')) presence = { ...presence, avatarModel: normalizeAvatarModel(presence.avatarModel) };
         if (Object.hasOwn(presence, 'motion')) presence = { ...presence, motion: normalizeAvatarMotion(presence.motion) };
@@ -790,7 +871,23 @@ export class PresenceManager {
         }
 
         const publicKey = presence.publicKey;
+        if (policy && policy.network?.getPeerById(fromPeerId)?.publicKey !== publicKey) return;
         const previous = this.remotePresences.get(publicKey);
+        if (Object.hasOwn(presence, 'roomHint')) {
+            this._roomHint();
+            const room = this._hintRoom;
+            const hint = presence.roomHint;
+            if (!hint || hint !== previous?.roomHint) this._matches?.delete(publicKey);
+            if (room && hint && this._matches?.get(publicKey) !== hint) {
+                void globalThis.crypto?.subtle?.digest('SHA-256',
+                    new TextEncoder().encode(JSON.stringify([room, publicKey]))).then(bytes => {
+                    if (this._destroyed || this._hintRoom !== room || hex(bytes) !== hint ||
+                        this.remotePresences.get(publicKey)?.roomHint !== hint) return;
+                    this._matches.set(publicKey, hint);
+                    this._markAppearanceChanged();
+                });
+            }
+        }
         if (Object.hasOwn(presence, 'avatarNameLabel')) {
             presence = { ...presence, avatarNameLabel: normalizeAvatarNameLabel(presence.avatarNameLabel) };
         }
@@ -846,7 +943,10 @@ export class PresenceManager {
             lastUpdate: Date.now()
         });
 
-        if (isNew) {
+        if (presence.poseHidden) {
+            this._despawnAvatar(publicKey);
+            this._emit(isNew ? 'user-enter' : 'presence-update', presence);
+        } else if (isNew || previous?.poseHidden) {
             // Spawn avatar for new user
             this._spawnAvatar(presence);
             this._emit('user-enter', presence);
@@ -916,6 +1016,7 @@ export class PresenceManager {
     }
 
     _removeRemotePresence(publicKey) {
+        this._matches?.delete(publicKey);
         if (!publicKey) return;
 
         const presence = this.remotePresences.get(publicKey);
@@ -1292,4 +1393,8 @@ export class PresenceManager {
         this._peerByShortKey?.clear();
         this.eventListeners.clear();
     }
+}
+
+function hex(bytes) {
+    return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 }

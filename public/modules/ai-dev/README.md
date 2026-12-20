@@ -55,7 +55,8 @@ global spawn setting. The module row also offers **Summon avatar here**.
 Visitors can right-click a capsule or VRM to see its AI Dev origin, owner, and
 **About this avatar**, without installing AI Dev. Private conversations and
 workspaces remain owner-only. The launcher supports dragging, corner
-snapping, grouping, and hiding; recover it through AI Dev settings or **Widgets**.
+snapping, grouping and hiding. Restore it through AI Dev settings or
+**Cyberdeck → Settings → UI → Buttons**.
 Right-click your spawned avatar and choose **Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
 shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 

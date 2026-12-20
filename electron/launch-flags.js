@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Command-line flags that decide how a Grid window starts up. They are
 // forwarded to the renderer as boot parameters (see src/core/launchOptions.js)
 // because the profile gate owns both decisions: entering a guest is a profile

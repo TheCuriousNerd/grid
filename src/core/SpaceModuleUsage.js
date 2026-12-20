@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const scopeKey = (space) => JSON.stringify([space?.owner || null, Number(space?.layerId)]);
 
 /** Temporary space activation, separate from the profile's personal enable choice. */

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
 import { componentRevision } from '../components/ComponentTransaction.js';

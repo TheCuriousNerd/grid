@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const REQUIRED_VRM_HUMAN_BONES = [
     'hips', 'spine', 'head',
     'leftUpperLeg', 'leftLowerLeg', 'leftFoot',

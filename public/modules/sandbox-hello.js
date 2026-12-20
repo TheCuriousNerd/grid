@@ -1,4 +1,5 @@
 // grid-runtime: {"mode":"sandbox-v1","id":"ext.sandbox-hello","permissions":["ui.text"]}
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Install: mod install /modules/sandbox-hello.js
 // This source never runs in Grid's renderer. The first-line JSON is the
 // pre-execution declaration; legacy exported manifests remain unrestricted.

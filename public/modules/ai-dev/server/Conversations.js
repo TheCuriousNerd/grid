@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { forkMessageVersion, savedVersions } from './MessageVersions.js';
 import { createChatHistory, projectTranscriptEvents } from '../index.js';
 import { threadSummary, MAX_TRACKED_THREADS, conversationFields as fields } from './SubAgents.js';

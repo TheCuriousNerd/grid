@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { AVATAR_LIMITS_SETTING, AVATAR_LIMIT_DEFAULTS, AVATAR_LIMIT_MAX,
     AVATAR_QUALITY_PRESETS, avatarQualityPreset, normalizeAvatarLimits } from '../../../../shared/avatar-limits.js';
 

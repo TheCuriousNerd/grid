@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Ordinary hidden windows keep presence/sync alive at 10 Hz. A live broadcast
 // needs simulation and render updates at its requested cadence even when the
 // editor is minimized. An immersive frame driver still owns its own timing.

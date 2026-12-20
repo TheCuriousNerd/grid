@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { pdfSource, pdfFallbackBlob } from '../files/pdfSource.js';
 import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
@@ -3250,6 +3252,10 @@ export class WorldInteractions {
                 action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'world', entityId: entity.id })
             });
             const isLocal = entity.data?.state === 'local';
+            if (isLocal && this.grid.modules.get('core.ui')?.api?.openGridEditor) items.push({
+                label: 'Open in Grid Editor', icon: 'grid:code',
+                action: () => this.grid.modules.get('core.ui')?.api?.openGridEditor?.({ entityId: entity.id })
+            });
             const canPreview = getFileDoubleClickActions(entity).includes('viewer');
             if (isLocal && entity.isMediaFile?.()) {
                 const playing = entity.isMediaPlaying?.();
@@ -7851,7 +7857,9 @@ export class WorldInteractions {
             }
         };
         let moduleReloadHandler = null;
+        let pdfLifetime;
         const clearViewerBindings = () => {
+            pdfLifetime?.abort();
             clearTransferListeners();
             if (moduleReloadHandler) {
                 this.grid.modules.off('module:reloaded', moduleReloadHandler);
@@ -7976,7 +7984,9 @@ export class WorldInteractions {
                 scroller.appendChild(note);
                 content.appendChild(scroller);
                 const source = directUrl || localBlob;
-                this._renderPdfPages(source, scroller, note, currentData.hash || entityId).catch((e) => {
+                pdfLifetime?.abort();
+                pdfLifetime = new AbortController();
+                this._renderPdfPages(source, scroller, note, currentData.hash || entityId, pdfLifetime.signal).catch((e) => {
                     note.textContent = `Could not render PDF: ${e.message}`;
                 });
             } else if (currentMime.startsWith('image/')) {
@@ -8083,6 +8093,7 @@ export class WorldInteractions {
                     // Rendered Markdown is inert until this runs: links carry no
                     // href and remote images have not been fetched.
                     hydrateMarkdownView(rendered, {
+                        grid: this.grid,
                         openUrl: (url) => void this._openMarkdownLink(url)
                     });
                     content.append(style, rendered);
@@ -8137,7 +8148,23 @@ export class WorldInteractions {
         return parseModelAsset(blob, {
             name: data?.name,
             mimeType: data?.mimeType
-        });
+        }, this.grid);
+    }
+
+    async mountEditorPreview(content, file, signal) {
+        if (file.kind === 'pdf') {
+            const pages = document.createElement('div');
+            pages.style.cssText = 'overflow:auto;flex:1;min-height:0;padding:12px;';
+            const note = document.createElement('div');
+            note.textContent = 'Rendering PDF…';
+            pages.appendChild(note);
+            content.replaceChildren(pages);
+            await this._renderPdfPages(file.blob, pages, note);
+            return;
+        }
+        const cleanup = await this._mountModelViewer(content, this._makeLocalModelViewerEntity(file), file.blob);
+        if (signal.aborted) cleanup();
+        else signal.addEventListener('abort', cleanup, { once: true });
     }
 
     async _mountModelViewer(content, entity, blob) {
@@ -8371,6 +8398,7 @@ export class WorldInteractions {
             frame = requestAnimationFrame(animate);
         };
         frame = requestAnimationFrame(animate);
+        return cleanup;
     }
 
     _disposeModelViewerObject(model) {
@@ -8382,7 +8410,7 @@ export class WorldInteractions {
     // Rendered pages are cached per content hash: in the packaged app
     // pdf.js runs on the main thread (file:// can't spawn workers), so
     // re-parsing the document on every open is what made reopening slow.
-    async _renderPdfPages(source, scroller, note, cacheKey = null) {
+    async _renderPdfPages(source, scroller, note, cacheKey = null, desktopSignal = null) {
         if (!this._pdfRenderCache) this._pdfRenderCache = new Map();
         const cached = cacheKey ? this._pdfRenderCache.get(cacheKey) : null;
         if (cached) {
@@ -8395,7 +8423,7 @@ export class WorldInteractions {
             } else {
                 note.remove();
             }
-            this._shrinkViewerToContent(scroller);
+            if (desktopSignal) this._shrinkViewerToContent(scroller);
             return;
         }
 
@@ -8422,9 +8450,7 @@ export class WorldInteractions {
             });
             doc = await Promise.race([
                 (async () => {
-                    // Legacy build on purpose: the modern build needs newer
-                    // JS (e.g. Promise.try, Chrome 128+) than the Electron
-                    // runtime ships (Chromium 120), where it dies mid-start.
+                    // The legacy build also supports older hosted browsers.
                     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
                     if (window.location.protocol === 'file:') {
                         // Packaged Electron app (file://): real Workers can't
@@ -8447,9 +8473,7 @@ export class WorldInteractions {
                     const assetBase = import.meta.env.DEV
                         ? '/node_modules/pdfjs-dist/'
                         : new URL('pdfjs/', document.baseURI).href;
-                    const input = typeof source === 'string'
-                        ? { url: source, disableAutoFetch: true, rangeChunkSize: 256 * 1024 }
-                        : { data: await source.arrayBuffer() };
+                    const input = await pdfSource(source);
                     task = pdfjs.getDocument({
                         ...input,
                         cMapUrl: `${assetBase}cmaps/`,
@@ -8476,10 +8500,13 @@ export class WorldInteractions {
             // dependency was installed, worker blocked): fall back to the
             // browser's built-in viewer. It works on the desktop; it only
             // blanks out when the window is placed into 3D.
-            console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', e);
             setupAbandoned = true;
             await destroySetupTask();
-            this._renderPdfFallback(source, scroller);
+            if (!desktopSignal) throw e;
+            if (desktopSignal.aborted) return;
+            console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', e);
+            const blob = await pdfFallbackBlob(source, desktopSignal);
+            if (!desktopSignal.aborted) this._renderPdfFallback(blob, scroller, desktopSignal);
             return;
         } finally {
             clearTimeout(watchdogId);
@@ -8541,7 +8568,7 @@ export class WorldInteractions {
             let truncatedText = null;
             if (doc.numPages > canvases.length) {
                 truncatedText =
-                    `Showing first ${canvases.length} of ${doc.numPages} pages — use Open External for the full document`;
+                    `Showing first ${canvases.length} of ${doc.numPages} pages — ${desktopSignal ? 'use Open External' : 'download'} for the full document`;
                 note.textContent = truncatedText;
                 note.style.padding = '4px';
             } else {
@@ -8560,7 +8587,7 @@ export class WorldInteractions {
                     this._pdfRenderCache.delete(this._pdfRenderCache.keys().next().value);
                 }
             }
-            this._shrinkViewerToContent(scroller);
+            if (desktopSignal) this._shrinkViewerToContent(scroller);
         } catch (error) {
             await destroyTask();
             throw error;
@@ -8601,12 +8628,15 @@ export class WorldInteractions {
     // Browser-plugin PDF viewer, used only when pdf.js can't run. Fully
     // functional on the desktop; the plugin can't draw inside CSS 3D
     // transforms, so it blanks out if the window is placed into the world.
-    _renderPdfFallback(source, scroller) {
+    _renderPdfFallback(blob, scroller, signal) {
         scroller.replaceChildren();
         scroller.style.overflow = 'hidden'; // the plugin scrolls itself
 
         const frame = document.createElement('iframe');
-        frame.src = typeof source === 'string' ? source : URL.createObjectURL(source);
+        const url = URL.createObjectURL(blob);
+        signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true });
+        frame.src = url;
+        frame.title = 'Basic PDF view';
         frame.style.cssText =
             'flex:1;width:100%;min-height:0;border:none;background:#fff;border-radius:4px;';
         scroller.appendChild(frame);
@@ -8903,6 +8933,10 @@ export class WorldInteractions {
             member.originalRotation = member.entity.rotation.clone();
         }
         drag.active = true;
+        // Keep release events in this document when crossing an editor iframe.
+        if (drag.members.some(member => member.entity.type === 'core:file')) {
+            globalThis.document?.body?.classList?.add('grid-carrying-file');
+        }
     }
 
     // Fires the media-controls toggle on mouseup if the press stayed put
@@ -9136,6 +9170,7 @@ export class WorldInteractions {
     }
 
     _endDragMode() {
+        globalThis.document?.body?.classList?.remove('grid-carrying-file');
         this.dragState = null;
         this._clearDropTargetHighlight();
         this._domDropHover?.classList.remove('grid-entity-drop-hover');

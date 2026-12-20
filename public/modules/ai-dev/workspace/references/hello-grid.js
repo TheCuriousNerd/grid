@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /** Self-contained starter. Change manifest.id and COMMAND for a new project. */
 
 export const manifest = {

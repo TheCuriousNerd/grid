@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { createEmptyHelperComponentDefinition } from '../src/modules/core/components/builtins/EmptyHelperComponent.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';

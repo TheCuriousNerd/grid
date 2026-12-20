@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
 import { setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';

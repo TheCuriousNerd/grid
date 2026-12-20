@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * The device's sound preferences: what you hear, and how you talk.
  *

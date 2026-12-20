@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { sampleCloudTransmission } from './skyClouds.js';
 import { solarEclipseCoverage, resolveMoonlight } from './skyEclipses.js';
 import { createSharedPlaybackReplication, createSharedPlaybackState, validateSharedPlaybackState,

@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy } from '../users/Privacy.js';
 import { Marked } from 'marked';
 
 const MARKDOWN_EXTENSIONS = /\.(?:md|markdown|mdown|mkd|mkdn)$/i;
@@ -118,7 +120,7 @@ export function renderMarkdown(source) {
 // (the caller routes them through Grid's managed browser) and blocked remote
 // images load only on the click that asks for them. Rendered output is inert
 // until this runs, so a viewer that never calls it simply has dead links.
-export function hydrateMarkdownView(root, { openUrl } = {}) {
+export function hydrateMarkdownView(root, { openUrl, grid } = {}) {
     if (typeof root?.querySelectorAll !== 'function') return;
     const doc = root.ownerDocument || globalThis.document;
 
@@ -142,14 +144,19 @@ export function hydrateMarkdownView(root, { openUrl } = {}) {
         });
     }
 
-    for (const placeholder of root.querySelectorAll('.file-markdown-remote-image')) {
+    const placeholders = [...root.querySelectorAll('.file-markdown-remote-image')];
+    for (const placeholder of placeholders) {
         const src = placeholder.getAttribute?.('data-markdown-image');
         if (!src) continue;
-        placeholder.addEventListener('click', (event) => {
+        placeholder.addEventListener('click', async (event) => {
             event?.preventDefault?.();
+            const policy = privacy(grid);
+            if (policy && !await policy.allowScreen(null, src,
+                placeholders.map(item => item.getAttribute('data-markdown-image')))) return;
             const image = doc?.createElement?.('img');
             if (!image) return;
             image.alt = placeholder.getAttribute?.('data-markdown-alt') || '';
+            image.referrerPolicy = 'no-referrer';
             image.src = src;
             if (typeof placeholder.replaceWith === 'function') placeholder.replaceWith(image);
             else placeholder.parentNode?.replaceChild?.(image, placeholder);

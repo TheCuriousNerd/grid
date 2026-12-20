@@ -1,0 +1,56 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+// Release authority is part of the installed shell, never the update feed.
+export const releaseKeys = Object.freeze({
+    'grid-zero-release-2026-01': Object.freeze({
+        ed25519: `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAYoK9HUWjztqK0Nr9YaFPPAy13xkgktgyjxVmqtvQwB4=
+-----END PUBLIC KEY-----
+`,
+        mlDsa65: `-----BEGIN PUBLIC KEY-----
+MIIHsjALBglghkgBZQMEAxIDggehADSaFrtnYC0NWzXCk0ifWR6vwIBMKRnfC7kW
+e48Faq71aCYDO44biW1sEXxw7zPWCQx9IuK9RuAXS7iARRCpVSbzEUUBQNfwLVjs
+59YkoE5VOOTenoRjsZcLnRuTQ3Cr8CKw6K4INnZ4t4wwzhWXjlvholCsEogRL6kh
+C+7uzMSINNq83Z52hNPki/CPcPjpR4o4V/kgex7zk8oGqF/U9hAvLZjR6wgN4J+b
+W3JeYqoyw/ArIeioXsL5a5DxitnZTshs/Jfjbs6DZUgJhbclGjnJYXzIMpKplfkH
+dwierdaJqcNjGIdvGoqEJgiaD5w3BW4nBEgzi1FEC9pqlccPCh/cGxrMO2Quf8Me
+sOEc6B3RKHpjvb3ZUMXB30D/N5rc5lrFknweyq/wg1h5M1gOoZ0zf9sperqppMZZ
+f3bYq2teLWHBnjcehlnEM4uyY9IOvAoYwrgAHEXFwfThw9HDP2dBQ/jLSo3hnw95
+9IYGFPv9LtCDawkEkQL/1Ha7qMLAzjd+5AHUkDX8OmBKtanjzlSUeMt6iitJhsBa
+Z5khYoWai3VAf5uW7JXUJSPlbWTmUh7f9GlTln/crKJeAfb7ssSxkTZ0avTfCy+X
+jG727io1IlnG+wsgHlDrqDfgdmbOKpozcx/O3hXbtf70EIQcLPuv0EzAhrJaN5H2
+W6GKTrIrvvBpgQGMzuETp/rDGHckDI+50JVkAD0CcSD21j/Su9O7GKnPt1jpuVod
+NPPvFnQvC8dJYPis1odHh8hcmqd7AkLN0eQlo/vGYAF/BHxe5JXuM22L2csDgY1p
+QmOo3hW1i+dfSm76LxUFn8pzMDMQgAUJKxfoBxJCd/2y+oKeDTmbnycV/+ylGF4p
+fMm0XpdoTs4qG78cfxHNeO3vpedEmuNYorIjloziUAgDUmv1cP6jkVAW5cK0AbEa
+PRzhECFO7nFlBahDFCZ4lxahTCb/IEi2ERk7isjE1Vr0seNp7ZBbRz6/AhtDMCx8
+EIKiqsi4CaJ9AtA8dLzxOTB6105iqFrjgFcY3082r9t8Om1veu4Qt+iEO4MwM61G
+3ySP7Dxh+3Kncg8KrPXYHCXhaMVxRgC7znDTquRQXWc9tBGLku3Egm/RihTcZZSs
+b+PTqQhIBdjKu9F05XkjIhHbNUdQjiJ3yDzCp+J0aXjUGcaOPJug4AVNXfITr2FG
+dFUP5SiyAAZ2tmMZBzdDkzBm4YRIV+Mwhj21ApsJd7Aeq9yhlgZzPAP9jZpW+HSV
+Z9nUv5Ojcs8u0KjlZqXHNz2nR9J8R7Ke6w1sl/awi5uPQyjZ6Buc/QTej43JUubU
+Yh6P1u0DhBxVhrQA/JwQaznSwDrEYnq/LzfbkljUG9ePscnR8k83OlBU8MJvrv9C
+WA3vnHQ9/abqTy89URhOGVm8tr/dUePPdnFOX9WYknbv42fKVFBdoA5nYhr/K3US
+AgTOY9G1aQpSzUDJ0V81Ps8Wmjo7MepJE6foJkdAK1sT6Crv/hJFFjvYP/HmMwLo
+CgtY75z6hgSphZcQuwcrLQzRuAXo4CXPoU5XhenO82xRjoDa6kpsF5K92PjNTkde
+WdlgzoVyAcnK8XJimPDi8I1oOarL+CL7C+gFHe/oUOVC5FvTqzlrkLJfRdeFUNxX
+EsFQnozQdD+Sx717IBq6zFmCMQBlhIGy5+7R9oG7gja/Ha8eo0+OZlCnY5d24QPF
+2OSXU6vDFrobzf+Vauaw1FEndrbNyFXFPW21MgWvg/PldrZ0Z6zD0FUfO18h9A92
+1jTFNmhlANfOGkt5ZFkGz2XJAFQZZKU/IGidEvYJHFvLh/KZni5muw41ZLeZgRad
+kdDWO+Z4/aUGh+iWjEQOwXho4wjiEtjZ+t8GGGi/NmYHuAamJU56OTTL26uZrzwG
+qMedAc4xwum6e0jeQEq/lsDyh2G6UbGwOR76coBa9xd1O/DaC/cXq3E/F/Hh2v46
+u0Q/WxkdgSEOJkL6zaSd8t3IjV5zXd1IW1mBj7Zsh3EYY8aBn7+mv3b666IG0kxy
+mZDGc9Fm25RnNOJHgmysr5dge/uKKAobx5MYn3ILrCPDhLqMJTKtln9eyc4gangp
+BK+Of7z4qJEzQp1WV5A3xg2epSanMqt9GqBlJs3nkQXVNYFXo/3KuKRu8MdIBXgJ
+EoBLX299W6zyGNIsnn3ILiflOrBJ49EI0EpU9KXZYmfERqswKyslpDhglZDTr5Mj
+o6b7YZcKEoz/klrGIV1FBiS7CEf3r42CbJdw69O+kDumjV27122YNtWGxP/GJJq5
+F5Hi5KFl3fNIWjuguDNurqKWvJjrze2q81SD89vT5gBNbz6aeJvxmpDyzmbOVBl3
+Ig2PHWlcH+R9u0RXI7GXddPCkESM43ZjNiVmiolrCAg3fmNX3VSdpuwk4kuiAQYC
+2jF8kNr3wbIht9dCt4VE12sk75Orlx7zWs6AKCufqLNyWFAF6wF7djekUHIrqc0z
+l/cUIkBj0IO2r9h3Zgf8La+lUmorSurmmUL15wSCBEuL+bipomC+R5krfuQE80KX
+ZkYNgQny0zi08IvndIDBMNMAzds+mRBEoY7Xq95lkeaZ1Yo98oxWOifoLzwDuKTZ
+5DAJVR4a
+-----END PUBLIC KEY-----
+`
+    })
+});
+export const activeReleaseKey = 'grid-zero-release-2026-01';

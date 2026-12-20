@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Deterministic workloads, warmed CPU timings. This measures PhysicsWorld.step,
 // not rendering, component traversal, or an adaptive reduction in solver quality.
 import { performance } from 'node:perf_hooks';

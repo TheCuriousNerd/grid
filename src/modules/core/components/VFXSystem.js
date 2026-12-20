@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const VFX_LIMITS = Object.freeze({
     maxEmitters: 16,
     maxModulesPerEmitter: 32,

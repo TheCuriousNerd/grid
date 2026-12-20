@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const FPS_WIDGET_KIND = 'core.ui:fps';
 export const FPS_WIDGET_ID = 'core.ui:fps';
 

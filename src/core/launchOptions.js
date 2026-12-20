@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Boot parameters the renderer reads once, before the profile gate opens.
 // Electron maps its own CLI flags onto this query string (electron/main.js) so
 // a desktop launcher and a browser URL express the same thing: `--guest

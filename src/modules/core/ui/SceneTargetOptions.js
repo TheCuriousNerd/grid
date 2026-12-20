@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { resolveMimeType } from '../files/FileTypeSupport.js';
 import { createFileDataView } from '../ui/FileDataView.js';
 import {

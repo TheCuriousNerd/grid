@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { splitSerializedColor } from './color.js';
 import {
     AVATAR_DISC_DESIGN_VERSION,

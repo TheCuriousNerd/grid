@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const SHARED_PLAYBACK_STATE_VERSION = 1;
 
 const MAX_PLAYBACK_SECONDS = 365 * 24 * 60 * 60;

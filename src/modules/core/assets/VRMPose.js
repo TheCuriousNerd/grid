@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 
 // Authored rotations use VRM1's +Z-facing normalized T-pose. VRM0 retains

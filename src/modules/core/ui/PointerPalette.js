@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { DEFAULT_FLATLAND_MODEL_VIEW } from '../../../core/FlatlandPresentation.js';
 import { inkButton } from './InkPicker.js';
 import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';

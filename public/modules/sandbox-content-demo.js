@@ -1,4 +1,5 @@
 // grid-runtime: {"mode":"sandbox-v1","id":"ext.sandbox-content-demo","permissions":["ui.text","ui.controls","files.read","media.playback"]}
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 let api, panel = null, file = null, media = null;
 let status = "Choose a Grid text file, or select a Grid audio/video object in the world.";
 const allowed = name => api.permissions.has(name);

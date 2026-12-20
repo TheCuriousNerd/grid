@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * HelpContent - built-in page catalog for the Help window (H key).
  *
@@ -6,6 +7,8 @@
  * order, keywords, and related page ids for the manual index and search.
  */
 
+import { sha256 } from 'hash-wasm';
+import notices from './noticeData.js';
 import { buildConsoleCommandsPage } from './ConsoleCommandsHelp.js';
 
 import { createGridIcon } from './icons/GridIcon.js';
@@ -14,6 +17,79 @@ import {
     GRID_ICON_SOURCES,
     listGridIconGroups
 } from './icons/IconManifest.js';
+
+// A separately updated core can run on a host with older PDF assets.
+// Check the response before saving, including on hosts with an HTML fallback.
+function fontSourceButton(source, signal) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Download font source';
+    button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+            const path = import.meta.env?.DEV ? source.devPath : source.path;
+            const response = await fetch(new URL(path, document.baseURI), { signal });
+            if (!response.ok) throw new Error('Missing source');
+            const bytes = await response.arrayBuffer();
+            const digest = await sha256(new Uint8Array(bytes));
+            if (digest !== source.sha256) throw new Error('Source mismatch');
+            if (signal?.aborted) return;
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/gzip' }));
+            link.download = source.name;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            button.textContent = 'Download font source';
+        } catch {
+            if (!signal?.aborted) button.textContent = 'Could not verify font source. Retry';
+        } finally {
+            button.disabled = false;
+        }
+    }, { signal });
+    return button;
+}
+
+function buildNoticesPage(_grid, { signal } = {}) {
+    const page = document.createElement('div');
+    const intro = document.createElement('p');
+    intro.textContent = notices[0]?.body || 'Use the Vite or packaged build to read notices.';
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Filter by package or licence text';
+    search.setAttribute('aria-label', 'Filter third-party notices');
+    search.className = 'help-notices-filter';
+    const count = document.createElement('p');
+    count.setAttribute('role', 'status');
+    page.append(intro, search, count);
+
+    const entries = notices.slice(1).map(({ title, body, source }) => {
+        const row = document.createElement('details');
+        row.className = 'help-notice';
+        const label = document.createElement('summary');
+        label.textContent = title;
+        const text = document.createElement('pre');
+        text.textContent = body;
+        row.appendChild(label);
+        if (source && /^https?:$/.test(globalThis.location?.protocol)) {
+            row.appendChild(fontSourceButton(source, signal));
+        }
+        row.appendChild(text);
+        page.appendChild(row);
+        return { row, value: (title + ' ' + body).toLowerCase() };
+    });
+    const filter = () => {
+        const query = search.value.trim().toLowerCase();
+        let matches = 0;
+        for (const { row, value } of entries) {
+            row.hidden = !value.includes(query);
+            if (!row.hidden) matches++;
+        }
+        count.textContent = matches + ' of ' + entries.length + ' notices';
+    };
+    search.addEventListener('input', filter, { signal });
+    filter();
+    return page;
+}
 
 export function formatKeyName(keyCode) {
     const keyMap = {
@@ -721,8 +797,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Data</strong> — review transfer/storage usage, set automatic
                     download/cache rules, and configure large-file storage.</li>
                 <li><strong>System</strong> — keep this install healthy: check for and apply Grid
-                    updates (git commits or GitHub releases, including the stored read-only GitHub
-                    token a private repository needs), and detect or migrate legacy data formats.</li>
+                    updates (git commits or GitHub releases, with optional private feed credentials), and detect or migrate legacy data formats.</li>
             </ul>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
@@ -1287,7 +1362,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
             <h3>Discoverability starts at the picker</h3>
-            <p>The <strong>Discoverable</strong> switch in the corner of the picker decides whether the profile
+            <p>New profiles start hidden. The <strong>Local discovery</strong> switch in the picker decides whether the profile
             you are about to open is announced to the local network the moment it connects. It shows what that
             profile saved last time, so a session you hid stays hidden the next time you launch, and the Network
             panel (<kbd>N</kbd>) changes the same setting once you are inside.</p>
@@ -1324,6 +1399,10 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['share', 'sharing', 'access', 'permission', 'privacy', 'layer', 'viewer', 'editor',
             'admin', 'blocked', 'friends', 'public', 'private', 'owner', 'confidentiality', 'file bytes'],
         html: `
+            <h3>Cyberdeck → Privacy</h3>
+            <p>Choose Private, Balanced or Social. Change individual settings for your profile, voice calls,
+            messages, gaze, movement, external content and file uploads. Local discovery starts off.
+            Direct server connections are separate. Do Not Disturb silences notifications while you work.</p>
             <h3>Layer access</h3>
             <p>Each personal layer has a default entry policy: <strong>Private</strong>,
             <strong>Friends</strong>, or <strong>Public</strong>. Explicit rules for a public identity can grant
@@ -1383,8 +1462,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Events</strong> — the network event log, filterable by group and free text.</li>
             </ul>
             <p><strong>Copy report</strong> puts a plain-text summary on the clipboard and
-            <strong>Export JSON</strong> writes the whole snapshot — metrics, samples, peers, and events — to a
-            file worth attaching to a bug report.</p>
+            <strong>Export JSON</strong> saves redacted measurements. Review before sharing.
+            <strong>Full report</strong> includes private network details and requires confirmation.</p>
             <h3>Discoverability is not offline mode</h3>
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
@@ -1409,13 +1488,15 @@ const BUILT_IN_HELP_PAGES = [
             path: Grid connects over TLS only, and both servers sign a challenge proving which machine is on
             the other end before anything joins the mesh.</p>
             <p>What you see next depends on who owns that server. A server whose owner is in your friends list
-            connects straight away as <strong>Verified server owned by …</strong>. One this Grid installation
+            appears as <strong>Verified server owned by …</strong> and asks before first connection. One this Grid installation
             trusted before is <strong>Previously trusted</strong>. Anything else shows its fingerprint and waits
             for you to confirm it. A fingerprint-bound one-time <code>grid://connect?…</code> invite is already
             explicit consent, so it connects and saves automatically after the remote identity matches. Saved
             server trust and callback permission are machine-wide across local profiles. If a saved server changes
             owner, Grid stops and asks you to revoke the saved trust first rather than quietly connecting to
             someone new at a name you trusted.</p>
+            <p>Use <strong>Join</strong> in Server connections to share your profile over a direct link.
+            Public TLS links require this step for each session. Use Leave to stop sharing on that link.</p>
             <p>Reaching a verified server does not give it or its owner access to your private layers, files,
             or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
             <h3>Local server administration</h3>
@@ -1713,12 +1794,52 @@ const BUILT_IN_HELP_PAGES = [
         build: buildIconsPage
     },
     {
+        id: 'grid-editor',
+        icon: 'grid:code',
+        title: 'Grid Editor',
+        blurb: 'Edit local drafts and preview media, PDFs and models in tabs.',
+        keywords: ['monaco', 'typescript', 'javascript', 'editor', 'code', 'draft'],
+        html: `
+            <h3>Open the editor</h3>
+            <p>Press Escape and choose <strong>Open Grid Editor</strong>, expand the Cyberdeck
+            launcher group, or type <code>editor</code> in the console. The editor stays on your desktop.</p>
+            <h3>Files and tabs</h3>
+            <p>Drag files from your desktop, the world, Inventory, Local Files or the Objects list
+            into the editor. Each opens in its own tab. Originals stay where they are.</p>
+            <p>Select multiple files with <strong>Open file</strong> or right-click a local file in a space
+            or Inventory and choose <strong>Open in Grid Editor</strong>. Switch tabs to compare files.
+            Images, videos, audio, PDFs and 3D models open as temporary previews. Drag a model to rotate
+            it and scroll to zoom. If a preview fails, you can still download the original.</p>
+            <p>Close a tab with × to keep its draft in the sidebar. <strong>Delete draft…</strong> asks
+            before deleting the profile copy. Original files and Inventory copies stay intact.</p>
+            <h3>Work with drafts</h3>
+            <p>Choose <strong>+ New</strong> or <strong>Open file</strong>. Change the filename above
+            the code to pick a language, such as <code>.ts</code> or <code>.js</code>. Changes save
+            automatically in this profile on this device. Ctrl/Cmd+S saves the draft immediately.</p>
+            <p>Use <strong>Inventory</strong> to browse folders and open a copy. <strong>Copy to Inventory</strong>
+            creates a new file in the root. <strong>Download</strong> exports a copy. Your original file
+            stays unchanged. Opening a draft never installs or runs it.</p>
+            <p>Open UTF-8 text up to 512 KiB. Keep up to 32 drafts within 1 MiB of profile storage.
+            If saving fails, download your changes before leaving. Drafts are unencrypted.</p>
+        `
+    },
+    {
+        id: 'third-party-notices',
+        icon: 'grid:info',
+        title: 'Third-party notices',
+        blurb: 'Find software credits, licences and source links for Grid Zero dependencies.',
+        keywords: ['licence', 'license', 'attribution', 'copyright', 'third-party', 'open source'],
+        searchText: notices.map(entry => entry.title).join(' '),
+        build: buildNoticesPage
+    },
+    {
         id: 'about',
         icon: 'grid:info',
         title: 'About Grid',
         blurb: 'Local-first philosophy, identity, and the tech under the hood.',
         keywords: ['about', 'version', 'tech', 'stack', 'privacy', 'local', 'identity', 'crypto', 'security'],
         html: `
+            <p>Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.</p>
             <h3>Local-first</h3>
             <p>Grid runs on your machine and stores your data locally first. A lightweight local server handles
             file storage and Grid connects to its configured backend after profile unlock. Discoverability controls
@@ -1854,9 +1975,17 @@ const HELP_PAGE_METADATA = {
         section: 'Customize & Build', order: 340,
         related: ['extensions', 'widgets', 'windows']
     },
+    'grid-editor': {
+        section: 'Customize & Build', order: 345,
+        related: ['extensions', 'about']
+    },
+    'third-party-notices': {
+        section: 'About', order: 410,
+        related: ['about']
+    },
     about: {
         section: 'About', order: 400,
-        related: ['profiles-security', 'network']
+        related: ['profiles-security', 'network', 'third-party-notices']
     }
 };
 

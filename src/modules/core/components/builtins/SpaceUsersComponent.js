@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { spawnPointDestination } from './SpaceSpawnPointComponent.js';
 import { teleportSceneCamera } from './PortalSpawnComponent.js';
 import {

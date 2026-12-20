@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { setMediaVolume } from '../../../core/mediaVolume.js';
 import {
     AUDIO_OUTPUT_DEVICE_SETTING,

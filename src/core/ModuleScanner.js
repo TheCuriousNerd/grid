@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Static, advisory risk scan of external module source.
 //
 // Grid never blocks an install on these findings — the user owns the

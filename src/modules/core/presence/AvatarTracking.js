@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { normalizeVMCFrame, VMC_STALE_MS } from '../../../../shared/vmc.js';
 import { avatarTrackingBoneGroup, normalizeAvatarTracking } from '../../../../shared/avatar-tracking.js';

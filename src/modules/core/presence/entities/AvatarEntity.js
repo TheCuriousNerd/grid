@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { ACTIVE_AVATAR } from '../AvatarEditing.js';
 import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';

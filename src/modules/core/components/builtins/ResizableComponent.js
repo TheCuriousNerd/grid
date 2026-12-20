@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const RESIZABLE_TYPE = 'resizable';
 const RESIZABLE_VERSION = 1;
 const MIN_ALLOWED_SCALE = 0.001;

@@ -4,10 +4,19 @@ A reusable game-mode foundation: health, optional energy/mana, custom numeric
 parameters, player display, and owner/admin controls. Available through Module Hub
 as an optional bundled external module.
 
+## License
+
+The [Grid Zero license](../../../licensing/TERMS.md) assigns the
+[MIT license](../../../licensing/texts/MIT.txt) to this entire folder.
+That includes the module, manifest, Stat Training example, tests, development
+configuration and documentation. Include the copyright and permission notice
+with copies or substantial portions. Grid services imported from outside
+this folder keep their own terms.
+
 ## Install and use
 
-Open **Cyberdeck → Modules → Module Hub** and install **Player Stats** from
-Grid's bundled modules, alongside AI Dev and Code IDE. It is optional and runs
+Open **Cyberdeck → Modules → Browse** and install **Player Stats** from
+Grid's bundled modules, alongside AI Dev. It is optional and runs
 entirely in the renderer; it does not need a server add-on. Local editing also
 works in standalone mode. Multiplayer uses Grid's normal server/mesh connection.
 
@@ -37,9 +46,8 @@ Reset player resets all its values, including disabled stats.
 
 ### Full network test / desktop launch
 
-Run a separate backend/data directory and Vite rather than attaching to a
-production profile. For a built browser server, stop only this task's Vite if it
-occupies 5187, then run:
+Use an isolated data directory for network tests. For a built browser
+server, choose an available port. The following example uses port 5187.
 
 ```sh
 npm run build

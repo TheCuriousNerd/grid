@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { SKY_HORIZON_GLSL } from '../components/builtins/skyHorizon.js';
 import { CLOUD_GLSL } from '../components/builtins/skyClouds.js';
 import { SKY_PALETTE_GLSL } from '../components/builtins/skyPalette.js';

@@ -14,10 +14,11 @@ signed Grid application / server runtime
   ├─ Engine + ModuleManager
   ├─ core-image verifier, selector, and rollback state
   ├─ bundled core (always available)
-  └─ selected core image (optional, all 27 core modules as one ESM graph)
+  └─ selected core image (optional, all core modules as one ESM graph)
 ```
 
-The boundary is deliberate. An image may replace first-party JavaScript module
+The [core image contract](../shared/core-image-contract.js) lists the required
+modules in boot order. An image may replace first-party JavaScript module
 definitions such as `core.ui`, `core.network`, or `core.entities`. It cannot
 replace Electron main/preload, host filesystem authority, server access guards,
 the verifier, the boot selector, crash recovery, or the packaged-app updater.
@@ -63,7 +64,27 @@ The build emits an unpacked image plus a portable `.gridcore` artifact under
 `dist-core-image/` (ignored by Git). It bundles all core definitions, shared
 classes, workers, and dynamically imported chunks into one coherent ESM graph.
 
-Useful options:
+An image supports its build shell and later patches in the same minor series.
+It also supports the older patches listed for that exact release under
+`verifiedCoreShells` in `package.json`. The dual-signed 0.0.42 Alpha image requires the new 0.0.42 shell
+and supports later patches
+through the end of the 0.0.x series. Beta starts a separate series at 0.1.0.
+Install the Beta shell before selecting a Beta image.
+
+For each new release, test the candidate on each earlier shell you want to
+support. Check installation, boot, startup confirmation and rollback with
+isolated data. Review changes to the backend, preload, API and storage. Leave
+out versions that need a host update or a security fix. Record passing shell
+versions under the new release number and rebuild before signing. For example,
+a 0.0.45 build listing only 0.0.41 and 0.0.44 allows 0.0.41 and 0.0.44 onward
+within Alpha. It skips 0.0.42 and 0.0.43.
+
+A new version without a list or a separately labeled branch image starts at
+the build shell. Older images retain their signed compatibility ranges.
+
+`--version` labels the image independently of the shell. Use `--requires-shell`
+to override the default after testing the intended hosts. The core API,
+data schema and signature checks still apply.
 
 ```bash
 npm run build:core-image -- --channel branch
@@ -99,7 +120,7 @@ Attach the `.gridcore` file to a GitHub Release. A local Grid owner can then:
 - paste a specific GitHub asset/API URL into **Install URL**; or
 - run `update core latest` / `update core install <github-url>`.
 
-Private repository downloads reuse the machine's read-only GitHub token. The
+Public downloads need no credentials. Private feeds can use a read-only GitHub token. The
 host downloader accepts HTTPS URLs only from GitHub and GitHub-controlled
 content hosts, bounds redirects and total bytes, and never sends the token to a
 redirected content host.
@@ -109,18 +130,26 @@ merely because it was fetched.
 
 ## Signing and Developer Mode
 
-Normal packaged use requires an Ed25519 signature from a key trusted by the
-runtime. Trusted public keys are keyed by id in
-`server/core-image-trusted-keys.json` and ship inside the application. Keep the
-private key outside the repository and build with:
+Starting with 0.0.42, install the new shell first. It rejects older single-signed
+images even if their shell ranges overlap. Older shells reject the new signature
+format. Use the bundled core until a compatible dual-signed image is available.
+Node 22 hosts without native ML-DSA support must upgrade to supported Node 24
+or 26 to use signed images.
+
+The runtime requires Ed25519 and ML-DSA-65 over the same canonical manifest.
+Each trusted ID selects two SPKI PEM strings (`ed25519` and `mlDsa65`) in
+`server/core-image-trusted-keys.json`. The application bundles both public keys.
+Check the [core fingerprints](RELEASE_SIGNATURES.md#official-signing-keys)
+before signing. Keep private keys in owner-only files outside the repository.
 
 ```bash
 GRID_CORE_IMAGE_SIGNING_KEY_PATH=/secure/path/core-image-ed25519.pem \
-GRID_CORE_IMAGE_SIGNING_KEY_ID=release-2026 \
+GRID_CORE_IMAGE_ML_DSA_65_KEY_PATH=/secure/path/core-image-ml-dsa-65.pem \
+GRID_CORE_IMAGE_SIGNING_KEY_ID=grid-zero-core-2026-01 \
 npm run build:core-image
 ```
 
-The signature covers the manifest, including every file hash and the derived
+The signed payload covers the manifest, including every file hash and the derived
 image id. Adding or rotating a trusted public key is a recovery-runtime change
 and therefore ships in a full signed application release.
 

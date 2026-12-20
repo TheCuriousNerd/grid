@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const WINDOW_KIND = 'missing-file-finder';
 const STYLE_ID = 'grid-missing-file-finder-styles';
 const MAX_VISIBLE_ROWS = 250;

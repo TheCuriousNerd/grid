@@ -112,11 +112,11 @@ singletons by default, so omitting `id` uses the kind as the instance id.
 | `owner` | `null` | Owning module id; external modules should pass `grid.moduleId`. |
 | `replace` | `false` | Allow replacing a kind registered by another owner. |
 | `label` | `null` | User-facing name and default title. |
-| `description` | `''` | Description shown in Cyberdeck → Settings → Widgets. |
+| `description` | `''` | Description shown in Cyberdeck → Settings → UI under Buttons or Panels. |
 | `defaultPlacement` | `top-right` | Initial placement for new users. |
 | `defaultVisible` | `true` | Initial visibility. |
 | `defaultCollapsed` | `false` | Initial collapsed state. |
-| `configurable` | `true` | Include the instance in Cyberdeck → Settings → Widgets. |
+| `configurable` | `true` | Include the instance in Cyberdeck → Settings → UI under Buttons or Panels. |
 | `singleton` | `true` | Use the kind as the default instance id. |
 
 A builder or `createWidget()` override may supply:
@@ -196,9 +196,8 @@ screen coordinates.
 
 Dragging a widget header moves it out of its placement region and stores a
 free `x`/`y` position. The manager clamps free positions to the viewport,
-including after a resize. Selecting a placement in Cyberdeck → Settings →
-Widgets, or calling
-`setPlacement()`, docks the widget back into that region and clears its free
+including after a resize. Selecting a placement in **Cyberdeck → Settings →
+UI → Panels** or calling `setPlacement()`, docks the widget back into that region and clears its free
 coordinates. Buttons and form controls in the header do not start a drag.
 
 Small circular controls may opt into corner snapping with
@@ -270,12 +269,10 @@ group's lead id and its newly ordered member ids.
 
 ## Window launchers
 
-`WindowLauncherWidgets` (`src/modules/core/ui/WindowLauncherWidgets.js`) is a
-round button for each of Grid's windows — Cyberdeck, Objects, Inventory,
-Network, Space Map, Web Browser, Help, Party, Friends, Console — plus one for
-Screen Share. All eleven ship visible, docked, and partly grouped, and any of
-them can be hidden from its right-click menu or from Cyberdeck → Settings →
-Widgets and turned back on there.
+[WindowLauncherWidgets](../src/modules/core/ui/WindowLauncherWidgets.js)
+defines the round controls for opening windows. Right-click a launcher to
+hide it. Restore it in **Cyberdeck → Settings → UI → Buttons**. Drag a
+button to move it or drop it onto another button to group them.
 
 This is the arrangement they and the other circular controls start in:
 
@@ -288,28 +285,26 @@ This is the arrangement they and the other circular controls start in:
 | bottom-right, vertical 4 | Feedback |
 | bottom-right, horizontal 1 | Friends — leads Party |
 | bottom-right, horizontal 2 | Space Map |
-| bottom-right, horizontal 3 | Cyberdeck — leads Network and Web Browser |
+| bottom-right, horizontal 3 | Cyberdeck — leads Network, Web Browser, Grid Editor and Broadcast |
 | top-right, base | Help |
 | top-right, vertical 1 | Screen Share |
 | bottom-left, base | Console, or the mobile keyboard where that is shown |
+| bottom-left, horizontal 1 | Pointer Tools |
 
 Each launcher names its own starting position in `WINDOW_LAUNCHERS`: `slot` for
 a corner slot, or `groupUnder` for the launcher it stacks behind. Saved layout
 always wins over both, so an existing profile keeps whatever it was left in and
 only a screen nobody has arranged gets the table above.
 
-A launcher does not call its window's own toggle. It fires the same input
-action the window's keybind fires, through `core.input.api.triggerAction()`,
-so the button and the key stay one path and a rebound or cleared key changes
-nothing about the button. `hasActionListeners()` answers whether anything would
-respond, which is how a launcher whose module is not loaded shows itself as
-unavailable rather than looking live and doing nothing. Screen Share is the
-exception: it opens a new share rather than toggling one window, so it calls
-`core.desktops.api.openShare()` and reports a refusal as a notification.
+For a window with an input binding, the launcher uses the same
+`core.input.api.triggerAction()` as the keyboard. Rebinding or clearing a key
+leaves the button usable. `hasActionListeners()` indicates whether the
+action has a handler. Grid Editor, Broadcast and Pointer Tools open through
+the UI API. Screen Share calls `core.desktops.api.openShare()` for each new
+share and reports a refusal as a notification.
 
-Adding a window is one entry in `WINDOW_LAUNCHERS` — a key, label, icon token,
-the input action it fires, and either the free corner slot it starts in or the
-launcher it starts grouped under.
+When adding a launcher to `WINDOW_LAUNCHERS`, include a key, label, icon,
+handler and a starting `slot` or `groupUnder` target.
 
 ## Circular widget groups
 
@@ -352,17 +347,17 @@ movement lock state by stable instance id in profile-namespaced local storage
 under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its
-layout. Configurable live widgets appear automatically in
-Cyberdeck → Settings → Widgets, in two lists: **Circle Buttons**, where each
-group lead is followed by the buttons stacked behind it, and **Panels** for
-everything with its own title bar. `listWidgets()` reports `circular` and
-`groupLeadId` so a pane can rebuild that shape without reaching into the
-manager.
+layout. Open **Cyberdeck → Settings → UI** to manage widgets.
 
-`resetWidgetLayout()` — Settings → Widgets → **Reset to Defaults** — discards
-the saved layout and comes back up on the shipped defaults. Because defaults
-are only ever resolved in `create()` against an empty saved layout, this
-destroys and rebuilds each instance in creation order rather than patching it.
+- **Buttons** controls the visibility of circular launchers. Indented buttons
+  belong to the group above them. Drag buttons on screen to change placement.
+- **Panels** includes visibility and screen region controls for other widgets.
+- **General → Reset All** resets UI preferences along with widget visibility,
+  grouping and placement. To restore a single hidden control, use its checkbox.
+
+`listWidgets()` reports `circular` and `groupLeadId` for building the lists.
+`resetWidgetLayout()` clears saved positions and recreates registered instances
+in creation order so each builder can apply its defaults.
 
 It returns, and emits as `widget:layout-reset`, three id lists, because a reset
 does not reach every widget the same way:

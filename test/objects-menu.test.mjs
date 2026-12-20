@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { buildAvatarProperties } from '../src/modules/core/ui/AvatarProperties.js';
 import { ACTIVE_AVATAR } from '../src/modules/core/presence/AvatarEditing.js';
 import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const IOS_GAUSSIAN_SPLAT_WORKING_SET_BYTES = 128 * 1024 * 1024;
 
 // A decoded splat exists in several forms while it is loaded: decoder output,

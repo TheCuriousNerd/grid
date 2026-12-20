@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, BONE_POSE_IDENTITY, drivesModelBone } from '../assets/ModelBonePose.js';
 import { getModelAttachmentTarget } from '../assets/ModelAttachmentTargets.js';

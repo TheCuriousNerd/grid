@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeAvatarExemptUsers } from '../../../../shared/avatar-role-levels.js';
 // Resolve authored policy live: active layers and modules can change without
 // rebuilding avatar entities. Overlay Users components never control the viewer.

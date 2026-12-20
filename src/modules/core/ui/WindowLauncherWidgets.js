@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { pointerToolbarMenu } from './PointerPalette.js';
 import { formatKeyName } from './HelpContent.js';
 import { setGridIcon } from './icons/GridIcon.js';
@@ -46,6 +47,7 @@ export const WINDOW_LAUNCHERS = Object.freeze([
         slot: { corner: 'bottom-right', axis: 'horizontal', index: 2 }
     },
     { key: 'browser', label: 'Web Browser', icon: 'browser', action: 'toggleBrowser', groupUnder: 'cyberdeck' },
+    { key: 'editor', label: 'Grid Editor', icon: 'code', uiAPI: 'openGridEditor', groupUnder: 'cyberdeck' },
     { key: 'broadcast', label: 'Broadcast', icon: 'camera', uiAPI: 'openBroadcast', groupUnder: 'cyberdeck' },
     {
         key: 'help', label: 'Help', icon: 'help', action: 'toggleHelp',
@@ -79,12 +81,12 @@ export const WINDOW_LAUNCHERS = Object.freeze([
  * from the bottom-right, alongside the chat and microphone circles; Help and
  * Screen Share down the top right; Console in the bottom-left corner. Windows
  * that belong together travel as groups behind one face — Objects behind
- * Inventory, Network and Web Browser behind the Cyberdeck, Party behind
+ * Inventory, Network, Web Browser, Grid Editor and Broadcast behind the Cyberdeck, Party behind
  * Friends — so the screen of doors stays compact.
  *
  * None of that is fixed. Every button can be dragged to any corner or dropped
  * onto another circle to regroup, hidden from its own right-click menu, and
- * turned back on from Cyberdeck → Settings → Widgets. `WINDOW_LAUNCHERS` only
+ * turned back on from Cyberdeck → Settings → UI → Buttons. `WINDOW_LAUNCHERS` only
  * says where each one begins.
  */
 export class WindowLauncherWidgets {

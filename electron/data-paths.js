@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import path from 'path';
 
 export const STABLE_USER_DATA_DIRECTORY = 'grid';

@@ -1,7 +1,8 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     NETWORK_DIAGNOSTICS_STYLES,
     NetworkDiagnosticsWindow,
-    buildDiagnosticsReport,
+    buildDiagnosticsReport, redactedDiagnostics,
     formatTimeAgo
 } from './NetworkDiagnosticsWindow.js';
 import {
@@ -185,7 +186,7 @@ export class NetworkPanel {
         toggleTitle.textContent = 'Discoverable';
         const toggleDescription = document.createElement('span');
         toggleDescription.className = 'gn-toggle-description';
-        toggleDescription.textContent = 'Let nearby Grid peers find this device';
+        toggleDescription.textContent = 'Let local peers find you. Direct server links are separate.';
         toggleCopy.append(toggleTitle, toggleDescription);
 
         const toggleLabel = document.createElement('label');
@@ -206,7 +207,7 @@ export class NetworkPanel {
             await this.net.setDiscoverable(toggle.checked);
             // Keep every open copy's toggle in sync
             document.querySelectorAll('.gn-discoverable-input').forEach((el) => {
-                el.checked = toggle.checked;
+                el.checked = this.net.discoverable;
             });
             // The empty nearby-roster copy explains the current discoverability
             // state, so refresh every open window after the async change settles.
@@ -560,7 +561,7 @@ export class NetworkPanel {
     _renderServerConnectionsInto(list) {
         const connections = this.net.serverConnections || [];
         const error = this.net.serverConnectionsError;
-        const signature = JSON.stringify([connections, error]);
+        const signature = JSON.stringify([connections, error, this.net.discoverable, [...(this.net.joinedLinks || [])]]);
         if (list._connectionsSignature === signature) return; // Preserve focus on unchanged polls.
         list._connectionsSignature = signature;
         list.textContent = '';
@@ -573,6 +574,20 @@ export class NetworkPanel {
             const status = { connected: 'Connected', connecting: 'Connecting', reconnecting: 'Reconnecting', disconnected: 'Disconnected (paused)' }[link.status] || 'Unknown';
             const transport = { direct: 'Direct', lan: 'LAN', public: 'Public TLS' }[link.transport] || 'Server';
             const row = this._serverRow(list, link.target, `${transport} · ${status}`);
+            if (link.status === 'connected' && this.net.joinedLinks &&
+                (link.transport === 'public' || !this.net.discoverable || this.net.joinedLinks.has(link.peerId))) {
+                const joined = this.net.joinedLinks.has(link.peerId);
+                this._connectionButton(row, joined ? 'Leave' : 'Join', 'gn-join', async () => {
+                    if (!joined && !await this.ui?.api?.confirm?.({
+                        title: 'Join this server link?',
+                        message: 'Share your visible profile and collaboration traffic with users on ' + link.target
+                            + ' for this session, even with local discovery off.',
+                        confirmLabel: 'Join'
+                    })) return;
+                    this.net.joinLink(link.peerId, !joined);
+                    this._renderServerConnectionsInto(list);
+                });
+            }
             if (link.status !== 'disconnected') {
                 this._connectionButton(row, 'Disconnect', 'gn-server-disconnect', () => this.net.disconnectServer(link.peerId));
             } else if (link.address) {
@@ -655,6 +670,7 @@ export class NetworkPanel {
             facts.append(dt, dd);
         };
         addFact('Server', formatFingerprint(decision.fingerprint));
+        addFact('Privacy (self-reported)', attempt.summary?.privacy || 'No privacy information provided');
         addFact('Owner', decision.owner ? formatOwnerKey(decision.owner) : 'Unclaimed');
         addFact('Transport', this._describeTransport(attempt.transport));
         confirmation.appendChild(facts);
@@ -1299,9 +1315,14 @@ export class NetworkPanel {
 
     // Everything the diagnostics window shows, plus the raw sample arrays the
     // panes summarize — this is what someone attaches to a bug report.
-    exportDiagnostics() {
+    async exportDiagnostics(full = false) {
+        if (full && !await this.ui?.api?.confirm?.({
+            title: 'Export private network details?',
+            message: 'Includes names, keys, addresses, block list, recent connections and event logs. Keep this file private.',
+            confirmLabel: 'Export full JSON'
+        })) return;
         const snapshot = this.diagnostics.snapshot();
-        const payload = {
+        const payload = !full ? redactedDiagnostics(snapshot) : {
             exportedAt: new Date().toISOString(),
             summary: buildDiagnosticsReport(snapshot),
             connection: snapshot.connection,

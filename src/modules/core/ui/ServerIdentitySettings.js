@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Cyberdeck → System → "This Grid server". Machine-wide, not profile-scoped:
 // a server has one identity and at most one owning profile, shared by every
 // profile on the installation.

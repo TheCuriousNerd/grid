@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { trustProfileHost } from './modules/core/users/ServerTrust.js';
 import { Engine } from './core/Engine.js';
 import { isSafeBoot } from './core/ModuleManager.js';
 import { loadCoreImage } from './core/CoreImageLoader.js';
@@ -40,6 +42,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     let coreImage = null;
 
     try {
+        if (!transport) profileManager.hostInfo = await trustProfileHost();
         await profileManager.start();
         coreImage = transport ? null : await loadCoreImage();
         const engine = new Engine(profileManager, coreImage ? { coreImage } : {});

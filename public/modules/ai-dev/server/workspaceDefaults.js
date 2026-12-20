@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import fs from 'node:fs';
 
 // Shipped text files are included under dist/modules by Vite in browser and

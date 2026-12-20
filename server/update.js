@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Self-update: two channels.
 //
 // The SOURCE channel fast-forwards a local git checkout to its upstream,
@@ -254,12 +255,8 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
     // a usable checkout.
     const isCheckout = fs.existsSync(path.join(root, '.git'));
     const fetchFn = fetchImpl || globalThis.fetch;
-    // A private repository's releases are invisible to unauthenticated API
-    // calls. The read-only token stored in this machine's app settings (set
-    // from Cyberdeck → System) comes through as a getter so a token saved or
-    // cleared mid-session applies to the next check without a restart; the
-    // environment and the committed pre-public default are the caller's
-    // fallbacks (see AGENTS.md on private-repo updates).
+    // Public checks need no credentials. Private installations may supply
+    // a live machine setting or an operator-provided environment token.
     const resolveToken = () => {
         let configured = null;
         try {

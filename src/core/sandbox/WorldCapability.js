@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // This broker deliberately uses the active-world UI and component transaction
 // boundaries. Never return an Entity, module facade, registry, or authored data.
 const PRIMITIVES = new Set(['core:cube', 'core:sphere', 'core:pyramid', 'core:cylinder', 'core:plane', 'core:capsule', 'core:torus']);

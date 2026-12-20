@@ -32,3 +32,10 @@ __pycache__/
 /output/playwright/sandbox-resource*
 /output/playwright/sandbox-qa-*
 /output/playwright/sandbox-selective-native.log
+
+# Signing secrets and encrypted backups belong outside source and packages.
+*.pem
+*.p12
+*.pfx
+*.cms
+*.password.txt

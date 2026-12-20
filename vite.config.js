@@ -1,3 +1,7 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { gridEditorPlugin } from './scripts/grid-editor-bundle.mjs';
+import { noticesPlugin } from './scripts/third-party-notices.mjs';
+import { fontDownload, fontSource, pdfFamilies } from './scripts/pdf-assets.mjs';
 import { defineConfig } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -8,12 +12,12 @@ import fs from 'fs';
 // serve them; dev reads them straight from node_modules.
 const copyPdfjsAssets = () => ({
     name: 'copy-pdfjs-assets',
-    closeBundle() {
+    writeBundle({ dir }) {
         const src = path.resolve(__dirname, 'node_modules/pdfjs-dist');
-        const out = path.resolve(__dirname, 'dist/pdfjs');
-        for (const dir of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
-            fs.cpSync(path.join(src, dir), path.join(out, dir), { recursive: true });
+        for (const family of pdfFamilies) {
+            fs.cpSync(path.join(src, family), path.join(dir, 'pdfjs', family), { recursive: true });
         }
+        fs.copyFileSync(path.join(__dirname, fontSource), path.join(dir, fontDownload));
     },
 });
 
@@ -57,7 +61,7 @@ export default defineConfig({
     root: '.',
     base: './',
     publicDir: 'public',
-    plugins: [denyPrivateGridData(), copyPdfjsAssets()],
+    plugins: [gridEditorPlugin(), noticesPlugin(), denyPrivateGridData(), copyPdfjsAssets()],
     build: {
         outDir: 'dist',
         emptyOutDir: true,

@@ -1,12 +1,16 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.33",
+    "license": "SEE LICENSE IN LICENSE.md",
+    "version": "0.0.42",
+    "verifiedCoreShells": {
+        "0.0.42": []
+    },
     "desktopName": "com.grid.app.desktop",
     "type": "module",
     "main": "electron/main.js",
     "description": "Grid Zero",
-    "author": "The Curious Nerd",
+    "author": { "name": "Alexander Strupinski (TheCuriousNerd)" },
     "repository": {
         "type": "git",
         "url": "https://github.com/TheCuriousNerd/grid.git"
@@ -20,6 +24,11 @@
         "check:runtime-security": "node scripts/check-runtime-security.mjs",
         "dev": "vite",
         "dev:full": "concurrently -k \"npm:server\" \"vite\"",
+        "spz:verify": "python3 scripts/build-spz.py",
+        "notices:check": "node scripts/third-party-notices.mjs",
+        "notices:verify": "node scripts/verify-notices.mjs",
+        "notices:update": "node scripts/third-party-notices.mjs --update",
+        "test:notices": "node --test test/third-party-notices.test.mjs",
         "generate:icons": "node scripts/generate-grid-icons.mjs",
         "server": "node server/server.js",
         "serve:remote": "npm run build && node scripts/serve-built.mjs",
@@ -32,6 +41,7 @@
         "test:windows": "node --test test/window-manager.test.mjs test/party-window.test.mjs test/confirmation-actions.test.mjs",
         "test:network": "GRID_P2P_NO_UDP=true node --test test/network-panel.test.mjs test/network-mesh-routing.test.mjs test/network-diagnostics.test.mjs test/network-identify-handshake.test.mjs test/mesh-identity-relay.test.mjs test/p2p-mesh-recovery.test.mjs test/space-network-console.test.mjs",
         "test:public-peers": "GRID_P2P_NO_UDP=true node --test test/peer-endpoints.test.mjs test/server-identity.test.mjs test/public-mesh.test.mjs test/public-server-trust.test.mjs test/public-mesh-routes.test.mjs test/server-claim-refresh.test.mjs test/network-api-binding.test.mjs test/public-peer-hardening.test.mjs",
+        "test:editor": "node --test test/grid-editor.test.mjs",
         "test:help": "node --test test/help-menu.test.mjs",
         "test:icons": "node --test test/grid-icon.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs test/clipboard-paste-window.test.mjs test/geometry-stats.test.mjs test/pointer-tools.test.mjs test/stroke-erase.test.mjs test/rig-pin-controls.test.mjs",
@@ -62,12 +72,11 @@
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:player-stats": "GRID_DISABLE_P2P=true node --test public/modules/player-stats/test/*.test.mjs",
         "test:modules": "node --test test/module-catalog.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs test/module-sandbox.test.mjs test/sandbox-permissions.test.mjs test/sandbox-ui-capability.test.mjs test/sandbox-world-capability.test.mjs test/sandbox-data-capabilities.test.mjs test/sandbox-network.test.mjs test/sandbox-network-ipc.test.mjs test/sandbox-worker-runtime.test.mjs test/sandbox-widget-capability.test.mjs test/sandbox-file-capability.test.mjs test/sandbox-media-capability.test.mjs test/sandbox-resource-supervisor.test.mjs",
-        "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
+        "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs test/release-signing.test.mjs test/lazy-adapter.test.mjs",
         "test:core-images": "GRID_DISABLE_P2P=true node --test test/core-reload.test.mjs test/core-image-service.test.mjs test/core-image-loader.test.mjs test/core-image-routes.test.mjs test/core-image-build.test.mjs",
         "test:feedback": "GRID_DISABLE_P2P=true node --test test/feedback-service.test.mjs test/feedback-module.test.mjs",
         "test:legacy": "node --test test/legacy-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
-        "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:avatars": "node --test test/avatar-sharing-integration.test.mjs test/avatar-tracking-sharing.test.mjs test/avatar-emotes.test.mjs test/avatar-ragdoll.test.mjs test/avatar-animation-import.test.mjs test/avatar-animation.test.mjs test/avatar-foot-planting.test.mjs test/vmc.test.mjs test/presence-vmc.test.mjs test/avatar-editing.test.mjs test/avatar-model.test.mjs test/avatar-disc-design.test.mjs test/disc-builder.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/source-model-files.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs test/inventory-asset-import.test.mjs",
         "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs test/browsed-display-capture.test.mjs test/display-source-picker.test.mjs",
@@ -80,9 +89,9 @@
         "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && DEV_LOCAL_DATA=true electron electron/main.js\"",
         "build:mac": "npm run check:runtime-security && node scripts/build-mac.mjs",
         "build:mac:local": "npm run check:runtime-security && node scripts/build-mac.mjs --local",
-        "build:mac:unsigned": "npm run check:runtime-security && vite build && electron-builder --mac --dir -c.mac.identity=null -c.mac.forceCodeSigning=false -c.mac.notarize=false",
+        "build:mac:unsigned": "npm run check:runtime-security && vite build && electron-builder --mac --universal --dir -c.mac.identity=null -c.mac.forceCodeSigning=false -c.mac.notarize=false",
         "build:win": "npm run check:runtime-security && vite build && electron-builder --win",
-        "build:linux": "npm run check:runtime-security && vite build && electron-builder --linux",
+        "build:linux": "npm run check:runtime-security && vite build && electron-builder --linux --x64 --arm64",
         "build:all": "npm run check:runtime-security && npm run build:mac && npm run build:win",
         "publish:mac": "npm run check:runtime-security && node scripts/build-mac.mjs --publish",
         "publish:win": "npm run check:runtime-security && vite build && electron-builder --win --publish always"
@@ -93,11 +102,13 @@
         "concurrently": "^9.2.5",
         "electron": "^43.8.3",
         "electron-builder": "^26.18.1",
-        "vite": "^5.0.0",
+        "esbuild": "0.25.12",
+        "monaco-editor": "0.58.0",
+        "pdfjs-dist": "^6.4.299",
+        "vite": "^6.4.6",
         "wait-on": "^9.5.1"
     },
     "dependencies": {
-        "@adobe/spz": "^0.2.2",
         "@pixiv/three-vrm": "^3.5.5",
         "@pixiv/three-vrm-animation": "3.5.5",
         "@sparkjsdev/spark": "^2.1.0",
@@ -108,15 +119,16 @@
         "express": "^5.3.0",
         "hash-wasm": "^4.12.0",
         "js-yaml": "^4.3.2",
+        "lazy-val": "file:packages/lazy-val",
         "marked": "^15.0.12",
-        "node-forge": "^1.4.2",
-        "pdfjs-dist": "^6.4.299",
+        "node-forge": "^1.4.5",
         "three": "^0.180.0",
-        "ws": "^8.18.3"
+        "ws": "^8.23.3"
     },
     "build": {
         "appId": "com.grid.app",
         "productName": "Grid Zero",
+        "copyright": "Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.",
         "directories": {
             "output": "dist-electron"
         },
@@ -125,14 +137,18 @@
             "electron/**/*",
             "server/**/*",
             "shared/**/*",
+            "LICENSE.md",
+            "licensing/**/*",
+            "docs/HISTORICAL_SOURCES.md",
+            "THIRD-PARTY-NOTICES.md",
+            "CONTRIBUTING.md",
             "package.json"
         ],
         "publish": [
             {
                 "provider": "github",
                 "owner": "TheCuriousNerd",
-                "repo": "grid",
-                "private": true
+                "repo": "grid"
             }
         ],
         "mac": {
@@ -190,5 +206,15 @@
         "portable": {
             "artifactName": "Grid-Zero-${version}.${ext}"
         }
+    },
+    "overrides": {
+        "monaco-editor": {
+            "dompurify": "3.5.1"
+        },
+        "semver@~7.7.3": "7.8.6",
+        "@electron/universal": "3.0.6",
+        "@electron/asar": "4.3.4",
+        "minimatch@10": "11.0.13",
+        "tar": "8.1.9"
     }
 }

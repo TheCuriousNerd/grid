@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The Electron half of the guest context menu: turn the pure descriptors from
 // browser-menu-policy.js into a native popup menu. Kept deliberately thin —
 // everything that decides WHAT appears is in the pure module and unit tested.

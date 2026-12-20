@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Only this host-owned renderer creates DOM. Sandbox callers supply bounded
 // data and receive opaque handles and primitive action values, never elements.
 const MAX_CONTROLS = 24;

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -24,6 +25,7 @@ async function runtime(name, port) {
     modules.set('core.crypto', { api: Object.fromEntries(['sign','verify','getPublicKey'].map(k=>[k,crypto[k].bind(crypto)])) });
     modules.set('core.users', { api: { getCurrentUser:()=>({ name, publicKey:key }), getPublicKey:()=>key, isFriend:()=>false, addRemoteUser(){}, removeRemoteUser(){}, getRemoteUsers:()=>[] } });
     const net = new NetworkManager(grid);
+    net.discoverable = true; // These participants explicitly join the test roster.
     modules.set('core.network', { api: Object.fromEntries(['sendSignedToPublicKey','on','off'].map(k=>[k,net[k].bind(net)])) });
     const errors = [];
     net.ws = new WebSocket(`ws://127.0.0.1:${port}`);

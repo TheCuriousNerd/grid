@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy } from '../users/Privacy.js';
 import { BUILTIN_EMOTES, EMOTE_FRAME_TTL, EMOTE_LIBRARY_LIMIT, EMOTE_IMPORT_BATCH_LIMIT, EMOTE_FORMATS, emoteFileFormat, normalizeEmoteFrame, normalizeEmoteOptions, normalizeEmoteParameters, patchEmoteParameters, maskEmotePose } from '../../../../shared/avatar-emotes.js';
 import { playerAvatarMotion } from '../../../../shared/avatar-model.js';
 import { RESERVED_EMOTE_COMMANDS, normalizeEmoteCommandName, parseEmoteCommand } from '../../../../shared/avatar-emotes.js';
@@ -387,7 +389,7 @@ export class AvatarEmotes {
     sendFrame(frame, roomId = this.roomId) {
         // Never queue animation frames offline or let asynchronous signing
         // build an unbounded backlog. The next tick supplies the newest pose.
-        if (this.sending || this.network?.api?.getConnectionStatus?.() !== 'connected' || !roomId) return;
+        if (privacy(this.grid)?.settings.pose === false || this.sending || this.network?.api?.getConnectionStatus?.() !== 'connected' || !roomId) return;
         const peers = (this.network.api.getPeers?.() || []).filter(peer => this.eligible(peer.publicKey, peer.id));
         this.sending = true;
         Promise.allSettled(peers.map(peer => this.network?.api?.sendSignedToPeer?.(peer.id, 'avatar-emote', { roomId, frame })))

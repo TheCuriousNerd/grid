@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const AVATAR_TRACKING_GROUPS = Object.freeze([
     ['head', 'Head & neck'], ['torso', 'Chest & spine'], ['hips', 'Hips / pelvis'],
     ['legs', 'Legs & feet'], ['arms', 'Arms & shoulders'], ['hands', 'Wrists'],

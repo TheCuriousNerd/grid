@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { NATURAL_SURFACE_PRESETS } from './naturalSurfacePresets.js';
 
 // Bundled, texture-free material programs. No authored source, asset lookup,

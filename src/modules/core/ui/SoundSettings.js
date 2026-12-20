@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * Hardware settings for the Cyberdeck's Settings → Hardware sub-tab.
  *

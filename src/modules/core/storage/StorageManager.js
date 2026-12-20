@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { getActiveLocalGridStore } from '../../../core/LocalGridStore.js';
 import { resolveStorageApiBase } from '../../../core/serverEndpoint.js';
 
@@ -1065,7 +1066,7 @@ export class StorageManager {
     // Default user settings - used when file is missing or incomplete
     static get USER_SETTINGS_DEFAULTS() {
         return {
-            discoverable: true,
+            discoverable: false,
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
             showTargetingReticle: true,

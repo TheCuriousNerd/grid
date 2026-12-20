@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import fs from 'fs';
 import path from 'path';
 
@@ -184,7 +185,7 @@ export function formatGithubIssue(feedback, {
         feedback.steps ? section('Steps to reproduce', feedback.steps) : null,
         feedback.expected ? section('Expected behavior', feedback.expected) : null,
         environment.length ? section('Environment', environment.join('\n')) : null,
-        '---\nSubmitted from Grid’s alpha feedback widget.'
+        '---\nSubmitted through Grid’s feedback API.'
     ].filter(Boolean).join('\n\n');
 
     return {
@@ -254,7 +255,7 @@ export function createFeedbackService({
             enabled: config.mode !== null,
             mode: config.mode,
             repositoryUrl,
-            repositoryPrivate: true,
+            repositoryPrivate: null,
             limits
         };
     };

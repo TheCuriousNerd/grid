@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { iceServers, privacy } from '../users/Privacy.js';
 import {
     AUDIO_INPUT_DEVICE_SETTING,
     AUDIO_OUTPUT_DEVICE_SETTING,
@@ -29,6 +31,7 @@ export class VoiceManager {
         this.mediaStreamSource = null;
 
         // WebRTC connections
+        this.offers = new Map();
         this.peerConnections = new Map(); // peerId -> RTCPeerConnection
         this.remoteStreams = new Map(); // peerId -> { stream, audio, panner }
 
@@ -605,10 +608,7 @@ export class VoiceManager {
 
     _createPeerConnection(peerId) {
         const config = {
-            iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' }
-            ]
+            iceServers: iceServers(this.grid)
         };
 
         const pc = new RTCPeerConnection(config);
@@ -664,8 +664,25 @@ export class VoiceManager {
         // hang-up or a remote voice-end removes this exact connection, and
         // every post-await identity check below then turns the old offer into a
         // no-op instead of answering it as a zombie call.
+        let candidates = [];
         let pc = this.peerConnections.get(fromPeerId);
         if (!pc) {
+            const policy = privacy(this.grid);
+            if (policy) {
+                const peer = policy.network?.getPeerById(fromPeerId);
+                if (!peer?.publicKeyVerified || this.offers.has(fromPeerId)) return false;
+                const offer = { candidates: [] };
+                this.offers.set(fromPeerId, offer);
+                const accept = await policy.allow('calls', peer.publicKey);
+                if (this.offers.get(fromPeerId) !== offer) return false;
+                this.offers.delete(fromPeerId);
+                if (this.peerConnections.has(fromPeerId) || policy.network?.getPeerById(fromPeerId) !== peer) return false;
+                if (!accept || policy.blocked(peer.publicKey)) {
+                    this.grid.modules.get('core.network')?.api?.sendMessage?.(fromPeerId, { type: 'voice-end' });
+                    return false;
+                }
+                candidates = offer.candidates;
+            }
             pc = this._createPeerConnection(fromPeerId);
             this.peerConnections.set(fromPeerId, pc);
             this._emit('call-state-changed', { peerId: fromPeerId, state: 'calling' });
@@ -694,6 +711,11 @@ export class VoiceManager {
             }));
             if (this.peerConnections.get(fromPeerId) !== pc) return false;
 
+            for (const candidate of candidates) {
+                if (this.peerConnections.get(fromPeerId) !== pc) return false;
+                await this._handleIceCandidate(fromPeerId, candidate);
+            }
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
             const answer = await pc.createAnswer();
             if (this.peerConnections.get(fromPeerId) !== pc) return false;
             await pc.setLocalDescription(answer);
@@ -734,6 +756,8 @@ export class VoiceManager {
     }
 
     async _handleIceCandidate(fromPeerId, data) {
+        const offer = this.offers?.get(fromPeerId);
+        if (offer && offer.candidates.length < 128) offer.candidates.push(data);
         const pc = this.peerConnections.get(fromPeerId);
         if (!pc) return;
 
@@ -756,6 +780,7 @@ export class VoiceManager {
     }
 
     _cleanupPeerConnection(peerId) {
+        this.offers?.delete(peerId);
         const pc = this.peerConnections.get(peerId);
         if (pc) {
             // Remove it before close(): Chromium may synchronously deliver the
@@ -1029,6 +1054,7 @@ export class VoiceManager {
 
     // Cleanup
     destroy() {
+        this.offers.clear();
         if (this._onNetworkModuleChanged) {
             this.grid.modules.off?.('module:loaded', this._onNetworkModuleChanged);
             this.grid.modules.off?.('module:reloaded', this._onNetworkModuleChanged);

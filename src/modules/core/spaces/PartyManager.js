@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { sharedProfile, privacy } from '../users/Privacy.js';
 const PARTY_CHAT_CACHE_KEY = 'partyChat:v1';
 const MAX_PARTY_THREADS = 20;
 const MAX_PARTY_MESSAGES = 500;
@@ -926,6 +928,10 @@ export class PartyManager {
     }
 
     _handleIncomingInvite(event) {
+        const policy = privacy(this.grid);
+        if (policy && (policy.settings.dnd || policy.blocked(event?.signer)
+            || policy.settings.invitations === 'Nobody'
+            || (policy.settings.invitations === 'Friends' && !policy.friend(event?.signer)))) return;
         const invite = event?.payload;
         const currentUser = this._getCurrentUser();
         if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
@@ -1638,7 +1644,8 @@ export class PartyManager {
     }
 
     _getCurrentUser() {
-        return this.users?.api?.getCurrentUser?.() || null;
+        const user = this.users?.api?.getCurrentUser?.();
+        return user ? sharedProfile(user, privacy(this.grid)?.settings) : null;
     }
 
     _resolveInvite(tokenOrLink) {

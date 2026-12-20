@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -684,7 +685,7 @@ test('Space Map minimap toggle drives the shared widget id and refreshes on chan
     assert.deepEqual(changes, [{ widgetId: MINIMAP_WIDGET_ID, visible: true }]);
     assert.equal(spaceMapRefreshes, 1);
 
-    // The Cyberdeck's Settings → Widgets checkboxes track the same event; that
+    // The Cyberdeck's Settings → UI → Panels checkboxes track the same event; that
     // half of the contract is covered in test/cyberdeck-window.test.mjs.
     grid.modules.get('core.ui').api.setWidgetVisible(MINIMAP_WIDGET_ID, false);
     assert.equal(spaceMapRefreshes, 2);

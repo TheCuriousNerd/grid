@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { ButtonAutoHide } from './ButtonAutoHide.js';
 import { isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // A one-shot, tab-local handoff, never part of a saved/shared world. It carries
 // presentation only: profile authentication still goes through ProfileManager.
 export const CORE_RELOAD_KEY = 'grid-core-reload-v1';

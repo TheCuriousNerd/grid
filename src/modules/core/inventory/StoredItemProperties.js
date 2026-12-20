@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { ComponentEditor } from '../ui/ComponentEditor.js';
 import { parseComponentClipboardPayload } from '../components/ComponentClipboard.js';
 import {

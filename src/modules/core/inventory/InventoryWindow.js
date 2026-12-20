@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
 import { describeMissingRemoval } from '../files/MissingFilesWindow.js';
 import {
@@ -1461,6 +1462,10 @@ export class InventoryWindow {
                 action: () => this._openLocalFileInSpace(file)
             });
         }
+        if (this.grid.modules.get('core.ui')?.api?.openGridEditor) actions.push({
+            label: 'Open in Grid Editor', icon: 'grid:code', disabled: unavailable,
+            action: () => this.grid.modules.get('core.ui')?.api?.openGridEditor?.({ localFile: file })
+        });
         if (/\.vrm$/i.test(file.name || '')) actions.push({
             label: 'Import VRM avatar', icon: 'grid:model', disabled: unavailable,
             action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'local', file: structuredClone(file) })
@@ -2164,6 +2169,10 @@ export class InventoryWindow {
                     action: () => this._openStoredFile(meta)
                 });
             }
+            if (this.grid.modules.get('core.ui')?.api?.openGridEditor) items.push({
+                label: 'Open in Grid Editor', icon: 'grid:code',
+                action: () => this.grid.modules.get('core.ui')?.api?.openGridEditor?.({ record: { cid: meta.cid, path: [...itemPath] } })
+            });
             if (/\.vrm$/i.test(meta.name || '')) items.push({
                 label: 'Import VRM avatar', icon: 'grid:model',
                 action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({

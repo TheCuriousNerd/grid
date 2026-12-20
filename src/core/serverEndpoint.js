@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Where the renderer looks for its own Grid server.
 //
 // Three deployments need three different answers, and the difference is not a

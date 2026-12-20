@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeAvatarRoleLevels } from '../../../../shared/avatar-role-levels.js';
 import { TransformPreview, normalizeTransformPreview } from './TransformPreview.js';
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';

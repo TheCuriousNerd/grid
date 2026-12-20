@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const DEFAULT_HISTORY_LABEL = 'transform';
 const MAX_HISTORY_LABEL_LENGTH = 80;
 

@@ -1,8 +1,8 @@
 # Grid MVP Task List
 
-The MVP sections record the original milestone. All P0 and P1 items were
-completed. The [growth status](#p2-post-mvp--growth) below reflects the current
-checkout. See the [documentation index](./README.md) for feature guides.
+This historical checklist records the MVP and subsequent development.
+Use the [project roadmap](../ROADMAP.md) for current priorities and the
+[documentation index](README.md) for setup instructions and feature guides.
 
 ## MVP Target (recommended)
 

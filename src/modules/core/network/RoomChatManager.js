@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { sharedProfile, privacy } from '../users/Privacy.js';
 export function getLayerChatRoomId(ownerPublicKey, layerId) {
     const layer = Number.isFinite(Number(layerId)) ? Math.trunc(Number(layerId)) : 0;
     // Keep the public room's long-standing identifier so existing Plaza
@@ -459,7 +461,8 @@ export class RoomChatManager {
             return null;
         }
         const { sanitized, filtered, reason } = this._filterMessage(text);
-        const user = this.users?.api?.getCurrentUser?.() || {};
+        const profile = this.users?.api?.getCurrentUser?.() || {};
+        const user = { ...sharedProfile(profile, privacy(this.grid)?.settings), role: profile.role };
         const presence = this.presence?.api?.getLocalPresence?.();
         const id = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : `msg-${Date.now()}`;
 
@@ -479,7 +482,7 @@ export class RoomChatManager {
                 publicKey: user.publicKey,
                 name: user.name,
                 role: user.role || 'member',
-                status: presence?.status || 'active',
+                status: 'active',
                 color: user.color
             }
         };

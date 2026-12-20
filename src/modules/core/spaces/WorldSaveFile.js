@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeImageDataUrl } from '../../../core/imageDataUrl.js';
 
 export const WORLD_SAVE_DRAG_MIME = 'application/x-grid-world-save';

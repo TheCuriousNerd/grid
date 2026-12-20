@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { EMOTE_IMPORT_FORMATS, EMOTE_IMPORT_BATCH_LIMIT, EMOTE_LIBRARY_LIMIT, SIT_POSES, normalizeEmoteOptions } from '../../../../shared/avatar-emotes.js';
 import { AVATAR_TRACKING_GROUPS } from '../../../../shared/avatar-tracking.js';
 

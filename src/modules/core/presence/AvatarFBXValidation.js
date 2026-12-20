@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // FBXLoader is a model loader. Check its input before it can inflate arrays,
 // follow a model hierarchy or resolve textures. Emotes only need a skeleton.
 const MAX_VALUES = 4_000_000;

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // In-Grid browser panels: a real browsing session hosted as a <webview> in a
 // managed Grid window, so it composites and hit-tests through the CSS3D
 // underlay exactly like any other window content — including when the window

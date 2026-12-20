@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     CAMERA_EFFECT_PRESETS,
     MAX_CUSTOM_FRAGMENT_BODY_BYTES,

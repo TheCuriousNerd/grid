@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -322,10 +323,10 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
 test('every listed window gets a circular launcher, and they ship on', (t) => {
     const h = harness(t);
 
-    assert.equal(WINDOW_LAUNCHERS.length, 13);
+    assert.equal(WINDOW_LAUNCHERS.length, 14);
     assert.deepEqual(
         WINDOW_LAUNCHERS.map((launcher) => launcher.label),
-        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser', 'Broadcast',
+        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser', 'Grid Editor', 'Broadcast',
             'Help', 'Party', 'Friends', 'Console', 'Pointer Tools', 'Screen Share']
     );
 
@@ -336,7 +337,7 @@ test('every listed window gets a circular launcher, and they ship on', (t) => {
         assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
         assert.equal(handle.dragSurface, handle.body, 'a bare widget drags by its body');
         assert.equal(handle.body.children[0], h.button(launcher.key));
-        // Settings → Widgets is the only way back for a widget with no title
+        // Settings → UI → Buttons is the only way back for a widget with no title
         // bar to dismiss from, so it has to be listed there.
         assert.equal(handle.configurable, true);
         assert.equal(handle.label, `${launcher.label} button`);

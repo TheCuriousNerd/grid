@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { InventoryManager } from './InventoryManager.js';
 import { InventoryWindow } from './InventoryWindow.js';
 import { PrefabManager } from './ObjectTemplateManager.js';

@@ -1,4 +1,4 @@
 {
-    "discoverable": true,
+    "discoverable": false,
     "startupLocation": "layer0"
 }

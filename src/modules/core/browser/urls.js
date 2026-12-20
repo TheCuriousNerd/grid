@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Address handling shared by the module, its persistence and its panel chrome.
 // Split out so those three can import it without a cycle; the module re-exports
 // every name here, which is the surface other code and the tests use.

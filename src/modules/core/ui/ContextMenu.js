@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { focusWithoutScrolling } from './ScrollPreservation.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 

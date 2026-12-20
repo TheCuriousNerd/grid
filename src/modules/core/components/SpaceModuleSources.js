@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { computeCodeIntegrity, verifyCodeIntegrity } from '../../../core/ModuleManager.js';
 

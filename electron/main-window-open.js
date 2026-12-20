@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { BROADCAST_OUTPUT_PATH } from './broadcast-output.js';
 
 function isBroadcastRequest({ url, frameName } = {}) {

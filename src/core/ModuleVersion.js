@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { inspectModuleTokens } from './ModuleScanner.js';
 
 function endsConstantBinding(source, literal, next) {

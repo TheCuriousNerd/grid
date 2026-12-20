@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const DEFAULT_BUSES = Object.freeze([
     { id: 'music', label: 'Music', parent: 'master', gain: 1, voiceLimit: 16 },
     { id: 'effects', label: 'Effects', parent: 'master', gain: 1, voiceLimit: 32 },

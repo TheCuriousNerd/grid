@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const finite = (value) => Number.isFinite(value) ? value : 0;
 
 // Compose analog, keyboard, and vertical movement before it is projected into

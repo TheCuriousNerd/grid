@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const MODEL_EXTENSIONS = new Set([
     'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
     'spz', 'splat', 'ksplat', 'sog', 'rad'

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const ENTRY_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 
 function cleanText(value, fallback = '', maxLength = 500) {

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { updateInkButton } from './InkPicker.js';
 import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';

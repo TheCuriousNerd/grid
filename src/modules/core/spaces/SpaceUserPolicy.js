@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // These are placement/selection rules, not runtime entity creation rules.
 // Restoring a world, replicating its authoritative state, and component-driven
 // spawning must continue to work while user editing is restricted.

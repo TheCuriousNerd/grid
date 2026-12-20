@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 
 // Canvas px per world unit — matches the legacy 256px-wide, 0.6-unit label

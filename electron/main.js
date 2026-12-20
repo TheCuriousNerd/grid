@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import crypto from 'crypto';
 import { ProfileReloadSessionStore } from './profile-reload-session.js';
 import {
@@ -16,11 +17,12 @@ import {
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createReleaseVerifier } from './release-verification.js';
 import electronUpdater from 'electron-updater';
 import { load as loadYaml } from 'js-yaml';
 
 import { startServer } from '../server/server.js';
-import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
+
 import { assertPatchedRuntime } from '../shared/runtime-security.js';
 import {
     createReleaseUpdater,
@@ -547,10 +549,7 @@ const storedGithubToken = () => {
     } catch {
         // No settings file yet, or unreadable — fall through.
     }
-    // Same precedence as the server's release check: stored token, then the
-    // environment, then the committed pre-public default (see
-    // server/github-token.js — revoked once the repository goes public).
-    return stored || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || DEFAULT_GITHUB_TOKEN;
+    return stored || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
 };
 const releaseUpdater = createReleaseUpdater({
     autoUpdater: autoUpdaterInstance,
@@ -560,6 +559,7 @@ const releaseUpdater = createReleaseUpdater({
         existsSync: fs.existsSync,
         joinPath: path.join
     }),
+    verifyRelease: createReleaseVerifier({ currentVersion: app.getVersion(), userData: userDataPath }),
     getAuthToken: storedGithubToken,
     getFeedConfig: () => releaseFeedConfig
 });

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { conversationText } from '../server/Conversations.js';

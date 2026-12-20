@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, webOrigin } from '../users/Privacy.js';
 import * as THREE from 'three';
 import { createVRMImportedAnimation } from './VRMImportedAnimation.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
@@ -105,8 +107,8 @@ export function configureModelLoaders({ renderer } = {}) {
  * decoders, so compressed glTF assets parse identically through the Model
  * component, file previews, and the AssetManager URL cache.
  */
-export function createModelGLTFLoader() {
-    return new GLTFLoader()
+export function createModelGLTFLoader(manager) {
+    return new GLTFLoader(manager)
         .setDRACOLoader(dracoLoader())
         .setKTX2Loader(ktx2Loader())
         .setMeshoptDecoder(MeshoptDecoder)
@@ -313,7 +315,7 @@ export function createModelGeometryMesh(geometry) {
  * Parse a model Blob into a standalone Object3D. Resource ownership transfers
  * to the caller, which must eventually call disposeModelAsset().
  */
-export async function parseModelAsset(blob, meta = {}) {
+export async function parseModelAsset(blob, meta = {}, grid = null) {
     if (!blob || typeof blob.arrayBuffer !== 'function') {
         throw new TypeError('A model Blob is required');
     }
@@ -345,8 +347,28 @@ export async function parseModelAsset(blob, meta = {}) {
     if (format === 'ply') {
         return createModelGeometryMesh(new PLYLoader().parse(await blob.arrayBuffer()));
     }
+    // Blob previews must not silently fetch third-party textures. Check the
+    // JSON chunk first, then enforce the approved origins at URL resolution.
+    const manager = new THREE.LoadingManager();
+    const policy = privacy(grid);
+    const approved = new Set();
+    if (policy && format !== 'fbx') {
+        const header = new DataView(await blob.slice(0, 20).arrayBuffer());
+        const json = header.byteLength === 20 && header.getUint32(0, true) === GLB_MAGIC
+            ? blob.slice(20, 20 + header.getUint32(12, true)) : blob;
+        const doc = JSON.parse(await json.text());
+        const urls = [...(doc.images || []), ...(doc.buffers || [])].map(item => item?.uri)
+            .filter(url => typeof url === 'string' && /^https?:/i.test(url) && webOrigin(url));
+        for (const url of new Set(urls.map(webOrigin))) {
+            if (await policy.allowScreen(null, url, urls)) approved.add(url);
+        }
+    }
+    manager.setURLModifier(url => {
+        if (/^(blob:|data:)/i.test(url) || approved.has(webOrigin(url))) return url;
+        throw new Error('Blocked external model resource. Use embedded textures and buffers.');
+    });
     if (format === 'fbx') {
-        return new FBXLoader().parse(await blob.arrayBuffer(), '');
+        return new FBXLoader(manager).parse(await blob.arrayBuffer(), '');
     }
 
     // Loading through a temporary object URL preserves the existing GLTFLoader
@@ -354,7 +376,7 @@ export async function parseModelAsset(blob, meta = {}) {
     const url = URL.createObjectURL(blob);
     try {
         const gltf = await new Promise((resolve, reject) => {
-            createModelGLTFLoader().load(url, resolve, undefined, reject);
+            createModelGLTFLoader(manager).load(url, resolve, undefined, reject);
         });
         return prepareModelGLTF(gltf);
     } finally {

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Grants are profile-local host records, never module-owned storage. Exact source
 // identity prevents a URL update or permission expansion from inheriting consent.
 export const SANDBOX_PERMISSIONS = Object.freeze([

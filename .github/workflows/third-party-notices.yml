@@ -1,0 +1,27 @@
+name: Third-party notices
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  notices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.22.1'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node scripts/check-signing-pins.mjs
+      - run: npm run test:runtime-security
+      - run: npm run notices:check
+      - run: npm run test:notices
+      - run: node --test test/lazy-adapter.test.mjs test/verify-release.test.mjs test/release-signing.test.mjs test/release-updater.test.mjs
+      - run: npm run test:core-images
+      - run: npm run build:web
+      - run: npm run build:core-image
+      - run: node scripts/verify-release.mjs build "$(git rev-parse HEAD)" dist-core-image

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Receive-only OSC/VMC subset. No wildcard dispatch, remote paths, input,
 // camera, configuration or avatar-loading messages are acted on.
 export const VMC_MAX_PACKET_BYTES = 32768;

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const AUDIO_MIXER_LIMITS = Object.freeze({
     maxBuses: 32,
     maxSendsPerBus: 8,

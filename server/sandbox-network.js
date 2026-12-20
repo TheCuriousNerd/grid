@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Anonymous HTTPS for opt-in sandbox modules. This helper has no HTTP route;
 // callers must authenticate the window/generation and declared grants first.
 import https from 'node:https';

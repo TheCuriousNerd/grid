@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     WORLD_SAVE_PREVIEW_HEIGHT,
     WORLD_SAVE_PREVIEW_MAX_BYTES,

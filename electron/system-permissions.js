@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The renderer selects an id, never an arbitrary URL or System Settings pane.
 const PANES = new Map([
     ['microphone', 'Privacy_Microphone'],

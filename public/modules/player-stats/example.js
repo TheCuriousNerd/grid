@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Install Player Stats first, then this separate dependent external module.
 export const manifest = {
     id: 'ext.stat-training', name: 'Stat Training', version: '0.1.0',

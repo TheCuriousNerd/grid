@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Isolated Electron 43 resource-boundary probe. Run from this checkout with
 // node_modules/.bin/electron scripts/probe-sandbox-process-resources.cjs.
 // It launches only disposable hidden windows and never uses Grid profile data.

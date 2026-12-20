@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { SpaceModuleUsage } from './SpaceModuleUsage.js';
 import { HookRegistry } from './HookRegistry.js';
 import { ModuleContext, createScopedGrid } from './ModuleContext.js';

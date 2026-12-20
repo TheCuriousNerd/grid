@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const SELECTION_DRAG_COLOR_SETTING = 'selectionDragColor';
 export const SELECTION_HIGHLIGHT_COLOR_SETTING = 'selectionHighlightColor';
 

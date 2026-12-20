@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const PERMISSIONS = [
     ['local-network', 'Local Network', 'Find nearby Grid peers and connect for shared spaces, chat, and file transfers.',
         'If peers are missing even with access enabled, switch Grid Zero off and back on in Local Network.'],

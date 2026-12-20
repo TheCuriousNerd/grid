@@ -1,16 +1,11 @@
 # Grid Module Interface — design
 
-Status: **design proposal, written 19 October 2026 against `main` at
-`a32bd300`. Nothing in this document is implemented yet.** It audits the
-boundary external modules have today, proposes the versioned interface that
-should replace it. The
-per-method catalog in Appendix A was generated from the live `api` objects of
-every `core.*` module on that commit and is a first classification to prune,
-not a decision.
-
-Related documents: the current runtime contract in
-[EXTENSION_API.md](./EXTENSION_API.md) and [HOT_RELOAD.md](./HOT_RELOAD.md),
-and the opt-in isolated runtime in [MODULE_SANDBOX.md](./MODULE_SANDBOX.md).
+This design proposal describes the checkout at `a32bd300` on 19 October
+2026. Its API counts, module inventory and examples belong to that snapshot.
+Code IDE now lives outside the Grid repository. The proposed package and
+catalog paths are design examples. For working module code, start with the
+[current runtime API](EXTENSION_API.md#current-runtime-api),
+[hot reload guide](HOT_RELOAD.md) and [module sandbox](MODULE_SANDBOX.md).
 
 ## 1. Why this exists
 

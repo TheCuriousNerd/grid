@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export async function captureDesktopStream(mediaDevices, shareComputerAudio = false) {
     if (typeof mediaDevices?.getDisplayMedia !== 'function') {
         throw new Error('Screen capture needs the Grid desktop app');

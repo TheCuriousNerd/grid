@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy } from '../users/Privacy.js';
 const HISTORY_FILE = 'direct_messages.json';
 const LEGACY_CACHE_KEY = 'directMessages:v1';
 const MAX_MESSAGES_PER_THREAD = 500;
@@ -24,6 +26,7 @@ export class DirectMessageManager {
     }
 
     async destroy() {
+        this.closed = true;
         this.network?.api?.off?.('direct-chat', this._handleSignedMessage);
         this._persistThreads();
         await this._persistQueue;
@@ -112,6 +115,11 @@ export class DirectMessageManager {
     }
 
     _handleSignedMessage(event) {
+        // Waiting for the user must never stall the network dispatch queue.
+        void this._receive(event);
+    }
+
+    async _receive(event) {
         const payload = event?.payload;
         const ownKey = this.users?.api?.getPublicKey?.();
         if (!event?.verified || !event.signer || !payload ||
@@ -130,6 +138,8 @@ export class DirectMessageManager {
             return;
         }
 
+        const policy = privacy(this.grid);
+        if (policy && (!(await policy.allow('messages', publicKey)) || this.closed)) return;
         const message = {
             ...payload,
             direction: 'in',

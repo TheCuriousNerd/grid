@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { GridEditor } from './editor/GridEditor.js';
 import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { ConfirmationDialog } from './ConfirmationDialog.js';
 import { UIManager } from './UIManager.js';
@@ -211,6 +213,8 @@ const CoreUI = {
         this.discBuilder.init();
         this.avatarEmotes = new AvatarEmotesWindow(grid, this.windowManager);
         this.avatarEmotes.init(ctx);
+        this.gridEditor = new GridEditor(grid, this.windowManager, this.worldInteractions);
+        this.gridEditor.restore(ctx?.previousState?.editorState);
         this.broadcastPanel = new BroadcastPanel(grid, this.windowManager);
         this.broadcastPanel.init(ctx, ctx?.previousState?.broadcastPanelState);
 
@@ -257,6 +261,10 @@ const CoreUI = {
         };
         const say = (message, color = '#cbd5e1', level = 'log') =>
             grid.modules.get('core.console')?.api?.log?.(message, color, level);
+        register('editor', () => grid.modules.get('core.ui')?.api?.openGridEditor?.(),
+            'Open Grid Editor for local code drafts', {
+                usage: 'editor', examples: ['editor'], category: 'Windows'
+            });
         register('broadcast', () => grid.modules.get('core.ui')?.api?.openBroadcast?.(),
             'Open saved cameras and display-capture output', {
                 usage: 'broadcast', examples: ['broadcast'], category: 'Cameras'
@@ -416,6 +424,7 @@ const CoreUI = {
         const welcomeTourState = reloading && this.welcomeTour
             ? this.welcomeTour.captureState()
             : null;
+        const editorState = reloading ? this.gridEditor?.captureState() : null;
         const broadcastPanelState = reloading && this.broadcastPanel
             ? this.broadcastPanel.captureState()
             : null;
@@ -423,7 +432,7 @@ const CoreUI = {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.gridEditor, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -450,6 +459,7 @@ const CoreUI = {
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.mobileKeyboardWidget = this.flatlandWidget = null;
+        this.gridEditor = null;
         this.windowLaunchers = null;
         this.pushToTalkWidget = null;
         this.fpsCounter = null;
@@ -467,19 +477,21 @@ const CoreUI = {
                 settingsSections,
                 moduleActions,
                 welcomeTourState,
-                broadcastPanelState
+                broadcastPanelState,
+                editorState
             };
         }
     },
 
     api: {
         openAvatarEmotes() { return this.avatarEmotes?.open(); },
+        openGridEditor(target) { return this.gridEditor?.open(target); },
         openBroadcast() { return this.broadcastPanel?.open(); },
         confirm(options) {
             return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
         },
         showNotification(text, duration) {
-            this.manager.showNotification(text, duration);
+            if (!this.grid?.modules?.get?.('core.users')?.privacy?.settings.dnd) this.manager.showNotification(text, duration);
         },
 
         addElement(element) {

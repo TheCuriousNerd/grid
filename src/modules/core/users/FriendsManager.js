@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const LAST_SEEN_CHECKPOINT_MS = 60_000;
 
 export class FriendsManager {
@@ -178,6 +179,8 @@ export class FriendsManager {
         if (!publicKey) return;
         const wasFriend = this.friends.has(publicKey);
         this.blockedUsers.add(publicKey);
+        const net = this.network?.manager;
+        if (net && !net.blockedPeers?.has(publicKey)) net.blockPeer?.(net.getPeerByPublicKey?.(publicKey) || { publicKey });
         this.incomingRequests.delete(publicKey);
         this.outgoingRequests.delete(publicKey);
         this.pendingRequestMessages.delete(publicKey);
@@ -193,6 +196,7 @@ export class FriendsManager {
 
     unblockUser(publicKey) {
         if (!publicKey || !this.blockedUsers.delete(publicKey)) return false;
+        this.network?.manager?.unblockPeer?.(publicKey);
         this._emit('user-unblocked', { publicKey });
         this._announceFriendsChanged(publicKey, 'unblocked');
         this._persist();
@@ -317,7 +321,7 @@ export class FriendsManager {
     }
 
     _handleFriendEvent(payload) {
-        if (!payload?.event) return;
+        if (!payload?.event || (this.users?.privacy && !payload.senderPublicKey)) return;
         const eventData = payload.event;
         const sender = payload.senderPublicKey;
         if (!sender) return;
@@ -333,6 +337,7 @@ export class FriendsManager {
 
         switch (eventData.event) {
             case 'request':
+                if (this.users?.privacy?.settings.requests === false || this.users?.privacy?.settings.dnd) return;
                 if (!this.incomingRequests.has(sender)) {
                     this.incomingRequests.set(sender, { message: eventData.message || '', timestamp: eventData.timestamp || Date.now() });
                     this.ui?.api?.showNotification?.('New friend request received', 3500);
@@ -341,6 +346,7 @@ export class FriendsManager {
                 }
                 break;
             case 'accept':
+                if (!this.outgoingRequests.has(sender)) return;
                 this.friends.set(sender, {
                     publicKey: sender,
                     status: 'online',
@@ -422,6 +428,7 @@ export class FriendsManager {
     }
 
     _announceFriendsChanged(publicKey, reason) {
+        this.presence?.manager?._markAppearanceChanged?.();
         this.grid.modules.emit?.('friends:changed', { publicKey, reason });
     }
 

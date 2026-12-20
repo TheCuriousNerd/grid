@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import crypto from 'node:crypto';
 
 export const BROADCAST_OUTPUT_TITLE = 'Grid Zero Broadcast';

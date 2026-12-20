@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { Privacy } from './Privacy.js';
 import { UserManager } from './UserManager.js';
 import { FriendsManager } from './FriendsManager.js';
 
@@ -6,6 +8,7 @@ export default {
         this.grid = grid;
         console.log('core.users loading...');
 
+        this.privacy = new Privacy(grid);
         this.manager = new UserManager(grid);
         await this.manager.init();
 
@@ -17,6 +20,7 @@ export default {
         // registered on our emitters (e.g. FriendsWindow) — are carried.
         const previous = ctx?.previousState;
         if (previous) {
+            if (previous.screens) this.privacy.screens = previous.screens;
             if (previous.remoteUsers) this.manager.remoteUsers = previous.remoteUsers;
             if (previous.userListeners) this.manager.eventListeners = previous.userListeners;
             if (previous.friendListeners) this.friends.eventListeners = previous.friendListeners;
@@ -55,12 +59,15 @@ export default {
         // Capture before FriendsManager.destroy() clears its emitter.
         const state = reloading
             ? {
+                screens: this.privacy?.screens,
                 remoteUsers: this.manager ? new Map(this.manager.remoteUsers) : null,
                 userListeners: this.manager ? new Map(this.manager.eventListeners) : null,
                 friendListeners: this.friends ? new Map(this.friends.eventListeners) : null,
             }
             : null;
 
+        this.privacy?.abort.abort();
+        this.privacy = null;
         this.friends?.destroy?.();
         this.manager?.destroy?.();
         this.manager = null;

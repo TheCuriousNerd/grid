@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Tabbed desktop browser windows for core.browser.
 //
 // Each window has one trusted shell page and one sandboxed WebContentsView per

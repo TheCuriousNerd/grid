@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { AVATAR_DISC_CENTER_HEIGHT, buildAvatarDiscLayers } from '../../../core/avatarDisc.js';
 import { AvatarEntity } from '../presence/entities/AvatarEntity.js';

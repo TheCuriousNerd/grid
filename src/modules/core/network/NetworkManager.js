@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, sharedProfile } from '../users/Privacy.js';
 import { isStandaloneRuntime, resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 import { MAX_SAVED_SERVERS, normalizeSavedServer, readSavedServers } from './SavedServers.js';
@@ -208,7 +210,9 @@ export class NetworkManager {
         this._lastConnectionsCheckAt = 0;
         this._connectionsRevision = 0;
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
-        this.discoverable = true; // Whether this client is discoverable by others
+        this.discoverable = false;
+        this.blockedRoutes = new Map();
+        this.joinedLinks = new Set(); // Explicit links for this socket only
         // Set when the stored preference could not be read, so this session is
         // hidden because Grid does not know rather than because it was asked.
         this.discoverabilityUnavailable = false;
@@ -281,7 +285,7 @@ export class NetworkManager {
         // Load saved discoverable preference BEFORE connecting
         const savedDiscoverable = await this._loadDiscoverableSetting();
         if (savedDiscoverable !== null) {
-            this.discoverable = savedDiscoverable;
+            this.discoverable = savedDiscoverable === true;
         }
 
         // Load recent connections
@@ -338,6 +342,9 @@ export class NetworkManager {
             this.connectedAt = Date.now();
             this.sessionCount += 1;
             this._identifySent = false;
+            this.challenge = null;
+            this.blockedRoutes.clear();
+            this.joinedLinks.clear();
             this._pendingSends = [];
             clearTimeout(this._identifyFallbackTimer);
             // Current servers immediately issue a nonce so this connection can
@@ -469,8 +476,8 @@ export class NetworkManager {
     }
 
     _resolveServerEndpoint() {
-        const saved = this.grid.modules.get('core.storage')?.api?.get?.('networkEndpoint', {}) || {};
-        const endpoint = resolveServerEndpoint(window.location, saved);
+        // Always dial the same authority approved before profile access.
+        const endpoint = resolveServerEndpoint(window.location);
 
         return {
             protocol: endpoint.wsProtocol,
@@ -480,15 +487,31 @@ export class NetworkManager {
         };
     }
 
+    refreshPrivacy() {
+        if (this._identifySent && this.challenge) {
+            void this._identify(...this.challenge).catch(() => this.ws?.close());
+        }
+    }
+
+    joinLink(peerId, join) {
+        if (!this.send({ type: 'join-link', peerId, join })) return;
+        if (join) this.joinedLinks.add(peerId);
+        else this.joinedLinks.delete(peerId);
+        this.grid.modules.get('core.presence')?.manager?._markAppearanceChanged?.();
+    }
+
     async _identify(challenge = null, serverPublicKey = null) {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
         const publicKey = this.crypto?.api?.getPublicKey?.() || null;
         const payload = {
-            ...currentUser,
+            ...sharedProfile(currentUser, privacy(this.grid)?.settings),
             publicKey: publicKey,
             discoverable: this.discoverable
         };
+        const socket = this.ws;
+        const settings = privacy(this.grid)?.settings;
         const normalizedChallenge = normalizeIdentifyChallenge(challenge);
+        if (normalizedChallenge) this.challenge = [challenge, serverPublicKey];
         let proof = null;
         if (normalizedChallenge && publicKey && this.crypto?.api?.sign) {
             proof = await this.crypto.api.sign({
@@ -509,6 +532,8 @@ export class NetworkManager {
             });
         }
 
+        if (socket !== this.ws) return;
+        if (settings !== privacy(this.grid)?.settings) return this._identify(challenge, serverPublicKey);
         const sent = this.send({
             type: 'identify',
             payload,
@@ -725,6 +750,7 @@ export class NetworkManager {
             || (data.signed ? data.signer : null)
             || this.getPeerById(fromPeerId)?.publicKey
             || null;
+        if (privacy(this.grid)?.blocked(senderPublicKey)) return true;
         if (!senderPublicKey) {
             console.warn('[Network] Dropping friend event without an authenticated sender');
             return true;
@@ -755,6 +781,7 @@ export class NetworkManager {
         }
 
         if (data.type === 'friend-event') {
+            if (!signer && privacy(this.grid)) return null;
             if (signer && !this._validateSignerMatchesPeer(fromPeerId, signer)) {
                 return null;
             }
@@ -809,7 +836,21 @@ export class NetworkManager {
     async _handleMessage(msg, receivedAt = Date.now()) {
         const ui = this.ui?.api;
 
+        const policy = privacy(this.grid);
+        const blocked = key => key && (this.blockedPeers.has(key) || policy?.blocked(key));
+        const hide = peer => {
+            if (!blocked(peer.publicKey) && !blocked(peer.id)) return false;
+            this.blockedRoutes.set(peer.id, peer.publicKey);
+            return true;
+        };
+        if (msg.from && (blocked(msg.from) || blocked(this.blockedRoutes.get(msg.from))
+            || blocked(this.getPeerById(msg.from)?.publicKey) || blocked(msg.data?.signer)
+            || blocked(msg.signer) || blocked(msg.fromPublicKey))) return;
         switch (msg.type) {
+            case 'link-ended':
+                this.joinedLinks.delete(msg.peerId);
+                this._renderPeerList();
+                break;
             case 'profile-access-denied':
                 if (this._profileAccessDenied || this._destroyed) break;
                 this._profileAccessDenied = true;
@@ -837,7 +878,7 @@ export class NetworkManager {
 
             case 'welcome':
                 this.clientId = msg.payload.id;
-                this.peers = msg.payload.peers;
+                this.peers = msg.payload.peers.filter(peer => !hide(peer));
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
@@ -849,9 +890,15 @@ export class NetworkManager {
 
             case 'peer-joined':
                 // Check if this peer is blocked (by publicKey for persistence)
-                if (msg.payload.publicKey && this.blockedPeers.has(msg.payload.publicKey)) {
+                if (hide(msg.payload)) {
                     console.log(`[Network] Ignoring peer-joined from blocked peer ${msg.payload.publicKey}`);
                     break;
+                }
+                const existing = this.peers.find(peer => peer.id === msg.payload.id);
+                if (existing && existing.publicKey === msg.payload.publicKey && msg.payload.publicKeyVerified) {
+                    Object.assign(existing, msg.payload);
+                    this._updateRemoteUsers();
+                    this._renderPeerList();
                 }
                 // Check if already exists to avoid dupes (though server shouldn't send dupes)
                 if (!this.peers.find(p => p.id === msg.payload.id)) {
@@ -883,6 +930,7 @@ export class NetworkManager {
             }
 
             case 'peer-left':
+                this.blockedRoutes.delete(msg.payload.id);
                 const peer = this.peers.find(p => p.id === msg.payload.id);
                 this.peers = this.peers.filter(p => p.id !== msg.payload.id);
                 // Remove from verified peers cache
@@ -953,7 +1001,7 @@ export class NetworkManager {
                     }
                     break;
                 }
-                if (await this._maybeHandleFriendEvent(msg.from, msg.data)) {
+                if (await this._maybeHandleFriendEvent(msg.from, msg.data) || msg.data?.type === 'friend-event') {
                     break;
                 }
                 this._emit('message', { from: msg.from, data: msg.data });
@@ -1000,7 +1048,7 @@ export class NetworkManager {
                     }
                 } else {
                     this._emit('broadcast', { from: msg.from, data: msg.data, verified: false });
-                    if (msg.data?.type && typeof msg.data.type === 'string') {
+                    if (msg.data?.type && msg.data.type !== 'friend-event' && typeof msg.data.type === 'string') {
                         this._emit(msg.data.type, { ...msg.data, fromPeerId: msg.from, verified: false });
                     }
                 }
@@ -1219,7 +1267,23 @@ export class NetworkManager {
     }
 
     async setDiscoverable(value) {
-        this.discoverable = value;
+        // Never announce an opt-in that could not be saved. Hide immediately.
+        const change = this.discoveryChange = Symbol();
+        const saved = !value || await this._saveDiscoverableSetting(true);
+        if (change !== this.discoveryChange) return;
+        if (!saved) {
+            value = false;
+            this.ui?.api?.showNotification?.('Could not save discovery. Staying hidden.');
+        }
+        this.discoverable = value === true;
+        // Match the mesh proof to the new visibility before announcing a join.
+        if (this.discoverable && this._identifySent && this.challenge) {
+            try { await this._identify(...this.challenge); }
+            catch { this.discoverable = false; }
+        }
+        if (change !== this.discoveryChange) return;
+        value = this.discoverable;
+        this.grid.modules.get('core.presence')?.manager?._markAppearanceChanged?.();
         // Notify server of visibility change
         this.send({
             type: 'visibility',
@@ -1227,7 +1291,12 @@ export class NetworkManager {
         });
         console.log(`Network discoverability set to: ${value}`);
         // Persist to storage
-        await this._saveDiscoverableSetting(value);
+        if (!value && !await this._saveDiscoverableSetting(false)) {
+            this.ui?.api?.showNotification?.('Hidden now. Could not save for next time.');
+        }
+        globalThis.document?.querySelectorAll?.('.gn-discoverable-input').forEach(el => { el.checked = this.discoverable; });
+        this._renderPeerList();
+        this.grid.modules.emit?.('privacy:changed');
     }
 
     openDiagnostics(tab = null) {
@@ -1572,7 +1641,7 @@ export class NetworkManager {
             pending,
             accept: accept === true,
             authorizedByPublicKey: this.crypto?.api?.getPublicKey?.() ?? null,
-            authorizedByName: currentUser?.name ?? null
+            authorizedByName: currentUser ? sharedProfile(currentUser, privacy(this.grid)?.settings).name : null
         }, { failure: 'Could not reach the local Grid server' });
 
         if (accept === true && result.connected && result.summary?.serverPublicKey) {
@@ -2322,6 +2391,10 @@ export class NetworkManager {
         if (!publicKey) return;
 
         this.blockedPeers.add(publicKey);
+        if (peer.id) this.blockedRoutes.set(peer.id, publicKey);
+        privacy(this.grid)?.accepted.delete('calls:' + publicKey);
+        privacy(this.grid)?.accepted.delete('messages:' + publicKey);
+        if (!this.users?.friends?.blockedUsers?.has(publicKey)) this.users?.api?.blockUser?.(publicKey);
         this.disconnectedPeers.delete(publicKey);
         console.log(`[Network] Blocked peer: ${publicKey}`);
         this._logDiagnostic('peer-blocked', {
@@ -2340,6 +2413,7 @@ export class NetworkManager {
     // Unblock a peer
     unblockPeer(publicKey) {
         if (!this.blockedPeers.delete(publicKey)) return false;
+        this.users?.api?.unblockUser?.(publicKey);
         console.log(`[Network] Unblocked peer: ${publicKey}`);
         this._logDiagnostic('peer-unblocked', {
             message: `Unblocked ${String(publicKey).slice(0, 12)}`
@@ -2669,8 +2743,8 @@ export class NetworkManager {
         if (!storage?.api?.setUserSetting) return;
 
         try {
-            await storage.api.setUserSetting('discoverable', value);
-            console.log(`[Network] Discoverable preference saved: ${value}`);
+            if (await storage.api.setUserSetting('discoverable', value) === false) return false;
+            return true;
         } catch (e) {
             console.error('[Network] Failed to save discoverable setting:', e);
         }

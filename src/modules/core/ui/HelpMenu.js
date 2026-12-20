@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { HELP_PAGES, getHelpPage } from './HelpContent.js';
 import { isHelpPageId } from './HelpRegistry.js';
 import { openOutboundLink, safeOutboundUrl } from './OutboundLinks.js';
@@ -1151,6 +1152,23 @@ export class HelpMenu {
                 font-size: 13px;
                 line-height: 1.55;
                 color: rgba(255,255,255,0.8);
+            }
+            .help-notices-filter {
+                width: 100%; box-sizing: border-box; margin: 10px 0 2px; padding: 10px;
+                color: inherit; background: rgba(0,0,0,.22); font-size: 16px;
+                border: 1px solid rgba(255,255,255,.22); border-radius: 7px;
+            }
+            .help-notice { border-top: 1px solid rgba(255,255,255,.12); }
+            .help-notice summary { padding: 8px 0; cursor: pointer; overflow-wrap: anywhere; }
+            .help-notice summary:hover, .help-notice[open] summary { color: #c7d2fe; }
+            .help-notice button {
+                font: inherit; color: #e0e7ff; cursor: pointer; padding: 6px 10px;
+                border-radius: 6px; border: 1px solid #818cf8; background: #312e81;
+            }
+            .help-notice button:hover { background: #4338ca; }
+            .help-article .help-notice pre {
+                white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+                max-height: 50vh; overflow: auto;
             }
             .help-article h3 {
                 font-size: 11px;

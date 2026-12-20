@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { CANVAS_TOOLS, SPATIAL_TOOLS } from './PointerPalette.js';
 import { createGraphicsResourcePane } from './FileDataView.js';
 import { createAvatarLimitSettings } from './AvatarLimitSettings.js';

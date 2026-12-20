@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Address-bar URL normalization shared by the external browser windows and
 // tests. Pure: no Electron imports, so Node test suites can exercise it.
 //

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { captureDesktopStream } from '../src/modules/core/desktops/captureDesktopStream.js';
 import { configureDesktopAudio, desktopAudioBackend, supportsDesktopAudio } from '../electron/desktop-audio.js';
 import assert from 'node:assert/strict';

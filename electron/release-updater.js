@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Packaged-build self-update, wrapping electron-updater.
 //
 // The server's /api/update routes can only fast-forward a git checkout; a
@@ -79,6 +80,7 @@ export function createReleaseUpdater({
     support,
     logger = console,
     getAuthToken = null,
+    verifyRelease,
     getFeedConfig = null
 }) {
     const state = {
@@ -87,6 +89,7 @@ export function createReleaseUpdater({
             ? (autoUpdater ? null : 'updater-unavailable')
             : (support?.reason || 'unsupported'),
         phase: 'idle', // idle | checking | available | downloading | downloaded | error
+        signer: null, source: null, verified: false,
         available: null, // { version, releaseDate, notes }
         progress: null, // { percent, transferred, total, bytesPerSecond }
         upToDate: null,
@@ -113,10 +116,10 @@ export function createReleaseUpdater({
     // an app restart. Headers remain useful for the corresponding asset
     // download, which follows the successful check's provider.
     const applyAuthToken = ({ configureFeed = false } = {}) => {
-        if (typeof getAuthToken !== 'function' || !autoUpdater) return;
+        if (!autoUpdater) return;
         let token = null;
         try {
-            token = getAuthToken() || null;
+            token = getAuthToken?.() || null;
         } catch (error) {
             logger?.warn?.('[ReleaseUpdater] Auth token unavailable:', error?.message || error);
         }
@@ -135,9 +138,19 @@ export function createReleaseUpdater({
                 autoUpdater.setFeedURL(feed);
             }
         }
+        return token;
+    };
+
+    let busy = false;
+    let approval = null;
+    let downloaded = null;
+    const invalidate = () => {
+        approval = downloaded = null;
+        Object.assign(state, { signer: null, source: null, verified: false, progress: null, available: null, upToDate: null });
     };
 
     const fail = (error) => {
+        invalidate();
         const message = String(error?.message || error || 'update failed').slice(0, 1000);
         state.phase = 'error';
         state.error = message;
@@ -150,25 +163,19 @@ export function createReleaseUpdater({
         // Downloads are explicit: a background check must never start pulling
         // a multi-hundred-MB build without the user asking.
         autoUpdater.autoDownload = false;
-        autoUpdater.autoInstallOnAppQuit = true;
+        // Only install() can authorize handoff. On macOS this also keeps
+        // Squirrel from staging the ZIP before we have verified its bytes.
+        autoUpdater.autoInstallOnAppQuit = false;
+        autoUpdater.allowDowngrade = false;
+        autoUpdater.disableWebInstaller = true;
         autoUpdater.on('checking-for-update', () => {
             state.phase = 'checking';
             state.error = null;
             state.hint = null;
             emit();
         });
-        autoUpdater.on('update-available', (info) => {
-            state.phase = 'available';
-            state.upToDate = false;
-            state.available = {
-                version: String(info?.version || '').slice(0, 100),
-                releaseDate: typeof info?.releaseDate === 'string' ? info.releaseDate : null,
-                notes: typeof info?.releaseNotes === 'string' ? info.releaseNotes.slice(0, 4000) : null
-            };
-            state.lastCheckedAt = new Date().toISOString();
-            emit();
-        });
         autoUpdater.on('update-not-available', () => {
+            invalidate();
             state.phase = 'idle';
             state.upToDate = true;
             state.available = null;
@@ -176,6 +183,7 @@ export function createReleaseUpdater({
             emit();
         });
         autoUpdater.on('download-progress', (progress) => {
+            if (state.phase !== 'downloading') return;
             state.phase = 'downloading';
             state.progress = {
                 percent: Number.isFinite(progress?.percent) ? Math.round(progress.percent * 10) / 10 : null,
@@ -185,10 +193,9 @@ export function createReleaseUpdater({
             };
             emit();
         });
-        autoUpdater.on('update-downloaded', () => {
-            state.phase = 'downloaded';
-            state.progress = null;
-            emit();
+        autoUpdater.on('update-downloaded', event => {
+            // This event alone is never evidence of authenticity.
+            if (state.phase === 'downloading' && approval) downloaded = event?.downloadedFile;
         });
         autoUpdater.on('error', fail);
     }
@@ -203,37 +210,71 @@ export function createReleaseUpdater({
         },
 
         async check() {
-            if (!state.supported) return snapshot();
+            if (!state.supported || busy || state.phase === 'installing') return snapshot();
+            busy = true;
+            invalidate();
             try {
-                applyAuthToken({ configureFeed: true });
-                await autoUpdater.checkForUpdates();
-            } catch (error) {
-                fail(error);
-            }
+                const token = applyAuthToken({ configureFeed: true });
+                const result = await autoUpdater.checkForUpdates();
+                if (result?.isUpdateAvailable && state.phase !== 'error') {
+                    const info = result.updateInfo;
+                    if (!verifyRelease) throw new Error('Release verification unavailable');
+                    const candidate = await verifyRelease(info, getFeedConfig?.(), token);
+                    if (state.phase === 'error') return snapshot();
+                    approval = candidate;
+                    state.phase = 'available';
+                    state.upToDate = false;
+                    state.available = { version: candidate.version, releaseDate: info.releaseDate || null, notes: null };
+                    state.signer = candidate.keyId;
+                    state.source = candidate.commit;
+                    state.lastCheckedAt = new Date().toISOString();
+                    emit();
+                }
+            } catch (error) { fail(error); }
+            finally { busy = false; }
             return snapshot();
         },
 
         async download() {
-            if (!state.supported) return snapshot();
-            if (state.phase !== 'available' && state.phase !== 'error') return snapshot();
+            if (!state.supported || busy || !approval || state.phase !== 'available') return snapshot();
+            busy = true;
             try {
                 state.phase = 'downloading';
-                state.error = null;
-                state.hint = null;
                 emit();
                 applyAuthToken();
-                await autoUpdater.downloadUpdate();
-            } catch (error) {
-                fail(error);
-            }
+                const files = await autoUpdater.downloadUpdate();
+                if (state.phase === 'error') return snapshot();
+                if (!downloaded || files?.length !== 1 || files[0] !== downloaded ||
+                    autoUpdater.downloadedUpdateHelper?.file !== downloaded) {
+                    throw new Error('Updater did not return one matching installer');
+                }
+                state.phase = 'verifying';
+                state.progress = null;
+                emit();
+                await approval.verify(downloaded);
+                if (state.phase !== 'error') {
+                    state.verified = true;
+                    state.phase = 'downloaded';
+                    emit();
+                }
+            } catch (error) { fail(error); }
+            finally { busy = false; }
             return snapshot();
         },
 
-        install() {
-            if (!state.supported || state.phase !== 'downloaded') return snapshot();
-            // Quits every window and swaps the installed build; the new
-            // version starts afterwards.
-            autoUpdater.quitAndInstall(false, true);
+        async install() {
+            if (!state.supported || busy || !approval || !state.verified || state.phase !== 'downloaded') return snapshot();
+            busy = true;
+            try {
+                // A cached package may have changed since download.
+                await approval.verify(downloaded);
+                if (!approval || !downloaded || autoUpdater.downloadedUpdateHelper?.file !== downloaded) {
+                    throw new Error('Installer changed after download');
+                }
+                state.phase = 'installing';
+                autoUpdater.quitAndInstall(false, true);
+            } catch (error) { fail(error); }
+            finally { busy = false; }
             return snapshot();
         }
     };

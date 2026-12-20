@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { webcrypto } from 'node:crypto';
 import { sha256Hex } from '../../server/server-identity.js';
 export async function makeSigningProfile() {

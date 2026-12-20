@@ -4,7 +4,7 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is patched Node.js 22.23.4+, 24.22.1+, or 26.12.1+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. Grid's branch-aware `engines` range and startup guard enforce the Node security-release floors even though `pdfjs-dist` 6 accepts older Node 22/24 releases.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is patched Node.js 22.23.4+, 24.22.1+, or 26.12.1+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 6, Express 5, `ws`, and `pdfjs-dist` 6. Grid's branch-aware `engines` range and startup guard enforce the Node security-release floors even though `pdfjs-dist` 6 accepts older Node 22/24 releases.
 
 Electron 43 is an intentional compatibility pin (the lockfile selects 43.8.3),
 not a rolling latest-version requirement. Preserve the macOS 12 and Windows
@@ -157,22 +157,22 @@ npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:legacy     # Legacy-format registry and built-in migrations
 npm run test:update     # Self-update service, routes, and guards
 npm run test:core-images # Verified core-image install, activation, boot, and rollback
-npm run test:feedback   # Alpha feedback module and GitHub/relay submission service
+npm run test:feedback   # GitHub Issues launcher and server tests
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:player-stats # Player Stats authority, privacy, persistence, and panels
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:avatars    # VRM avatars, identity disc formats, Identity Disk Builder
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
 npm run test:desktops   # OS screen/window sharing
-npm run test:code-ide   # Code IDE add-on
+npm run test:editor     # Built-in Grid Editor
 npm run test:build-mac  # macOS packaging/signing path guards
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
-npm run build:mac       # macOS package in dist-electron/; needs notarization credentials
+npm run build:mac       # Universal macOS package in dist-electron/; needs notarization credentials
 npm run build:mac:local # Signed, unnotarized local test build (not distributable)
 npm run build:mac:unsigned # Unsigned local packaging smoke build (not distributable)
 npm run build:win       # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
-npm run build:linux     # Linux AppImage for the host architecture in dist-electron/
+npm run build:linux     # Linux x64 and ARM64 AppImages in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
@@ -234,9 +234,10 @@ private paths or credentials. See `docs/CONSOLE_COMMANDS.md` for usage.
   coordinates force a server, a non-HTTP(S) page is local, and an ordinary web
   page otherwise probes for Grid. `LocalGridStore` mirrors document, blob,
   partial-transfer, GC, and statistics shapes; `LocalProfileTransport` omits
-  machine-wide app-settings. Network/update/server feedback surfaces stand down
-  explicitly. Server-backed and standalone profiles/data are separate; use
-  world export/import to move between them.
+  machine-wide app-settings. Network and update services stand down.
+  The feedback button opens GitHub Issues in a new browser tab. Server-backed
+  and standalone profiles and data are separate. Use world export and import
+  to move between them.
 - `npm run build:web` emits hosted `dist/` and self-contained `dist/grid.html`.
   A saved `file://` copy keeps IndexedDB persistence but cannot fetch sibling
   Draco/Basis decoders or PDF cmaps/fonts/WASM, and URL-installed modules need
@@ -318,7 +319,7 @@ src/
     ├── console/                    In-world console and module commands
     ├── legacy/                     Registry of deprecated formats and their migrations
     ├── update/                     Self-update surface for source checkouts
-    └── feedback/                   Hosted alpha-feedback launcher; local API compatibility
+    └── feedback/                   GitHub Issues launcher
 
 electron/main.js                    Electron process and embedded HTTP server
 electron/release-updater.js         Packaged-build update state machine (electron-updater)
@@ -357,7 +358,8 @@ Boot-time core images and live HMR are separate. `npm run build:core-image`
 bundles every ordered `core.*` definition into one hashed ESM graph for a clean
 next boot; partial images are rejected. Vite HMR remains the live source-edit
 path. Unsigned images require the host-only Developer Mode switch, while normal
-packaged use requires an Ed25519 signer trusted by the recovery runtime. See
+packaged use requires both Ed25519 and ML-DSA-65 signatures from a trusted core key pair.
+Signing and verifying signed artifacts require a runtime with native ML-DSA support (patched Node 24 or 26, or packaged Electron). See
 `docs/CORE_IMAGES.md`.
 
 The ordered IDs/API/data schema in `shared/core-image-contract.js`, definitions
@@ -403,11 +405,8 @@ Properties for a user decision; never infer orientation or silently migrate
 those report-only records. `test/legacy-manager.test.mjs` covers both boundaries.
 `core.update` fronts the backend's guarded `/api/update` routes; privileged
 update operations remain host-only.
-`core.feedback` is a non-essential, isolated alpha surface: it registers one
-managed circular widget that opens the hosted feedback site's alpha access link
-through `core.browser`. The hosted form submits to its own same-origin guarded service;
-Grid's local `/api/feedback` routes remain only for compatibility with direct
-API callers and are not the launcher submission path.
+`core.feedback` opens GitHub Issues in a Grid browser panel on desktop or
+a new web tab. Never send a real report during testing.
 Do not reorder it casually. `browser` sits near the end of the creator/content
 group because it registers a window kind and a console command, and its
 placed-panel owner gate reads `core.users`. `desktops` follows it because Screen
@@ -1711,30 +1710,16 @@ also requires Apple notarization credentials in the environment — so does plai
 NSIS Windows target and the mac zip target exist for the updater; dmg and
 portable remain for manual installs.
 
-While the repository is PRIVATE, the publish config carries `private: true`
-(baked into `app-update.yml`) and every updating machine needs a GitHub token
-with repo read access. Store one from Cyberdeck → System — it persists in the
-machine-wide `grid_data/app_settings.json`, is read live by the server-side
-release check and by Electron's release downloader, and is reported outward
-only as configured/not-configured — or set `GH_TOKEN` in the environment
-(packaged apps launched from Finder/Explorer have no shell environment, which
-is what the stored token exists to cover). Use a fine-grained read-only token.
+Public GitHub updates need no credentials. Keep npm's top-level private
+flag independent of the GitHub release feed. Private feeds may use an
+operator's read-only token in Cyberdeck → System or GH_TOKEN / GITHUB_TOKEN.
 The packaged source of truth is `resources/app-update.yml`: electron-builder
 strips its `build` field from the packaged `package.json`. Before every check,
 rebuild `autoUpdater`'s GitHub feed from that config and pass the current token
 as the provider token; request headers alone do not select
 `PrivateGitHubProvider`. Reconfiguring each check also makes a stored, replaced,
 or cleared token take effect without restarting the app.
-For the current pre-public friends-testing phase, `server/github-token.js`
-additionally carries a committed fine-grained read-only default token at the
-LOWEST precedence, so fresh installs update without setup. When the repository
-goes public, REVOKE that token on GitHub and null the constant — deleting the
-line is not enough, git history keeps the value. Beyond that temporary
-default, do not embed a token in a distributed build: anyone can extract it,
-and it grants repo read. Before distributing to real users, either make
-the repository (and its releases) public — then REMOVE `private: true` and
-rebuild — or publish artifacts to a separate public releases-only repository
-and point `build.publish` (and package.json `repository`) at it.
+Never embed a GitHub credential in the source or distribution.
 
 macOS signing: `mac.hardenedRuntime` is on with
 `build/entitlements.mac.plist` (allow-jit + unsigned-executable-memory for
@@ -2465,7 +2450,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Legacy migrations | `npm run test:legacy`; re-detect before each write, sequential bulk results and report-only retention, manual model up-axis review, foreign identity isolation, and refusal while `legacyFiles` is pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, GitHub HTTPS fetches require an independently authenticated exact branch SHA, unverifiable transports fail closed, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
-| Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
+| GitHub Issues widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens GitHub Issues on desktop and web, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
 | Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, `npm run test:live-movement`, `node --test test/group-transform.test.mjs`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, interior selection dragging, shared-center multi-transform without reparenting, cross-parent before/after hierarchy insertion and failure rollback, spawn/persist/reload/select/transform/delete/restore, bounded drawing and one-transaction erase, hidden-root raycast exclusion, transient permission-checked transform previews that stay out of snapshots/revisions/undo until final commit, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
 | Ground, colliders, and space movement | `npm run test:components`, `npm run test:physics`, `npm run test:spaces`, `npm run test:objects`, and `node --test test/scene-environment.test.mjs`; shared finite render/Walk/physics floor bounds, no outside fallback floor, below-floor reload preservation, rotated collider parity, active-layer owner/admin teleport policy, independent spawn/general restrictions, origin fallback, Walk-only fall recovery, and handled/Flatland/touch double-click behavior |
 | Managed window/confirmation | `npm run test:windows`; desktop/placed drag/resize/scroll/maximize including flush frames/exterior grips/guest clearance, privacy/replicated resizing, retract/persistence/owner unload/UI reload; confirmation must await, abort with lifecycle, fail closed, and recheck changed targets after approval |

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
@@ -106,39 +107,35 @@ test('an unsupported updater refuses every verb without touching electron-update
 
 test('a supported updater configures explicit downloads and walks the state machine', async () => {
     const autoUpdater = makeAutoUpdater();
+    let checks = 0;
     const updater = createReleaseUpdater({
-        autoUpdater,
-        support: { supported: true },
-        logger: quietLogger
+        autoUpdater, support: { supported: true }, logger: quietLogger,
+        verifyRelease: async info => ({ ...info, keyId: 'test', verify: async () => { checks++; } })
     });
     const phases = [];
-    updater.onChange((state) => phases.push(state.phase));
-
-    assert.equal(autoUpdater.autoDownload, false, 'a check must never silently start a download');
-    assert.equal(autoUpdater.autoInstallOnAppQuit, true);
-
-    await updater.check();
-    autoUpdater.emit('checking-for-update');
-    autoUpdater.emit('update-available', { version: '0.2.0', releaseDate: '2026-07-01' });
-    let state = updater.getState();
-    assert.equal(state.phase, 'available');
+    updater.onChange(state => phases.push(state.phase));
+    assert.equal(autoUpdater.autoDownload, false);
+    assert.equal(autoUpdater.autoInstallOnAppQuit, false);
+    autoUpdater.checkForUpdates = async () => {
+        autoUpdater.emit('checking-for-update');
+        return { isUpdateAvailable: true, updateInfo: {version: '0.2.0'} };
+    };
+    autoUpdater.downloadUpdate = async () => {
+        autoUpdater.emit('download-progress', { percent: 41.239, transferred: 10, total: 24, bytesPerSecond: 5 });
+        assert.equal(updater.getState().progress.percent, 41.2);
+        autoUpdater.downloadedUpdateHelper = {file: '/test'};
+        autoUpdater.emit('update-downloaded', { downloadedFile: '/test' });
+        assert.equal(updater.getState().verified, false);
+        return ['/test'];
+    };
+    const state = await updater.check();
     assert.equal(state.available.version, '0.2.0');
     assert.equal(state.upToDate, false);
-
-    await updater.download();
-    autoUpdater.emit('download-progress', { percent: 41.239, transferred: 10, total: 24, bytesPerSecond: 5 });
-    state = updater.getState();
-    assert.equal(state.phase, 'downloading');
-    assert.equal(state.progress.percent, 41.2);
-
-    autoUpdater.emit('update-downloaded');
-    state = updater.getState();
-    assert.equal(state.phase, 'downloaded');
-    assert.equal(state.progress, null);
-
-    updater.install();
+    assert.equal((await updater.download()).verified, true);
+    await updater.install();
+    assert.equal(checks, 2);
     assert.deepEqual(autoUpdater.calls.at(-1), ['install', false, true]);
-    assert.deepEqual(phases, ['checking', 'available', 'downloading', 'downloading', 'downloaded']);
+    assert.deepEqual(phases, ['checking', 'available', 'downloading', 'downloading', 'verifying', 'downloaded']);
 });
 
 test('up to date and error paths report instead of hanging', async () => {
@@ -173,13 +170,15 @@ test('the auth token is resolved fresh per verb and never lingers after clearing
         autoUpdater,
         support: { supported: true },
         logger: quietLogger,
-        getAuthToken: () => token
+        getAuthToken: () => token,
+        verifyRelease: async info => info
     });
 
     await updater.check();
     assert.equal(autoUpdater.requestHeaders, null, 'no token means no auth header');
 
     token = 'stored-token';
+    autoUpdater.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: {version: '0.2.0'} });
     await updater.check();
     assert.equal(autoUpdater.requestHeaders.authorization, 'Bearer stored-token',
         'a token stored after construction reaches the next check');
@@ -384,4 +383,20 @@ test('deletion distinguishes a missing route from an image missing on a supporte
     await assert.rejects(manager.deleteCoreImage('image'), /Restart Grid before deleting/);
     globalThis.fetch = async () => new Response(JSON.stringify({ deleted: true, imageId: 'image' }));
     assert.deepEqual(await manager.deleteCoreImage('image'), { deleted: true, imageId: 'image' });
+});
+
+test('public Grid feed keeps npm private and needs no release token', async () => {
+    const { default: pkg } = await import('../package.json', { with: { type: 'json' } });
+    assert.equal(pkg.private, true);
+    const feed = githubReleaseFeedFromPackage(pkg);
+    assert.equal(feed.private, false);
+    assert.equal(pkg.build.publish[0].token, undefined);
+    const autoUpdater = makeAutoUpdater();
+    const updater = createReleaseUpdater({
+        autoUpdater, support: makeSupport(), logger: quietLogger,
+        getAuthToken: () => null, getFeedConfig: () => feed
+    });
+    await updater.check();
+    assert.deepEqual(autoUpdater.feedConfigs.at(-1), feed);
+    assert.equal(autoUpdater.requestHeaders, null);
 });

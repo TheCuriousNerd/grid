@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const AXES = ['x', 'y', 'z'];
 
 function cloneJSON(value, fallback = null) {

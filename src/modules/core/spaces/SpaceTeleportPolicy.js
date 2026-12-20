@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Resolve the active layer and role on every action. Overlay policy must not
 // restrict navigation, and a visiting layer's role belongs to its remote owner.
 export function getSpaceTeleportRestriction(grid, kind = 'general') {

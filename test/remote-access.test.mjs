@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { makeSigningProfile, signedRequest, claimServerOwner } from './helpers/server-owner.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

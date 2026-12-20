@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { deflateSync } from 'node:zlib';
 
 const n = (name, props = [], children = []) => ({ name, props, children });

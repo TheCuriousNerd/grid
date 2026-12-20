@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { ANIMATION_LIMITS } from '../components/AnimationAssets.js';
 
 /** Enumerate authored target locations only; payloads and extension data are opaque. */

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const BROADCAST_OUTPUT_TITLE = 'Grid Zero Broadcast';
 
 // The parent renders its existing scene into the child's canvas. The child

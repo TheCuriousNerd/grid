@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const MAX_SOURCES = 128;
 const MAX_NAME_LENGTH = 160;
 const MAX_IMAGE_DATA_URL_LENGTH = 400_000;

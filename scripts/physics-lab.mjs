@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Headless Physics Lab scorecard. Runs every scenario in
 // src/modules/core/physics/PhysicsScenarios.js against PhysicsWorld and prints
 // each measured check against its expectation.

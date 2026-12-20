@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { GRID_ICON_NODES } from './icons.generated.js';
 
 export const GRID_ICON_TOKEN_PREFIX = 'grid:';

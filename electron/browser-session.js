@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Shared hardening for every Electron session that renders arbitrary browsed
 // pages. Pure: no Electron imports, so Node test suites can exercise it. The
 // caller supplies `fromPartition` (normally Electron's `session.fromPartition`)

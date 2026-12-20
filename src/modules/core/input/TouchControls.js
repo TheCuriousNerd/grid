@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Touch driving for Grid: a thumb joystick for movement, a drag area for
 // camera look, and the screen edges for altitude.
 //

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { signedRequest } from './helpers/server-owner.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -314,6 +315,40 @@ test('two servers connect over the authenticated public path and join the mesh',
     assert.equal(completed.connected, true);
     await waitFor(() => p2pA.peers.size === 1 && p2pB.peers.size === 1,
         'the confirmed public connection did not form a mesh link');
+
+    // Linking servers does not automatically list profiles on either side.
+    const sockets = [];
+    t.after(() => sockets.forEach(ws => ws.terminate()));
+    async function openClient(server, name, discoverable) {
+        const user = await createProfile();
+        const ws = new WebSocket('ws://127.0.0.1:' + server.port);
+        sockets.push(ws);
+        const frames = [];
+        ws.on('message', bytes => frames.push(JSON.parse(bytes.toString())));
+        const challenge = await waitFor(() => frames.find(m => m.type === 'identify-challenge'), 'challenge');
+        const payload = { name, publicKey: user.publicKey, discoverable };
+        const data = { type: 'identify', at: Date.now(), ...challenge.payload, payload };
+        const send = m => ws.send(JSON.stringify(m));
+        send({ type: 'identify', payload, proof: { data, signer: user.publicKey, signature: await user.sign(data) } });
+        const welcome = await waitFor(() => frames.find(m => m.type === 'welcome'), 'welcome');
+        assert.equal(welcome.payload.peers.length, 0);
+        return { frames, send, join: join => send({ type: 'join-link', join, peerId: [...server.getP2P().peers.keys()][0] }) };
+    }
+    const a = await openClient(serverA, 'LAN only', true);
+    const b = await openClient(serverB, 'Hidden', false);
+    const joined = client => client.frames.find(m => m.type === 'peer-joined');
+    a.join(true);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(!joined(b), 'link still private on B');
+    b.join(true);
+    await waitFor(() => joined(a) && joined(b), 'direct link should work even when discovery is off');
+    assert.equal(joined(a).payload.publicKeyVerified, true);
+    b.join(false);
+    await waitFor(() => a.frames.some(m => m.type === 'peer-left'), 'leaving retracts the announcement');
+    a.send({ type: 'broadcast', data: { type: 'after-leave' } });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(!b.frames.some(m => m.data?.type === 'after-leave'));
+
 });
 
 test('the public listener refuses every renderer, storage, and admin route', async (t) => {

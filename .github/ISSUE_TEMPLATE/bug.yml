@@ -1,0 +1,59 @@
+name: Bug report
+description: Describe a problem you can reproduce in Grid Zero.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Treat this report as public. Email grid@thecuriousnerd.com privately for security issues or conduct reports.
+        Remove account details, paths, tokens, private URLs and personal data. Never upload grid_data, vaults or private spaces.
+
+        The examples below use a fictional report titled **[Bug] Undo removes a moved cube**.
+  - type: input
+    id: version
+    attributes:
+      label: Grid version or commit
+      placeholder: "Version from your build or git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Where did it happen?
+      multiple: true
+      options:
+        - Electron desktop
+        - Browser connected to a Grid server
+        - Standalone browser or saved HTML
+        - Server or command line
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system, device and browser version if applicable
+      placeholder: |-
+        Windows 11 on a laptop running the desktop app.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use a fresh space and sample files if possible. Mention optional modules, core images or multiple peers involved.
+      placeholder: |-
+        1. Add a cube to an empty space.
+        2. Drag the cube to the right and release it.
+        3. Press Ctrl+Z once.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+      description: Include how often this happens and any relevant redacted error text.
+      placeholder: |-
+        I expected the cube to move back to its starting position. It disappeared in two of three attempts.
+    validations:
+      required: true

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Ownership and webPreferences policy for in-Grid browser panels. Pure: no
 // Electron imports, so Node test suites can exercise it (same contract as
 // browser-urls.js and browser-session.js).

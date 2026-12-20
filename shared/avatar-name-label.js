@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Small public profile payload, shared by persistence and presence boundaries.
 export function normalizeAvatarNameLabel(value) {
     const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { boneModelObjectId, drivesModelBone } from './ModelBonePose.js';
 import { modelAttachmentTargetMatrix } from './ModelAttachmentTargets.js';
 import { attachmentPropertiesForWorldMatrix, resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';

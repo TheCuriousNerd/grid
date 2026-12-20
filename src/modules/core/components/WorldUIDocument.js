@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const NODE_TYPES = new Set([
     'canvas', 'panel', 'text', 'image', 'button', 'input', 'scroll'
 ]);

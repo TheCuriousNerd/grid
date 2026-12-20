@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * SpaceMap - a window (M key) for navigating spaces and managing layers.
  *

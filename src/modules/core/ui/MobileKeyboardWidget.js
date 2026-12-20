@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { setGridIcon } from './icons/GridIcon.js';
 
 export const MOBILE_KEYBOARD_WIDGET_KIND = 'core.ui:mobile-keyboard';

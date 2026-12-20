@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { AVATAR_DISC_CROUCH_DROP, normalizeAvatarModel, normalizeAvatarScale } from '../../../../shared/avatar-model.js';
 import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';

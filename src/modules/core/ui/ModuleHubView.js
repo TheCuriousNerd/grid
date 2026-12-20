@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     BUNDLED_MODULES, DEFAULT_MODULE_REGISTRY, MODULE_REGISTRIES_KEY,
     catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon,

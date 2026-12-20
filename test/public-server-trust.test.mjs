@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -34,15 +35,15 @@ function summary(overrides = {}) {
     };
 }
 
-test('a friend-owned server with a valid claim connects without asking', () => {
+test('a new friend-owned server with a valid claim still asks', () => {
     const decision = evaluateServerTrust(summary(), {
         friendKeys: [FRIEND],
         peerNames: { [FRIEND]: 'Ada' }
     });
     assert.equal(decision.state, TRUST_STATES.VERIFIED_FRIEND);
     assert.equal(decision.canConnect, true);
-    assert.equal(decision.requiresConfirmation, false);
-    assert.equal(isAutomaticTrustState(decision.state), true);
+    assert.equal(decision.requiresConfirmation, true);
+    assert.equal(isAutomaticTrustState(decision.state), false);
     assert.match(decision.title, /Ada/);
 });
 
@@ -129,7 +130,7 @@ test('a moving-forward generation on the same owner still connects', () => {
         friendKeys: [FRIEND],
         pin
     });
-    assert.equal(decision.state, TRUST_STATES.VERIFIED_FRIEND);
+    assert.equal(decision.state, TRUST_STATES.PREVIOUSLY_TRUSTED);
 });
 
 test('an unverifiable claim is refused rather than downgraded', () => {

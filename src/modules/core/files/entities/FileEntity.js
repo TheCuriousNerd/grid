@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { flatlandSourceMaterial } from '../../../../core/FlatlandDepth.js';
 import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
@@ -2251,7 +2252,7 @@ export class FileEntity extends Entity {
             name: this.data.name,
             mimeType: this.data.mimeType,
             maxSplats
-        });
+        }, this.grid);
     }
 
     // STL/PLY parse to raw geometry with no material or scene graph; wrap in

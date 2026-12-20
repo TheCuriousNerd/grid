@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Only call on newly imported or cloned folder metadata. Expanded children
 // use their own saved flags and must never depend on the viewer's settings.
 export function disableImportedChildBobbing(children) {

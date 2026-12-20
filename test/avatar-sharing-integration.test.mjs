@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { Privacy } from '../src/modules/core/users/Privacy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -65,10 +67,12 @@ async function client(name, dir, port) {
         getBlockedUsers: () => [], isFriend: () => false, addRemoteUser() {}, removeRemoteUser() {}, getRemoteUsers: () => [] } });
     modules.set('core.spaces', { api: { getContext: () => context, getActiveLayer: () => 0, getSpaceComponents: () => [] } });
     modules.set('core.permissions', { api: { canUserVisitLayer: () => true } });
+    modules.get('core.users').privacy = new Privacy(grid);
     const net = new NetworkManager(grid);
+    net.discoverable = true; // These participants explicitly join the test roster.
     modules.set('core.network', { manager: net, api: { ...bind(net,
         ['broadcast', 'sendMessage', 'sendSignedToPeer', 'getPeerById', 'getPeerByPublicKey', 'on', 'off']),
-    getConnectionStatus: () => net.connectionStatus } });
+    getPeers: () => net.peers, getConnectionStatus: () => net.connectionStatus } });
     const presence = new PresenceManager(grid);
     modules.set('core.presence', { manager: presence, api: bind(presence,
         ['getLocalPresence', 'getPresence', 'isColocated', 'getColocatedPublicKeys']) });
@@ -149,8 +153,12 @@ test('automatic primary/fallback avatar loading crosses real signed transport an
         await until(() => owner.net.getPeerByPublicKey(viewer.key)?.publicKeyVerified
             && viewer.net.getPeerByPublicKey(owner.key)?.publicKeyVerified, 'verified identities');
         owner.announce(); viewer.announce();
-        await until(() => viewer.presence.isColocated(owner.key, { requireActivity: true })
-            && owner.presence.isColocated(viewer.key, { requireActivity: true }), 'same-space presence');
+        await until(() => {
+            owner.presence._broadcastPresence();
+            viewer.presence._broadcastPresence();
+            return viewer.presence.isColocated(owner.key, { requireActivity: true })
+                && owner.presence.isColocated(viewer.key, { requireActivity: true });
+        }, 'same-space presence');
     };
     await introduce();
     // Emotes use the same authenticated peer channel, with a short-lived pose

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Renderer reload continuity belongs to this process and this exact window.
 // No credentials go to disk, URLs, localStorage, or sessionStorage.
 export class ProfileReloadSessionStore {

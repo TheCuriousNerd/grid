@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * Where composed identity discs come from: the bridge out of a classic
  * pattern, a gallery of authored starting points, and a generator seeded by

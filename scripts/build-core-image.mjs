@@ -1,9 +1,13 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { readSigningKeys } from './signing-keys.mjs';
+import { gridEditorPlugin } from './grid-editor-bundle.mjs';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { noticesPlugin } from './third-party-notices.mjs';
 import { build as viteBuild } from 'vite';
 
 import {
@@ -11,7 +15,8 @@ import {
     CORE_IMAGE_DATA_SCHEMA,
     CORE_IMAGE_FORMAT,
     CORE_IMAGE_FORMAT_VERSION,
-    CORE_IMAGE_MODULE_IDS
+    CORE_IMAGE_MODULE_IDS,
+    defaultCoreImageShellRange
 } from '../shared/core-image-contract.js';
 import {
     computeCoreImageId,
@@ -97,7 +102,9 @@ async function main() {
     const version = argument('--version', packageInfo.version);
     const commit = argument('--commit', gitCommit());
     const channel = argument('--channel', 'development');
-    const requiresShell = argument('--requires-shell', `>=${packageInfo.version} <0.1.0`);
+    // A separately labelled branch image cannot inherit a release's test results.
+    const verified = version === packageInfo.version ? packageInfo.verifiedCoreShells?.[version] : [];
+    const requiresShell = argument('--requires-shell', defaultCoreImageShellRange(packageInfo.version, verified));
     const outputRoot = path.resolve(repoRoot, argument('--out-dir', 'dist-core-image/image'));
     const artifactRoot = path.dirname(outputRoot);
     const signingKeyPath = argument(
@@ -106,9 +113,15 @@ async function main() {
     );
     const keyId = argument('--key-id', process.env.GRID_CORE_IMAGE_SIGNING_KEY_ID || null);
 
+    const mlPath = argument('--ml-dsa-65-key', process.env.GRID_CORE_IMAGE_ML_DSA_65_KEY_PATH || null);
+    if ((signingKeyPath || mlPath || keyId) && !(signingKeyPath && mlPath && keyId)) {
+        throw new Error('Core signing requires --signing-key, --ml-dsa-65-key and --key-id together');
+    }
+
     await viteBuild({
         root: repoRoot,
         configFile: false,
+        plugins: [gridEditorPlugin(), noticesPlugin()],
         // Images are mounted below an image-specific API URL. Worker assets
         // must stay relative to their importing chunk, never the shell root.
         base: './',
@@ -153,8 +166,11 @@ async function main() {
     manifest.imageId = computeCoreImageId(manifest);
 
     if (signingKeyPath) {
-        if (!keyId) throw new Error('--key-id is required with --signing-key');
-        const privateKey = fs.readFileSync(path.resolve(signingKeyPath));
+        // Independent signers can use their own IDs. Never label another pair
+        // with an ID already trusted by this shell.
+        const trust = JSON.parse(fs.readFileSync(path.join(repoRoot, 'server/core-image-trusted-keys.json'), 'utf8'));
+        const pins = Object.hasOwn(trust, keyId) ? trust[keyId] : undefined;
+        const privateKey = readSigningKeys(path.resolve(signingKeyPath), path.resolve(mlPath), pins);
         manifest.signature = signCoreImageManifest(manifest, privateKey, keyId);
     }
 

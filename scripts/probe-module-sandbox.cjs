@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Electron 43 runtime probes. Serves a minified fixture on an isolated loopback
 // origin, matching packaged Grid's HTTP renderer topology. No production data.
 const {app,BrowserWindow}=require('electron');

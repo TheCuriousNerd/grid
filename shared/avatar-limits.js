@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const AVATAR_LIMITS_SETTING = 'avatarResourceLimits';
 const MIB = 1024 * 1024;
 export const AVATAR_LIMIT_MAX = Object.freeze({ bytes: 1024 * MIB, elements: 64_000_000,

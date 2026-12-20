@@ -27,7 +27,10 @@ command.
 |---|---|
 | `npm run test:console` | Console manager and command lifecycle |
 | `npm run test:minimap` | Minimap and space-map behavior |
-| `npm run test:widgets` | Widget manager and FPS widget |
+| `npm run test:widgets` | Widget manager, buttons, panels and layout |
+| `npm run test:feedback` | GitHub Issues launcher and feedback service tests |
+| `npm run test:player-stats` | Player Stats, shared panels and real transport |
+| `npm run test:standalone` | Browser storage and server detection |
 | `npm run test:windows` | Managed desktop/placed windows |
 | `npm run test:objects` | Objects menu and world-object workflows |
 | `npm run test:files` | File manager and transfer behavior |
@@ -41,9 +44,11 @@ command.
 
 `npm run test:templates` remains a compatibility alias for existing automation.
 
-Some focused files are not currently included in a package script. Check
-`test/*.test.mjs` when changing camera/FOV, media controls, file-type support,
-scene environment, navigation, user settings, or network-console behavior.
+Use `npm run` for the full list, including `test:camera`, `test:navigation`,
+`test:users` and `test:network`. For tests outside these scripts, check
+`test/*.test.mjs` and each add-on’s `test/` directory. Run
+`node --test test/licensing.test.mjs` and `node scripts/licensing.mjs check`
+for changes to the license inventory.
 
 Renderer changes still need live UI verification. A passing Node suite does not
 exercise Vite/Electron rendering, drag/drop, WebGL, WebXR device behavior, or

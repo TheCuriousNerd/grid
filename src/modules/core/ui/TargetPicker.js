@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const TARGET_PICKER_STYLES = `
     .ce-target-picker { display:flex;flex-direction:column;gap:4px;min-width:0; }
     .ce-target-picker-row { display:flex;gap:4px;min-width:0; }

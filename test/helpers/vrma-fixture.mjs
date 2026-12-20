@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export function makeVRMABlob(mutate = () => {}) {
     const binary = new Float32Array([
         0, 1, 2,

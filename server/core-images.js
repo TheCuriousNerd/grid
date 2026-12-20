@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { signBoth, verifyBoth, ML_BYTES } from '../shared/dual-signature.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,20 +48,20 @@ export function signCoreImageManifest(manifest, privateKey, keyId) {
     if (typeof keyId !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(keyId)) {
         throw new CoreImageError('A signing key id is required', { code: 'invalid-signing-key' });
     }
-    const key = privateKey?.type === 'private'
-        ? privateKey
-        : crypto.createPrivateKey(privateKey);
-    if (key.asymmetricKeyType !== 'ed25519') {
-        throw new CoreImageError('Core images must be signed with an Ed25519 key', {
-            code: 'invalid-signing-key'
-        });
-    }
     const payload = Buffer.from(canonicalJson(coreImageSignaturePayload(manifest)), 'utf8');
+    const signatures = signBoth(payload, privateKey);
     return {
-        algorithm: 'ed25519',
+        algorithm: 'ed25519+ml-dsa-65',
         keyId,
-        value: crypto.sign(null, payload, key).toString('base64')
+        ed25519: signatures.ed25519.toString('base64'),
+        mlDsa65: signatures.mlDsa65.toString('base64')
     };
+}
+
+function decodeSignature(value) {
+    if (typeof value !== 'string' || value.length > 4 * Math.ceil(ML_BYTES / 3)) return null;
+    const bytes = Buffer.from(value, 'base64');
+    return bytes.toString('base64') === value ? bytes : null;
 }
 
 function plainObject(value) {
@@ -175,7 +177,8 @@ function trustedKeysFromFile(filePath) {
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         if (!plainObject(parsed)) return {};
         return Object.fromEntries(Object.entries(parsed).filter(([key, value]) =>
-            /^[A-Za-z0-9._-]{1,80}$/.test(key) && typeof value === 'string' && value.length <= 16_384));
+            /^[A-Za-z0-9._-]{1,80}$/.test(key) && plainObject(value) &&
+            [value.ed25519, value.mlDsa65].every(pem => typeof pem === 'string' && pem.length <= 16_384)));
     } catch {
         return {};
     }
@@ -276,40 +279,31 @@ export function createCoreImageService({
 
     const verifySignature = (manifest, { allowUnsigned = state.developerMode } = {}) => {
         const signature = manifest.signature;
-        if (!signature) {
+        if (!Object.hasOwn(manifest, 'signature')) {
             if (allowUnsigned) return { signed: false, signer: null };
             throw new CoreImageError(
                 'Unsigned core images require Developer Mode',
                 { code: 'unsigned-image', status: 403 }
             );
         }
-        if (!plainObject(signature) || signature.algorithm !== 'ed25519' ||
-            typeof signature.keyId !== 'string' || typeof signature.value !== 'string') {
+        if (!plainObject(signature) || signature.algorithm !== 'ed25519+ml-dsa-65' ||
+            typeof signature.keyId !== 'string' || !Object.hasOwn(signature, 'ed25519') ||
+            !Object.hasOwn(signature, 'mlDsa65') || Object.keys(signature).length !== 4) {
             throw new CoreImageError('Core image signature is malformed', {
                 code: 'invalid-signature', status: 403
             });
         }
         const publicKey = trust[signature.keyId];
-        if (!publicKey) {
+        if (!Object.hasOwn(trust, signature.keyId)) {
             throw new CoreImageError(`Core image signer '${signature.keyId}' is not trusted`, {
                 code: 'untrusted-signer', status: 403
             });
         }
-        let valid = false;
-        try {
-            const key = publicKey?.type === 'public'
-                ? publicKey
-                : crypto.createPublicKey(publicKey);
-            if (key.asymmetricKeyType !== 'ed25519') throw new Error('not Ed25519');
-            valid = crypto.verify(
-                null,
-                Buffer.from(canonicalJson(coreImageSignaturePayload(manifest)), 'utf8'),
-                key,
-                Buffer.from(signature.value, 'base64')
-            );
-        } catch {
-            valid = false;
-        }
+        const payload = Buffer.from(canonicalJson(coreImageSignaturePayload(manifest)), 'utf8');
+        const valid = verifyBoth(payload, {
+            ed25519: decodeSignature(signature.ed25519),
+            mlDsa65: decodeSignature(signature.mlDsa65)
+        }, publicKey);
         if (!valid) {
             throw new CoreImageError('Core image signature verification failed', {
                 code: 'invalid-signature', status: 403

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
 
 const MAX_TRANSACTION_OPERATIONS = 512;

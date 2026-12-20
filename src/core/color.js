@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const HEX_COLOR_PATTERN = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i;
 
 /**

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // A focused browser panel is an arbitrary web page that may be showing a text
 // field, so it counts as both interactive and editable. Two selectors, because
 // two things can be focused: the <webview> itself when it sits in the light

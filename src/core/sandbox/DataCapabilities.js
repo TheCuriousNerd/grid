@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Data-only host capabilities. Network contracts are shared with the packaged
 // main-process transport; no renderer source is imported by the Node runtime.
 import { normalizeNetworkOrigins, normalizeNetworkRequest, sanitizeNetworkResult, SANDBOX_NETWORK_LIMITS } from '../../../shared/module-sandbox-network.js';

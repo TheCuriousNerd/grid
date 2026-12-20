@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // What a right-click on browsed content offers. Pure: no Electron imports, so
 // Node test suites can exercise it (same contract as browser-urls.js,
 // browser-session.js and browser-panel-policy.js).

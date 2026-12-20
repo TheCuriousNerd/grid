@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 
 import { gridIconName, iconToken } from './icons/GridIcon.js';
 
@@ -12,7 +13,6 @@ export const DEFAULT_MODULE_REGISTRY = import.meta.env?.VITE_GRID_MODULE_REGISTR
 export const MODULE_REGISTRIES_KEY = 'core.ui:module-registries:v1';
 export const BUNDLED_MODULES = Object.freeze([
     { id: 'ext.ai-dev', name: 'AI Dev', icon: 'grid:sparkles', description: 'Private Codex conversation and embodied Grid development', url: '/modules/ai-dev/index.js', server: true },
-    { id: 'ext.code-ide', name: 'Code IDE', icon: 'grid:code', description: 'Embedded IDE over a private per-profile workspace', url: '/modules/code-ide/index.js', server: true },
     { id: 'ext.player-stats', name: 'Player Stats', icon: 'grid:activity', description: 'Player stats, customizable panels, and party sharing with owner/admin controls', url: '/modules/player-stats/index.js' },
     { id: 'ext.hello-grid', name: 'Hello Grid', icon: 'grid:cube', description: 'Example module with a launcher, settings, Help, and world editing', url: '/modules/hello-grid.js' }
 ]);

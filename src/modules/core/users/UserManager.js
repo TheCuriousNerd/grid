@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export class UserManager {
     // Directory cap. Eviction is oldest-seen-first and never drops a friend,
     // so a long-lived install keeps the people it actually knows.

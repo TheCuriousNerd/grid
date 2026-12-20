@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { inputLimitMessage, MAX_PROMPT_CHARACTERS } from '../index.js';
 // Pending input belongs to the exact window and session that submitted it.
 // It is never replayed after a disconnect or host restart.

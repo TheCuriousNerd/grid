@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The browser panel's chrome: tab strip, toolbar, home page, history and the
 // full-screen layout. One panel owns several tabs, and each tab is its own
 // main-process surface — its own guest, its own cookie-jar-shared session and

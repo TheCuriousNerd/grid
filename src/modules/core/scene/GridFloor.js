@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 
 export const DEFAULT_GRID_FLOOR = Object.freeze({ floorEnabled: true, size: 100, tileCount: 100, circular: false });

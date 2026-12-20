@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const CREATOR_RUNTIME_ABI_VERSION = 1;
 
 export const CREATOR_RUNTIME_GRANTS = Object.freeze([

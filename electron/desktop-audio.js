@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Electron 43 / Chromium 150 uses ScreenCaptureKit before CoreAudio Tap is
 // available. Keep availability and startup selection on the same version policy.
 export function desktopAudioBackend(platform = process.platform, systemVersion = '') {

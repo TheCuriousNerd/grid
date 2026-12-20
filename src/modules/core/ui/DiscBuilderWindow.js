@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_MOTION_STYLES,

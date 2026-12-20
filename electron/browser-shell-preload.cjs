@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const { contextBridge, ipcRenderer } = require('electron');
 
 // Toolbar bridge for the external browser shell page. The shell only issues

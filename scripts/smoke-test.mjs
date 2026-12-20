@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';

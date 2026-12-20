@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { renderPrivacy } from './PrivacyPane.js';
 import { SANDBOX_PERMISSION_LABELS } from '../../../core/sandbox/Permissions.js';
 import { importVrmAvatarFile } from './AvatarImport.js';
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
@@ -846,6 +848,7 @@ export class CyberdeckWindow {
         // _syncWidgetVisibility) so an open pane never loses its scroll or a
         // half-finished interaction to a full re-render.
         this.grid.modules.on('settings:sections-changed', this._refreshHandler);
+        this.grid.modules.on('privacy:changed', this._refreshHandler);
         // Modules tab: a module's manual button appears and disappears with the
         // Help pages it registers.
         this.grid.modules.on('help:pages-changed', this._refreshHandler);
@@ -1204,7 +1207,7 @@ export class CyberdeckWindow {
             for (const root of document.querySelectorAll('.cyb-root')) {
                 const active = document.activeElement;
                 if (active && root.contains(active) &&
-                    (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+                    (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) {
                     continue;
                 }
                 this._render(root);
@@ -1235,7 +1238,7 @@ export class CyberdeckWindow {
 
         const tabs = info.isSelf && state.privateTabs
             ? [['profile', 'grid:profile', 'Profile'], ['avatar', 'grid:palette', 'Avatar'],
-                ['settings', 'grid:settings', 'Settings'], ['modules', 'grid:puzzle', 'Modules'],
+                ['settings', 'grid:settings', 'Settings'], ['privacy', 'grid:shieldCheck', 'Privacy'], ['modules', 'grid:puzzle', 'Modules'],
                 ['data', 'grid:database', 'Data'], ['system', 'grid:desktop', 'System']]
             : [['profile', 'grid:profile', 'Profile']];
         if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
@@ -1295,6 +1298,8 @@ export class CyberdeckWindow {
 
         if (state.tab === 'avatar' && info.isSelf && state.privateTabs) {
             this._renderAvatarPane(pane, info);
+        } else if (state.tab === 'privacy' && info.isSelf && state.privateTabs) {
+            renderPrivacy(this.grid, pane);
         } else if (state.tab === 'settings' && info.isSelf && state.privateTabs) {
             this._renderSettingsPane(pane, root);
         } else if (state.tab === 'modules' && info.isSelf && state.privateTabs) {
@@ -1420,7 +1425,8 @@ export class CyberdeckWindow {
             if (info.presence?.activity?.label) {
                 form.appendChild(this._readonlyField('Activity', info.presence.activity.label));
             }
-            const bio = info.presence?.bio || info.profile?.bio;
+            const bio = info.presence?.bio ?? info.profile?.bio;
+            if (info.presence?.website) form.appendChild(this._readonlyField('Website', String(info.presence.website).slice(0, 500)));
             if (bio) form.appendChild(this._readonlyField('Bio', bio, { multiline: true }));
             if (!info.online && info.profile?.lastSeen) {
                 form.appendChild(this._readonlyField('Last seen', this._formatWhen(info.profile.lastSeen)));
@@ -1439,7 +1445,7 @@ export class CyberdeckWindow {
 
             const hint = document.createElement('div');
             hint.className = 'cyb-hint';
-            hint.textContent = 'Changes save automatically and update your avatar for everyone in the space.';
+            hint.textContent = 'Changes save automatically. Choose who can see profile fields in Privacy.';
             pane.appendChild(hint);
         } else if (!info.online) {
             const hint = document.createElement('div');

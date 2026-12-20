@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -101,7 +102,7 @@ test('unconfigured feedback service reports disabled and refuses submission', as
         enabled: false,
         mode: null,
         repositoryUrl: 'https://github.com/example/grid',
-        repositoryPrivate: true,
+        repositoryPrivate: null,
         limits: {
             title: 160,
             description: 12_000,

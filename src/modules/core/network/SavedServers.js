@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Profile-local bookmarks only. Saving never dials or grants server trust.
 export const MAX_SAVED_SERVERS = 64;
 

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { getBoneControlDisplay } from '../../assets/ModelBoneDisplay.js';
 import { createComponentGizmoController, createWireBoxGizmo, createWireSphereGizmo } from '../ComponentGizmos.js';

@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, visible } from '../users/Privacy.js';
 import { normalizeAvatarTrackingFrame, TRACKING_FRAME_TTL, TRACKING_SEND_INTERVAL } from '../../../../shared/avatar-tracking-frame.js';
 
 /** Ephemeral, signed tracking, limited to authorized viewers of this space. */
@@ -59,16 +61,23 @@ export class AvatarTrackingStream {
         if (this.sending || this.now() - this.lastSent < TRACKING_SEND_INTERVAL) return;
         const lease = this.presence?.manager?.selfAvatar?._avatarLease;
         const sharing = !this.presence?.manager?._paused && this.presence?.api?.getTrackingSettings?.().share !== false;
-        const frame = sharing ? lease?.getSharedTrackingFrame?.() || null : null;
+        const policy = privacy(this.grid);
+        let frame = sharing && policy?.settings.pose !== false ? lease?.getSharedTrackingFrame?.() || null : null;
+        if (frame && policy && !policy.settings.gaze) frame = {
+            ...frame, bones: frame.bones.filter(([name]) => !/eye/i.test(name)),
+            expressions: frame.expressions.filter(([name]) => !/^look/i.test(name))
+        };
         if (!frame && !this.wasSharing) return;
         const network = this.network, roomId = this.roomId, revision = this.revision;
         if (!roomId || network?.api?.getConnectionStatus?.() !== 'connected') return;
-        const peers = (network.api.getPeers?.() || []).filter(peer => this.eligible(peer.publicKey, peer.id)).slice(0, 256);
+        const peers = (network.api.getPeers?.() || []).filter(peer => this.eligible(peer.publicKey, peer.id)
+            && (!policy || visible(policy.settings.avatar, policy.friend(peer.publicKey)))).slice(0, 256);
         const sampledAt = this.now();
         this.lastSent = sampledAt; this.wasSharing = !!frame;
         if (!peers.length) return;
         this.sending = true;
-        const isCurrent = peer => !this.destroyed && this.now() - sampledAt < TRACKING_FRAME_TTL
+        const settings = policy?.settings;
+        const isCurrent = peer => settings === privacy(this.grid)?.settings && !this.destroyed && this.now() - sampledAt < TRACKING_FRAME_TTL
             && this.revision === revision && this.network === network
             && this.roomId === roomId && this.eligible(peer.publicKey, peer.id)
             && (!frame || (!this.presence?.manager?._paused && this.presence?.api?.getTrackingSettings?.().share !== false

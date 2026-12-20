@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * NetworkDiagnosticsWindow - the tabbed Network Diagnostics window
  * (WindowManager kind 'network-diagnostics').
@@ -306,6 +307,17 @@ export function buildSparkline(samples = [], {
 }
 
 /** Plain-text report behind "Copy report" and the exported bundle's summary. */
+export function redactedDiagnostics(snapshot = {}) {
+    const numbers = (source, keys) => Object.fromEntries(keys.filter(k => Number.isFinite(source?.[k])).map(k => [k, source[k]]));
+    const traffic = direction => numbers(snapshot.traffic?.[direction], ['messages', 'bytes']);
+    return {
+        connection: numbers(snapshot.connection, ['readyState', 'uptimeMs', 'peerCount', 'sessionCount', 'reconnectAttempts']),
+        latency: numbers(snapshot.latency, ['last', 'median', 'p95', 'max', 'jitterMs', 'packetLoss', 'probesLost', 'probesSent']),
+        clock: { ...numbers(snapshot.clock, ['offsetMs', 'rttMs']), synchronized: snapshot.clock?.synchronized === true },
+        traffic: { sent: traffic('sent'), received: traffic('received') }
+    };
+}
+
 export function buildDiagnosticsReport(snapshot = {}) {
     const { connection = {}, latency = {}, traffic = {}, clock = {}, log = [] } = snapshot;
     const lines = [
@@ -660,6 +672,7 @@ export class NetworkDiagnosticsWindow {
         }));
         footer.appendChild(button('Copy report', 'gn-widget-btn', () => this.copyReport()));
         footer.appendChild(button('Export JSON', 'gn-widget-btn', () => this.panel.exportDiagnostics()));
+        footer.appendChild(button('Full report…', 'gn-widget-btn', () => this.panel.exportDiagnostics(true)));
         return footer;
     }
 
@@ -1145,7 +1158,17 @@ export class NetworkDiagnosticsWindow {
     // --- Actions ---
 
     async copyReport() {
-        const report = buildDiagnosticsReport(this.snapshot());
+        const safe = redactedDiagnostics(this.snapshot());
+        const report = [
+            'Grid network diagnostics (redacted)',
+            'Peers ' + (safe.connection.peerCount ?? 0),
+            'Latency ' + formatMs(safe.latency.last),
+            'Jitter ' + formatMs(safe.latency.jitterMs),
+            'Loss ' + (safe.latency.packetLoss ?? 0) + '%',
+            'Clock offset ' + formatMs(safe.clock.offsetMs),
+            'Sent ' + formatBytes(safe.traffic.sent.bytes),
+            'Received ' + formatBytes(safe.traffic.received.bytes)
+        ].join('\n');
         const ui = this.grid.modules.get('core.ui')?.api;
         try {
             await navigator.clipboard.writeText(report);

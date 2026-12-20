@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     CORE_IMAGE_API_VERSION,
     CORE_IMAGE_MODULE_IDS

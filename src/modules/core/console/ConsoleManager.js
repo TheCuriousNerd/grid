@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -488,9 +489,10 @@ test('server identify challenges bind the advertised profile to a signed nonce a
         serverPublicKey,
         payload: {
             name: 'Alice',
-            status: 'Online',
+            id: undefined, color: undefined, bio: '', website: '',
+            avatarDisc: undefined, avatarNameLabel: undefined,
             publicKey: 'alice-public-key',
-            discoverable: true
+            discoverable: false
         }
     });
     assert.equal(identifyMessage.type, 'identify');

@@ -1,4 +1,5 @@
-import createSpzModule from '@adobe/spz';
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import createSpzModule from '../../../../packages/spz/decoder.js';
 import {
     gaussianSplatRenderLimit,
     reduceGaussianSplatCloud

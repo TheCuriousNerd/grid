@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // End-to-end smoke test against Grid's real renderer/preload/backend. An
 // optional GRID_SANDBOX_APP selects the separately packaged test executable.
 import { spawn } from 'node:child_process';

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Optional browser-engine qualification against the same minified boundary
 // fixture. Supply GRID_SANDBOX_PLAYWRIGHT_MODULE for an existing installation;
 // this runner never downloads browsers or modifies package dependencies.

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Built-in, asset-free surface recipes. All noise is bounded and unrolled;
 // derivatives attenuate fine detail at distance and supply lighting normals.
 export const NATURAL_SURFACE_GLSL = `

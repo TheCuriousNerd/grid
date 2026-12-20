@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Parsing, normalization, and DNS resolution for user-entered peer endpoints.
 //
 // PR #296's direct connections accepted private IP literals only, so a bare

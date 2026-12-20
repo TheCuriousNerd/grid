@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import express from 'express';
 import { normalizeAvatarNameLabel } from '../shared/avatar-name-label.js';
 import { assertPatchedRuntime } from '../shared/runtime-security.js';
@@ -23,7 +24,7 @@ import {
     FeedbackError,
     FEEDBACK_REQUEST_LIMIT_BYTES
 } from './feedback.js';
-import { DEFAULT_GITHUB_TOKEN } from './github-token.js';
+
 import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
@@ -1190,7 +1191,7 @@ async function startServerLocked(
             if (typeof req.body?.url === 'string') {
                 return res.json(await coreImageService.installFromUrl(req.body.url, {
                     githubToken: appSettings.githubToken || process.env.GH_TOKEN ||
-                        process.env.GITHUB_TOKEN || DEFAULT_GITHUB_TOKEN
+                        process.env.GITHUB_TOKEN || null
                 }));
             }
             const artifact = req.body?.artifact || req.body;
@@ -1340,6 +1341,7 @@ async function startServerLocked(
         }
         return res.json({
             ...serverIdentity.describe(),
+            privacy: String(process.env.GRID_SERVER_PRIVACY || '').slice(0, 1500),
             administration: { mobileAccess: mobileAccessEnabled(),
                 guestProfilesAllowed: appSettings.guestProfilesAllowed,
                 localHttpsPort: localHttpsState.port || null,
@@ -1562,19 +1564,9 @@ async function startServerLocked(
         }
     });
 
-    // Alpha feedback. The renderer never receives a GitHub or relay
-    // credential over HTTP: this local route either forwards to a configured
-    // hosted relay or uses an Issues-write token in the server process. During
-    // the private alpha, the built-in repository token is the final fallback;
-    // an explicit feedback token or relay can replace it without a code change.
-    const feedbackService = createFeedbackService({
-        repoRoot: path.join(__dirname, '..'),
-        githubToken: () => process.env.GRID_FEEDBACK_GITHUB_TOKEN
-            || DEFAULT_GITHUB_TOKEN
-            || null,
-        relayUrl: () => process.env.GRID_FEEDBACK_RELAY_URL || null,
-        relayToken: () => process.env.GRID_FEEDBACK_RELAY_TOKEN || null
-    });
+    // Legacy API callers must configure a relay or dedicated Issues credential.
+    // The GitHub Issues launcher makes no request to this service.
+    const feedbackService = createFeedbackService({ repoRoot: path.join(__dirname, '..') });
     const feedbackRateLimiter = createFeedbackRateLimiter();
     app.get('/api/feedback/status', (_req, res) => {
         res.set('Cache-Control', 'no-store');
@@ -1615,13 +1607,8 @@ async function startServerLocked(
     // unsupported instead of mounting an ability they cannot honor.
     const updateService = createUpdateService({
         repoRoot: path.join(__dirname, '..'),
-        // Live getter: a token saved in Cyberdeck → System applies to the
-        // next release check without a server restart. Precedence: stored
-        // token, then the environment, then the committed pre-public default
-        // (revoked once the repository goes public).
-        githubToken: () => appSettings.githubToken ||
-            process.env.GH_TOKEN || process.env.GITHUB_TOKEN ||
-            DEFAULT_GITHUB_TOKEN
+        // The update service falls back to the operator's environment.
+        githubToken: () => appSettings.githubToken
     });
     app.use('/api/update', (req, res, next) => {
         if (isAuthorizedRendererHttpRequest(req)) return next();
@@ -4951,6 +4938,14 @@ async function startServerLocked(
     // mesh link it came from so the roster can be cleaned when that link dies.
     const remotePeers = new Map(); // peerId -> { payload, via, seenAt }
     const remotePeerCounts = new Map(); // mesh peer id -> roster entries
+    // The LAN switch never opts a profile into a public TLS connection,
+    // even if a different local profile has already connected the machine.
+    const publicLink = id => id?.startsWith('public:');
+    const sharesLink = (client, id) => client?.links?.has(id)
+        || (!!client?.discoverable && !publicLink(id));
+    const announce = client => p2pManager?.broadcastToMesh({
+        type: 'peer-joined', payload: describeClientForMesh(client)
+    }, id => sharesLink(client, id));
     const describeClient = (client) => {
         const normalized = normalizeMeshRosterPayload({
             id: client.id,
@@ -5263,7 +5258,7 @@ async function startServerLocked(
                                 if (msg.fromPublicKey
                                     && msg.fromPublicKey !== sender.payload.publicKey) return;
                                 const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
-                                if (target) {
+                                if (target && sharesLink(target, info?.peerId)) {
                                     target.ws.send(JSON.stringify(msg.type === 'ping'
                                         ? {
                                             type: 'ping',
@@ -5326,6 +5321,7 @@ async function startServerLocked(
                                     if (count >= MAX_REMOTE_ROSTER_PER_LINK) return;
                                     remotePeerCounts.set(info?.peerId, count + 1);
                                 }
+                                payload.linkId = info?.peerId;
                                 msg.payload = payload;
 
                                 remotePeers.set(payload.id, {
@@ -5371,7 +5367,7 @@ async function startServerLocked(
                             if (!MESH_FANOUT_TYPES.has(msg.type)) return;
 
                             // Broadcast to LOCAL clients only
-                            connectionBroadcast(msg, null, true);
+                            connectionBroadcast(msg, null, true, null, info?.peerId);
                         };
 
                         p2pManager.on('peer-disconnected', ({ peerId }) => {
@@ -5388,9 +5384,12 @@ async function startServerLocked(
                                 connectionBroadcast({
                                     type: 'peer-left',
                                     payload: { id }
-                                }, null, true);
+                                }, null, true, null, peerId);
                             }
                             remotePeerCounts.delete(peerId);
+                            for (const client of clients.values()) {
+                                if (client.links.delete(peerId)) client.ws.send(JSON.stringify({ type: 'link-ended', peerId }));
+                            }
                         });
 
                         p2pManager.on('peer-connected', () => {
@@ -5398,13 +5397,7 @@ async function startServerLocked(
                             // clients so its users see peers that connected
                             // before the mesh link existed.
                             Array.from(clients.values())
-                                .filter(c => c.discoverable !== false && c.user)
-                                .forEach(c => {
-                                    p2pManager.broadcastToMesh({
-                                        type: 'peer-joined',
-                                        payload: describeClientForMesh(c)
-                                    });
-                                });
+                                .filter(c => c.user).forEach(announce);
                         });
 
                         p2pManager.start().catch((error) => {
@@ -5512,12 +5505,7 @@ async function startServerLocked(
                         identified.user = user;
                         identified.publicKeyVerified = publicKeyVerified;
                         identified.identifyProof = publicKeyVerified ? msg.proof : null;
-                        if (identified.discoverable !== false && p2pManager) {
-                            p2pManager.broadcastToMesh({
-                                type: 'peer-joined',
-                                payload: describeClientForMesh(identified)
-                            });
-                        }
+                        announce(identified);
                         return;
                     }
 
@@ -5534,6 +5522,7 @@ async function startServerLocked(
                         // themselves rather than believing our claim about it.
                         identifyProof: publicKeyVerified ? msg.proof : null,
                         discoverable: clientDiscoverable,
+                        links: new Set(),
                         ws
                     });
 
@@ -5546,7 +5535,7 @@ async function startServerLocked(
                             .map(describeClient);
 
                         // Include users connected to other servers on the mesh.
-                        peerList = peerList.concat(Array.from(remotePeers.values(), e => e.payload));
+                        peerList = peerList.concat(Array.from(remotePeers.values()).filter(e => !publicLink(e.via)).map(e => e.payload));
                     }
 
                     ws.send(JSON.stringify({
@@ -5570,12 +5559,34 @@ async function startServerLocked(
                             payload: describeClientForMesh(client)
                         });
                     }
+                } else if (msg.type === 'join-link') {
+                    const client = clients.get(ws);
+                    const link = msg.peerId;
+                    if (!client || typeof link !== 'string' || !p2pManager?.peers?.has(link)) return;
+                    if (msg.join === true) client.links.add(link);
+                    else client.links.delete(link);
+                    const active = sharesLink(client, link);
+                    p2pManager.sendToPeer(link, active
+                        ? { type: 'peer-joined', payload: describeClientForMesh(client) }
+                        : { type: 'peer-left', payload: { id: client.id } });
+                    for (const remote of remotePeers.values()) {
+                        if (remote.via !== link) continue;
+                        ws.send(JSON.stringify(active
+                            ? { type: 'peer-joined', payload: remote.payload }
+                            : { type: 'peer-left', payload: { id: remote.payload.id } }));
+                    }
                 } else if (msg.type === 'visibility') {
                     // Handle discoverability toggle
                     const client = clients.get(ws);
                     if (client) {
                         const wasDiscoverable = client.discoverable;
-                        client.discoverable = msg.payload.discoverable;
+                        client.discoverable = msg.payload.discoverable === true;
+                        for (const remote of remotePeers.values()) {
+                            if (publicLink(remote.via) || client.links.has(remote.via)) continue;
+                            ws.send(JSON.stringify(client.discoverable
+                                ? { type: 'peer-joined', payload: remote.payload }
+                                : { type: 'peer-left', payload: { id: remote.payload.id } }));
+                        }
                         console.log(`Client ${clientId} discoverability: ${client.discoverable}`);
 
                         if (wasDiscoverable && !client.discoverable) {
@@ -5643,9 +5654,10 @@ async function startServerLocked(
                                 fromName: sender?.user?.name || null,
                                 fromPublicKey: sender?.user?.publicKey || null
                             };
+                            if (remote?.via && !sharesLink(sender, remote.via)) return;
                             const routed = !!remote?.via
                                 && p2pManager.sendToPeer(remote.via, meshMessage);
-                            if (!routed) p2pManager.broadcastToMesh(meshMessage);
+                            if (!routed) p2pManager.broadcastToMesh(meshMessage, id => sharesLink(sender, id));
                         }
                     }
                 } else if (msg.type === 'latency-ping') {
@@ -5684,12 +5696,13 @@ async function startServerLocked(
                             const directType = msg.data?.type || msg.data?.data?.type || '';
                             const isFileTransfer = typeof directType === 'string' &&
                                 directType.startsWith('file-fetch-');
+                            if (route && !sharesLink(clients.get(ws), route)) return;
                             const routed = !!route && p2pManager.sendToPeer(route, meshMessage);
                             if (!routed) {
-                                if (isFileTransfer) {
+                                if (isFileTransfer || directType === 'presence') {
                                     console.warn(`[P2P] Dropping unroutable ${directType}; file payloads are never mesh-flooded`);
                                 } else {
-                                    p2pManager.broadcastToMesh(meshMessage);
+                                    p2pManager.broadcastToMesh(meshMessage, id => sharesLink(clients.get(ws), id));
                                 }
                             }
                         }
@@ -5699,7 +5712,7 @@ async function startServerLocked(
                     const senderClient = clients.get(ws);
                     const senderId = senderClient?.id || clientId;
 
-                    wss.clients.forEach((client) => {
+                    if (senderClient?.discoverable) wss.clients.forEach((client) => {
                         if (client !== ws && client.readyState === 1 && !client.isP2P) {
                             const clientData = clients.get(client);
                             // Don't send to non-discoverable clients (stealth mode)
@@ -5726,7 +5739,7 @@ async function startServerLocked(
                             type: 'broadcast',
                             from: senderId,
                             data: msg.data
-                        });
+                        }, id => sharesLink(senderClient, id));
                     }
                 } else if (msg.type === 'reconnect-peer') {
                     const client = clients.get(ws);
@@ -5738,7 +5751,10 @@ async function startServerLocked(
                     if (client.discoverable !== false && isPublicKeyHex(msg.targetPublicKey)) {
                         const local = findLocalTarget(null, msg.targetPublicKey);
                         if (local && local.ws !== ws && local.discoverable !== false) peer = describeClient(local);
-                        if (!peer) peer = findRemoteTarget(null, msg.targetPublicKey)?.payload || null;
+                        if (!peer) {
+                            const remote = findRemoteTarget(null, msg.targetPublicKey);
+                            if (remote && sharesLink(client, remote.via)) peer = remote.payload;
+                        }
                     }
                     ws.send(JSON.stringify({ type: 'peer-reconnect-result', payload: { requestId: msg.requestId, peer } }));
                 } else if (msg.type === 'disconnect-peer') {
@@ -5772,7 +5788,7 @@ async function startServerLocked(
             if (client) {
                 clients.delete(ws);
                 // Only broadcast peer-left if they were discoverable
-                if (client.discoverable !== false) {
+                if (client.discoverable || client.links.size) {
                     connectionBroadcast({
                         type: 'peer-left',
                         payload: { id: client.id }
@@ -5808,7 +5824,7 @@ async function startServerLocked(
 
 
     // Wrap broadcast to handle mesh syncing more intentionally
-    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false, meshMsg = null) => {
+    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false, meshMsg = null, link = null) => {
         const data = JSON.stringify(msg);
 
         // 1. Send to local clients (respecting discoverable status)
@@ -5818,7 +5834,7 @@ async function startServerLocked(
                 // Skip sockets that haven't identified yet — their roster
                 // arrives with the welcome message; sending events before it
                 // duplicates peers. Also skip non-discoverable clients.
-                if (!clientData || clientData.discoverable === false) {
+                if (!clientData || (link ? !sharesLink(clientData, link) : !clientData.discoverable)) {
                     return;
                 }
                 client.send(data);
@@ -5829,7 +5845,9 @@ async function startServerLocked(
         // a different body here — one carrying the identity proof that local
         // clients neither need nor should be handed.
         if (p2pManager && !fromMesh) {
-            p2pManager.broadcastToMesh(meshMsg || msg);
+            const sender = clients.get(sourceWs);
+            p2pManager.broadcastToMesh(meshMsg || msg, id => msg.type === 'peer-left'
+                ? !sender?.links.has(id) : sharesLink(sender, id));
         }
     };
 

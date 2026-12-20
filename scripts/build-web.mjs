@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Build the static-host web artifact: the normal dist/ bundle plus
 // dist/grid.html, a single self-contained file that keeps working when a
 // visitor saves it and opens it from file://.
@@ -25,6 +26,12 @@ await build({ root });
 console.log('[build:web] Building single-chunk bundle ...');
 await build({
     root,
+    // A saved file has no sibling worker URL. Embed only in this variant.
+    resolve: {
+        alias: {
+            './createSpzWorker.js': path.join(root, 'src/modules/core/assets/GaussianSpzWorker.js?worker&inline')
+        }
+    },
     build: {
         outDir: 'dist-single',
         emptyOutDir: true,

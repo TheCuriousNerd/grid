@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * One policy for every link Grid's own UI renders but does not author the
  * target of: previewed Markdown from another profile or peer, and Help pages

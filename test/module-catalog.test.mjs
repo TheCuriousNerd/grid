@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -279,7 +280,7 @@ test('update discovery rejects changed ids and integrity mismatches', async t =>
 });
 
 test('catalog artwork accepts only known Grid tokens and falls back without losing the module', () => {
-    assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:code', 'grid:activity', 'grid:cube']);
+    assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:activity', 'grid:cube']);
     assert.equal(moduleCatalogIcon('grid:keyboard'), 'grid:keyboard');
     for (const icon of [undefined, null, {}, ['grid:code'], 1, 'code', 'grid:missing', 'grid:constructor', 'grid:toString', 'grid:hasOwnProperty', 'grid:code ', 'javascript:alert(1)', '<svg onload=alert(1)>', 'https://example.com/icon.svg']) {
         const parsed = parseModuleCatalog(index([{ ...entry, icon }]), 'fixture')[0];

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export function makeGLBAnimationFile(mutate = () => {}) {
     const values = new Float32Array([0, 1, 2, 0, 0, 0, 1, 0.38268343, 0, 0, 0.9238795, 0, 0, 0, 1,
         0, 1, 0, 0, 0.7, 0, 0, 1, 0]);

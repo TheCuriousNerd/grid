@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The opt-in public mesh: a dedicated TLS listener and an authenticated
 // server-to-server handshake for explicitly exposed Grid servers.
 //
@@ -725,6 +726,7 @@ export class PublicMeshManager {
             port: this.serverPort,
             tlsFingerprint: this.listenerFingerprint,
             identity: this.identity.getPublicIdentity(),
+            privacy: String(process.env.GRID_SERVER_PRIVACY || '').slice(0, 1500),
             signature
         }));
 
@@ -1087,6 +1089,7 @@ export class PublicMeshManager {
 
         const rawIdentity = hello.identity ?? null;
         const summary = await evaluateRemoteIdentity(rawIdentity, hello.serverPublicKey);
+        if (typeof hello.privacy === 'string') summary.privacy = hello.privacy.slice(0, 1500);
 
         // An invite token is a one-use bearer secret. Check the identity named
         // by the invite before the token appears on the wire. A saved pin may

@@ -231,9 +231,10 @@ These are limits of the approach, not bugs to fix later:
   editable as Grid objects.
 - **Round-trip is lossy.** Grid components with no glTF meaning (behaviours, triggers,
   physics, interaction) have nowhere to go but `extras`, which other tools ignore.
-  `GLTFExporter` in Three 0.160 also refuses `ShaderMaterial` outright, re-encodes KTX2
-  textures through a live `WebGLRenderer` as PNG, and cannot write Draco or meshopt. An
-  export UI has to report unexportable materials rather than emit a quietly wrong file.
+  The bundled Three.js `GLTFExporter` skips `ShaderMaterial` and needs
+  `setTextureUtils()` to decompress compressed textures for export. A future
+  export UI should warn about unsupported materials and lost compression
+  before writing the file.
 - **The prefab format discards unknown fields.** `normalizePrefabDefinition` is a
   whitelist, so per-node model provenance has to ride inside node `data` (opaque JSON)
   rather than as a new definition field.

@@ -1,10 +1,11 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Hello Grid is the deliberately feature-rich external-module example.
 //
 // Install it from Grid's Console (`):
 //   mod install /modules/hello-grid.js
 //
 // It demonstrates the extension points a normal module should prefer:
-// - a managed circular launcher widget with Settings → Widgets recovery
+// - a managed circular launcher widget with Settings → UI → Buttons recovery
 // - a stable managed-window kind that can be placed in the world
 // - module-owned settings and profile-local storage
 // - Help pages, Cyberdeck module actions, and a Console command
@@ -82,7 +83,7 @@ export const manifest = {
     id: MODULE_ID,
     name: 'Hello Grid',
     icon: 'grid:cube',
-    version: '2.0.0',
+    version: '2.0.2',
     description: 'Reference module with a launcher widget, managed window, settings, Help, storage, and world actions',
     dependencies: ['core.console', 'core.entities', 'core.scene', 'core.ui']
 };
@@ -191,7 +192,7 @@ export default {
                 const intro = element(
                     'p',
                     'hello-grid-settings-copy',
-                    'These controls belong to the module. Launcher visibility and placement stay in Settings → Widgets.'
+                    'These controls belong to the module. Show or hide the launcher in Settings → UI → Buttons. Drag it to move it.'
                 );
                 container.appendChild(intro);
 
@@ -298,8 +299,8 @@ export default {
             html: `
                 <p><code>ext.hello-grid</code> is Grid's executable module reference. Its round
                 launcher is a configurable managed widget; clicking it opens a stable managed
-                window that can also be placed in the world. Hide or reposition the launcher in
-                <strong>Cyberdeck → Settings → Widgets</strong>.</p>
+                window that can also be placed in the world. Drag the launcher to move it. Show or hide it in
+                <strong>Cyberdeck → Settings → UI → Buttons</strong>.</p>
                 <h3 id="surfaces">Managed surfaces</h3>
                 <p>The module registers widget and window <em>kinds</em>, then creates instances
                 with stable ids and serializable params. Grid owns layout, dragging, visibility,
@@ -598,7 +599,7 @@ export default {
 
         const features = element('section', 'hello-grid-feature-grid');
         for (const [icon, heading, copy] of [
-            ['◉', 'Managed widget', 'Stable kind, circular launcher, corner snapping, movement lock, and Settings → Widgets recovery.'],
+            ['◉', 'Managed widget', 'Stable kind, circular launcher, corner snapping, movement lock, and Settings → UI → Buttons recovery.'],
             ['▣', 'Managed window', 'Fresh DOM inside standard Grid chrome, with resize, minimize, privacy, and world placement.'],
             ['⚙', 'Scoped settings', 'Module controls persist through grid.storage without touching Grid-owned user settings.'],
             ['↻', 'Clean lifecycle', 'Owner-tagged registries, tracked listeners, fresh builders, and hot-reload state carry-over.']
@@ -615,7 +616,7 @@ export default {
         const tip = element(
             'aside',
             'hello-grid-tip',
-            'Tip: right-click the round launcher to hide it or lock its position. Restore it from Cyberdeck → Settings → Widgets.'
+            'Tip: right-click the round launcher to hide it or lock its position. Restore it from Cyberdeck → Settings → UI → Buttons.'
         );
         root.append(hero, metrics, features, tip);
 

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Presentation-only role hints from the space owner's authenticated messages.
 // These must never grant editing, administration, or visit access.
 export function normalizeAvatarRoleLevels(value) {

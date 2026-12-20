@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { drawingRegion, matchingInk } from "../src/modules/core/ui/DrawingRegion.js";
 import { hexToInk, inkToHex } from "../src/modules/core/ui/InkPicker.js";
 import test from 'node:test';

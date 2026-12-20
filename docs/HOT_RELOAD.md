@@ -569,12 +569,12 @@ install and remove them at runtime, clean unloading is not optional.
 
 ## Dev-time HMR
 
-With `npm run dev` / `npm run electron`, editing any core module (or
-anything it imports) hot-swaps that module in the running world via
-`reloadModule` instead of a full page reload — all 19 core modules are
-in the accept boundary (`HOT_DEPS`, top of `src/core/Engine.js`).
-Editing the core files themselves (`Engine.js`, `ModuleManager.js`,
-`main.js`, ...) still falls back to Vite's full page reload.
+During `npm run dev` or `npm run electron`, Vite watches the core module
+entries in [coreImageDefinitions.js](../src/core/coreImageDefinitions.js).
+The `HOT_DEPS` handler queues changes and calls `reloadModule` to replace
+a definition in the running world. Changes outside that boundary, including
+`Engine.js`, `ModuleManager.js` and `main.js`, can reload the whole page.
+See [Core Images](CORE_IMAGES.md) for selecting a complete image at startup.
 
 ## Version enforcement
 

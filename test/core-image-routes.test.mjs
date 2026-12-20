@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -181,4 +182,45 @@ test('an untrusted browser origin cannot change core images', async (t) => {
         method: 'DELETE', origin: 'https://evil.example'
     });
     assert.equal(deniedDelete.status, 403);
+});
+
+test('fresh public install uses no GitHub credential for core downloads or legacy reports', async t => {
+    for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GRID_FEEDBACK_RELAY_URL', 'GRID_FEEDBACK_GITHUB_TOKEN']) {
+        const saved = process.env[key];
+        delete process.env[key];
+        t.after(() => { if (saved !== undefined) process.env[key] = saved; });
+    }
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-core-public-'));
+    const urls = [];
+    const asset = 'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/123';
+    const redirect = 'https://release-assets.githubusercontent.com/test.gridcore';
+    const started = await startServer(0, dataDir, null, {
+        coreImages: { fetchImpl: async (url, { headers }) => {
+            urls.push(String(url));
+            assert.equal(new Headers(headers).has('authorization'), false);
+            return urls.length === 1 ? Response.redirect(redirect) : Response.json(makeArtifact());
+        } }
+    });
+    t.after(async () => {
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+    });
+    const origin = 'http://localhost:' + started.port;
+    const status = async path => {
+        const result = await request(started.port, path, { origin });
+        assert.equal(result.status, 200);
+        return JSON.parse(result.body);
+    };
+    assert.equal((await status('/api/feedback/status')).enabled, false);
+    assert.equal((await status('/api/update/status')).channels.release.tokenConfigured, false);
+    const mode = await request(started.port, '/api/core-images/developer-mode', {
+        method: 'PUT', body: { enabled: true }, origin
+    });
+    assert.equal(mode.status, 200);
+    const install = await request(started.port, '/api/core-images/install', {
+        method: 'POST', body: { url: asset }, origin
+    });
+    assert.equal(install.status, 200, install.body);
+    assert.deepEqual(urls, [asset, redirect]);
+    assert.equal(JSON.parse(install.body).installed, true);
 });

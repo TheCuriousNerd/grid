@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isGridIconToken } from './icons/GridIcon.js';
 
 const CORE_UI_OWNER = 'core.ui';

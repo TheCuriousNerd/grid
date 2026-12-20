@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { workerBootstrap } from './sandbox/WorkerRuntime.js';
 import { createDataCapabilities, normalizeNetworkOrigins } from './sandbox/DataCapabilities.js';
 import { createWorldCapability } from './sandbox/WorldCapability.js';

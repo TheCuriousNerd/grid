@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     PUSH_TO_TALK_ACTION,
     PUSH_TO_TALK_MODE,

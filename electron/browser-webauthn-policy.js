@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The pure half of passkey support: what the account-picker menu contains and
 // when the macOS platform authenticator may be configured. No Electron
 // imports, so Node test suites can exercise it (same contract as the other

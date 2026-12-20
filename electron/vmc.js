@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import dgram from 'node:dgram';
 import { decodeOSCPacket, vmcMessage, VMC_STALE_MS, VMC_MAX_EXPRESSIONS } from '../shared/vmc.js';
 

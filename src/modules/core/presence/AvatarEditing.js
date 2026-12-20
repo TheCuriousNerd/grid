@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Presence marks only live colocated avatar instances. The token is never saved.
 export const ACTIVE_AVATAR = Symbol.for('grid.presence.activeAvatar');
 export const avatarEntityId = publicKey => `avatar-${publicKey}`;

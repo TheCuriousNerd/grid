@@ -1,4 +1,5 @@
 // grid-runtime: {"mode":"sandbox-v1","id":"ext.sandbox-workbench","permissions":["ui.controls","ui.widgets","storage","network","world.read","world.edit"],"networkOrigins":["https://example.com"]}
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // An opt-in walkthrough: every world mutation requires a button click.
 let api, panel, widget = null, clicks = 0, entityId = null, note = '', status = 'Ready. Create a cube to try world editing.';
 const controls = () => [

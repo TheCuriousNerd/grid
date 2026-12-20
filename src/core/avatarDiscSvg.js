@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * SVG likeness of an identity disc, seen at the same shallow angle the world
  * uses. It renders the SAME layer descriptors the 3D disc is built from, so a

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { createSHA256 } from 'hash-wasm';
 
 // In-browser replacement for the Grid server's /api/storage surface, used when

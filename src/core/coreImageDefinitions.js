@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import CoreScene from '../modules/core/scene/index.js';
 import CoreInput from '../modules/core/input/index.js';
 import CoreEntities from '../modules/core/entities/index.js';

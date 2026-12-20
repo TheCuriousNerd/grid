@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Guards for browsed web content: the guest URL policy, per-partition session
 // hardening, and the backend's renderer-only WebSocket/storage boundaries.
 //

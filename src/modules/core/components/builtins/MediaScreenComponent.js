@@ -1,3 +1,6 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, webOrigin } from '../../users/Privacy.js';
+import { pdfSource } from '../../files/pdfSource.js';
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
@@ -666,7 +669,7 @@ export class MediaScreenComponentRuntime {
 
     async _loadPdfDocument(blob, generation) {
         // Keep PDF.js off the initial renderer bundle, and use its legacy
-        // build for the Chromium version bundled with Electron 28.
+        // build for compatibility with older hosted browsers.
         const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
         if (!this._isCurrent(generation)) return;
         if (window.location.protocol === 'file:') {
@@ -681,10 +684,10 @@ export class MediaScreenComponentRuntime {
         const assetBase = import.meta.env.DEV
             ? '/node_modules/pdfjs-dist/'
             : new URL('pdfjs/', document.baseURI).href;
-        const data = await blob.arrayBuffer();
+        const input = await pdfSource(blob);
         if (!this._isCurrent(generation)) return;
         const task = pdfjs.getDocument({
-            data,
+            ...input,
             cMapUrl: `${assetBase}cmaps/`,
             cMapPacked: true,
             standardFontDataUrl: `${assetBase}standard_fonts/`,
@@ -829,7 +832,17 @@ export class MediaScreenComponentRuntime {
         button.addEventListener('click', (event) => {
             event.preventDefault?.();
             event.stopPropagation?.();
-            if (this._isCurrent(generation)) this._activateWebSurface(url);
+            const policy = privacy(this.context.grid);
+            if (!policy) {
+                if (this._isCurrent(generation)) this._activateWebSurface(url);
+                return;
+            }
+            policy.screens.set(this, webOrigin(url));
+            void policy.allowScreen(this, url).then(allowed => {
+                if (!this._isCurrent(generation)) return;
+                if (allowed) this._activateWebSurface(url);
+                else this.context.setStatus('ready', 'Website blocked. Review Privacy & Permissions in Cyberdeck.');
+            });
         });
         consent.append(heading, origin, button);
         frame.appendChild(consent);
@@ -848,6 +861,7 @@ export class MediaScreenComponentRuntime {
         this.webFrame = frame;
         this.webConsent = consent;
         this.webUrl = url;
+        privacy(this.context.grid)?.screens.set(this, webOrigin(url));
         // Scene occlusion and depth ordering come from the surface's punch
         // mesh in the shared behind-canvas underlay — no per-frame CPU work
         // is needed here.
@@ -992,6 +1006,14 @@ export class MediaScreenComponentRuntime {
         }
     }
 
+    revokeWebsite() {
+        if (!this.iframe) return;
+        this.iframe.remove();
+        this.iframe = null;
+        this.webFrame?.appendChild(this.webConsent);
+        this.context.setStatus('ready', 'Choose Load website to reconnect');
+    }
+
     _activateWebSurface(url = this.webUrl) {
         if (!this.webFrame || !url || this.iframe || this.destroyed
             || this.context.isHostActive?.() === false) return false;
@@ -1006,7 +1028,6 @@ export class MediaScreenComponentRuntime {
         // of an embedded origin in addition to the no-same-origin sandbox.
         iframe.setAttribute('credentialless', '');
         this.webConsent?.remove?.();
-        this.webConsent = null;
         this.webFrame.appendChild(iframe);
         this.iframe = iframe;
         this.webSurface?.setInteractive?.(
@@ -1217,6 +1238,7 @@ export class MediaScreenComponentRuntime {
     }
 
     async _reset() {
+        privacy(this.context.grid)?.screens.delete(this);
         this.generation++;
         this.webSurface?.destroy?.();
         this.webSurface = null;

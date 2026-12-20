@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { ModuleManager, isSafeBoot } from './ModuleManager.js';
 import { BUNDLED_CORE_MODULES } from './coreImageDefinitions.js';
 import { GRID_PRODUCT_NAME } from './appInfo.js';
@@ -79,8 +80,8 @@ export class Engine {
         // Maintenance leaf modules, last: core.legacy registers the migration
         // catalog (other modules' registrations survive its reloads),
         // core.update talks to the backend's loopback-guarded update routes,
-        // and the temporary alpha core.feedback surface stays isolated behind
-        // its managed widget while handing the hosted form to core.browser.
+        // and core.feedback stays isolated behind
+        // its managed widget while opening GitHub Issues on request.
         await this.modules.loadModule('core.legacy', core('core.legacy'));
         await this.modules.loadModule('core.update', core('core.update'));
         await this.modules.loadModule('core.feedback', core('core.feedback'));

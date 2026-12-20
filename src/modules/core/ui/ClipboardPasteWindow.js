@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { clipboardAdvertisesFiles, snapshotClipboardData } from '../files/ClipboardIngest.js';
 
 let pasteWindowSequence = 0;

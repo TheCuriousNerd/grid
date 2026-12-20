@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /** Shared, asynchronous in-world confirmation. Cancellation always returns false. */
 export class ConfirmationDialog {
     constructor(windowManager) { this.windowManager = windowManager; }

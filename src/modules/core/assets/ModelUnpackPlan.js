@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { MODEL_NODE_PATH_MAX_LENGTH } from './ModelGraph.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';

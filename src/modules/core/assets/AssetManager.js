@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, webOrigin } from '../users/Privacy.js';
 import * as THREE from 'three';
 import {
     cloneModelAsset,
@@ -28,6 +30,9 @@ export class AssetManager {
 
     async load(url, type) {
         if (this.destroyed) throw new Error('AssetManager has been destroyed');
+        const policy = privacy(this.grid);
+        if (policy && webOrigin(url) && webOrigin(url) !== globalThis.location?.origin
+            && !await policy.allowScreen(null, url)) throw new Error('External asset blocked by privacy settings.');
         if (this.cache.has(url)) {
             return this.cache.get(url);
         }
@@ -166,7 +171,7 @@ export class AssetManager {
         const key = String(assetKey || '').trim();
         if (!key) throw new TypeError('A stable model asset key is required');
 
-        const model = await parseModelAsset(blob, meta);
+        const model = await parseModelAsset(blob, meta, this.grid);
         if (this.destroyed) {
             disposeModelAsset(model);
             throw new Error(`Model asset '${key}' was released while loading`);
@@ -248,7 +253,7 @@ export class AssetManager {
             retired: false,
             promise: null
         };
-        entry.promise = parseModelAsset(blob, meta).then((source) => {
+        entry.promise = parseModelAsset(blob, meta, this.grid).then((source) => {
             entry.source = source;
             if ((entry.retired || this.destroyed) && entry.refs === 0) {
                 this._disposeModelEntrySource(entry);

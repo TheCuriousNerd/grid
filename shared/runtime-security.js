@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const PATCHED_NODE_RANGE =
     '>=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27';
 export const MINIMUM_PATCHED_ELECTRON = '43.8.3';

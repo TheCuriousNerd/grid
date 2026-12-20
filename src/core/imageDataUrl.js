@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /**
  * Validation for the small images Grid stores inside its own JSON records
  * (world-save previews, Prefab thumbnails).

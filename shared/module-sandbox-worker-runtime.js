@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Serialized into the opaque-origin classic Worker. No imported host bindings.
 export function workerBootstrap() {
     const listen = self.addEventListener.bind(self);

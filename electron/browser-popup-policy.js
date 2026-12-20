@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Popup rate limiting for browsed content. Pure: no Electron imports, so Node
 // test suites can exercise it.
 //

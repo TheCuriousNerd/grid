@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -592,7 +593,7 @@ test('duplicate live descriptors cannot evict hosts or survive stale host callba
     assert.equal(harness.manager.unregisterHost(SHARE_ID, first), false);
     assert.equal(replacement.surfaceId, 'surface-replacement');
     assert.equal(replacement.shareEnabled, true);
-    assert.equal(replacement.allowControl, true);
+    assert.equal(replacement.allowControl, false, 'a rebuilt panel must obtain fresh control grants');
     assert.equal(replacement.viewers.has(VIEWER), true);
     assert.equal(replacement.entityId, 'anchor-original');
     assert.equal(harness.manager.hosts.get(SHARE_ID), replacement);
@@ -1497,6 +1498,10 @@ test('hot host rebuild carries input ordering while rebinding the media negotiat
     assert.equal(replacement.lifecycleId, LIFECYCLE_ID);
     assert.equal(replacement.inputGenerations.get(VIEWER), INPUT_GENERATION);
     assert.equal(replacement.inputSequences.get(VIEWER), 7);
+    assert.equal(replacement.allowControl, false);
+    // Simulate the owner granting control again. Sequence checks must still
+    // reject the pre-rebuild input even after this fresh grant.
+    replacement.allowControl = true;
     replacement.negotiations.set(VIEWER, REPLACEMENT_NEGOTIATION_ID);
     replacement.peers.set(VIEWER, {
         pc: new FakePeerConnection(),

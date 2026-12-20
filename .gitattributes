@@ -1,2 +1,11 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Bundled decoder hashes must survive Windows checkouts.
+public/decoders/**/*.js text eol=lf
+public/decoders/**/*.txt text eol=lf
+public/decoders/**/*.wasm binary
+packages/spz/decoder.js text eol=lf -diff linguist-generated=true
+packages/spz/LICENSES.txt text eol=lf
+scripts/build-spz.py text eol=lf
+test/fixtures/spz/*.spz binary

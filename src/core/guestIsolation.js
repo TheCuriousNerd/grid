@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Boot-time lock that keeps renderer code out of a browser panel's guest.
 //
 // A browser panel's <webview> is built by the Electron preload inside a closed

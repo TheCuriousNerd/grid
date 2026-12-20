@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
 import { AvatarEmotesWindow } from '../src/modules/core/ui/AvatarEmotesWindow.js';
 import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';

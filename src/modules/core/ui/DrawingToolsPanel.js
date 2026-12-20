@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { inkButton, updateInkButton } from './InkPicker.js';
 import { createGridIcon } from './icons/GridIcon.js';
 import { action, drawingTools, foldButton } from './PointerPalette.js';

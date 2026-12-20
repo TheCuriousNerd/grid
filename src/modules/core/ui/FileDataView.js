@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { createSystemSectionPane, ensureSettingsStyles } from './SettingsView.js';

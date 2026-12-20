@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // A sandbox module can read bounded text from a file the person explicitly
 // selects in Grid. The Worker sees only opaque handles and decoded text; it
 // never receives a hash, inventory ID, path, Blob, File, or storage facade.

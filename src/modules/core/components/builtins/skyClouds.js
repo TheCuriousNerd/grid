@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Matching integer lattice hash on CPU/GPU keeps moving light occlusion aligned
 // with the visible cloud field without a GPU readback.
 export const CLOUD_GLSL = `

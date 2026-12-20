@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import createSpzWorker from './createSpzWorker.js';
 import * as THREE from 'three';
 import {
     gaussianSplatRenderLimit,
@@ -52,7 +54,7 @@ function loadSpark() {
 
 function loadSpz() {
     if (!spzModulePromise) {
-        spzModulePromise = import('@adobe/spz').then(({ default: createSpzModule }) =>
+        spzModulePromise = import('../../../../packages/spz/decoder.js').then(({ default: createSpzModule }) =>
             createSpzModule());
     }
     return spzModulePromise;
@@ -266,10 +268,7 @@ async function decodeSpzOnMain(bytes, devicePolicy) {
 
 function decodeSpzInWorker(buffer, signal, devicePolicy) {
     return new Promise((resolve, reject) => {
-        const worker = new Worker(new URL('./GaussianSpzWorker.js', import.meta.url), {
-            type: 'module',
-            name: 'grid-spz-decoder'
-        });
+        const worker = createSpzWorker();
         let settled = false;
         const finish = (callback, value) => {
             if (settled) return;

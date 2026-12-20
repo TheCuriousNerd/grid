@@ -1,7 +1,8 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // A source-installed external module. Deliberately self-contained: Grid imports
 // reviewed source through a Blob URL, so relative imports are not portable.
 export const manifest = {
-    id: 'ext.player-stats', name: 'Player Stats', version: '0.3.0', icon: 'grid:activity',
+    id: 'ext.player-stats', name: 'Player Stats', version: '0.3.1', icon: 'grid:activity',
     description: 'Owner-authoritative per-layer player statistics and gameplay dependency',
     dependencies: ['core.users', 'core.crypto', 'core.network', 'core.permissions', 'core.spaces', 'core.ui', 'core.console']
 };

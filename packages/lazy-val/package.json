@@ -1,0 +1,8 @@
+{
+    "name": "lazy-val",
+    "version": "1.0.5+grid.1",
+    "private": true,
+    "description": "Grid's local deferred-value adapter for Electron tooling",
+    "main": "index.cjs",
+    "license": "SEE LICENSE IN ../../LICENSE.md"
+}

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Runtime import of module code that isn't part of the built bundle:
 // user/external modules fetched from a URL or provided as source text.
 //

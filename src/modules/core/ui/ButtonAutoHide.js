@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const AUTO_HIDE_BUTTONS_SETTING = 'autoHideButtons';
 const EDGES = ['left', 'right', 'top', 'bottom'];
 const HIDE_DELAY = 900;

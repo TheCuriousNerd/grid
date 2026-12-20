@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeVMCFrame } from './vmc.js';
 
 export const TRACKING_FRAME_TTL = 750;

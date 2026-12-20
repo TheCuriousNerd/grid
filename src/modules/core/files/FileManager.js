@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { privacy, visible } from '../users/Privacy.js';
 import { getDefaultModelUpAxis, resolveMimeType, disableImportedChildBobbing } from './FileTypeSupport.js';
 import { safeFileOpenContentType } from './FileOpenContentType.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
@@ -582,6 +584,7 @@ export class FileManager {
             }
         }
         for (const upload of this.activeUploads.values()) {
+            upload.cancelPacing?.();
             upload.cancelled = true;
             clearTimeout(upload.timer);
         }
@@ -2302,6 +2305,19 @@ export class FileManager {
                     this._cancelUpload(upload);
                     return;
                 }
+                const policy = privacy(this.grid);
+                const limit = policy?.settings.upload;
+                if (limit) {
+                    await this._paceUpload(upload, bytes.byteLength, limit);
+                }
+                if (upload.cancelled || this._destroyed || policy?.blocked(upload.peerPublicKey)) return;
+                if (policy && !upload.avatar && (!policy.settings.redistribution || limit)
+                    && !await this._authorizeUploadHash(upload.hash, upload.peerPublicKey, upload.spaceBinding)) {
+                    this._cancelUpload(upload);
+                    return;
+                }
+                if (upload.cancelled || (upload.avatar && !this._authorizeAvatarUpload(
+                    upload.hash, upload.peerPublicKey, upload.spaceBinding, upload.size))) return;
                 const encoded = this._bytesToBase64(bytes);
                 const sent = await this._sendSignedTransferPayload(fromPeerId, 'file-fetch-chunk', {
                     requestId: upload.requestId,
@@ -2334,9 +2350,7 @@ export class FileManager {
             const upload = this.activeUploads.get(message.payload.requestId);
             if (upload && this._isAuthenticatedTransferPeer(
                 message, upload.peerPublicKey, upload.fromPeerId)) {
-                upload.cancelled = true;
-                clearTimeout(upload.timer);
-                this.activeUploads.delete(upload.requestId);
+                this._cancelUpload(upload);
             }
         };
 
@@ -2629,6 +2643,8 @@ export class FileManager {
     }
 
     _authorizeAvatarUpload(hash, requester, space, size) {
+        const policy = privacy(this.grid);
+        if (policy && !visible(policy.settings.avatar, policy.friend(requester))) return false;
         if (!this._avatarPeerIsHere(requester, space)) return false;
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         const manifest = this._avatarManifest(me, hash);
@@ -3841,6 +3857,24 @@ export class FileManager {
         }, TRANSFER_TIMEOUT_MS);
     }
 
+    // Space chunks across all active uploads. Even eight simultaneous
+    // 4 MiB chunks fit the five-minute deadline at the 128 KiB/s minimum.
+    async _paceUpload(upload, bytes, limit) {
+        const now = Date.now();
+        const duration = bytes * 1000 / (1024 * limit);
+        this._uploadAfter = Math.max(now, this._uploadAfter || 0) + duration;
+        await new Promise(resolve => {
+            const timer = setTimeout(resolve, this._uploadAfter - now);
+            const slot = this._uploadAfter;
+            upload.cancelPacing = () => {
+                clearTimeout(timer);
+                if (this._uploadAfter === slot) this._uploadAfter = Math.max(Date.now(), slot - duration);
+                resolve();
+            };
+        });
+        delete upload.cancelPacing;
+    }
+
     _armUploadTimeout(upload) {
         clearTimeout(upload?.timer);
         if (!upload || upload.cancelled || !this.activeUploads.has(upload.requestId)) return;
@@ -3852,6 +3886,7 @@ export class FileManager {
     _cancelUpload(upload) {
         if (!upload) return;
         upload.cancelled = true;
+        upload.cancelPacing?.();
         clearTimeout(upload.timer);
         if (this.activeUploads.get(upload.requestId) === upload) {
             this.activeUploads.delete(upload.requestId);
@@ -4810,6 +4845,7 @@ export class FileManager {
     // re-seeding — the peer already holds the file — and matches how the rest
     // of the space content behaves.
     async _mayReseedInSpace(hash, requesterPublicKey, spaceBinding) {
+        if (privacy(this.grid)?.settings.redistribution === false) return false;
         if (!this._isValidHash(hash) || !requesterPublicKey || !spaceBinding) return false;
         const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
         if (!context) return false;

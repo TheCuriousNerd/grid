@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export function classifyXRInputSource(source) {
     if (!source || typeof source !== 'object') return 'unknown';
     if (source.targetRayMode === 'transient-pointer') return 'transient-pointer';

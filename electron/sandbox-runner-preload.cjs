@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Dedicated sandbox renderer preload. It exposes no API to the page and never
 // evaluates module source. The opaque data page's CSP is inherited by the Blob
 // Worker, where the trusted bootstrap imports the module as a data URL.

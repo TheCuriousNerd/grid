@@ -52,7 +52,7 @@ more. The answer is one of six states, computed in
 
 | State | Meaning | Behavior |
 |---|---|---|
-| `verified-friend` | Valid claim, owner key is a current friend | Connects without a prompt |
+| `verified-friend` | Valid claim, owner key is a current friend | Confirm on first connection unless using a fingerprint-bound invite |
 | `previously-trusted` | Server identity is pinned by this Grid installation from an earlier accepted connection | Connects without a prompt |
 | `unclaimed` | No claim, an expired claim, or a claim by a non-friend | Requires explicit fingerprint confirmation, or a pairing invite |
 | `ownership-changed` | A pinned server changed owner, dropped its owner, or presented an older generation | Hard stop; forget the saved server first |
@@ -289,7 +289,20 @@ valid address and guessing would connect to the wrong machine.
 
 ## Pairing invites
 
-For a server that has no claim, or whose owner is not your friend:
+Connecting servers and sharing a profile are separate decisions. After you
+connect, select **Join** in Network → Server connections to share your profile
+on that link for this session. On public TLS links, each participant must join
+even if local discovery is enabled. **Leave** withdraws that session’s
+announcement. Disconnecting the server link affects other local users too.
+
+Operators can set `GRID_SERVER_PRIVACY` before starting the server. Supply
+up to 1,500 characters of plain text describing the server, operator and
+contact, privacy and terms URLs, logs, analytics, retention and how to
+request deletion. The server sends this text to prospective peers before
+admission and to profile clients. Treat it as public. Grid labels it as
+self-reported. A missing statement does not prevent connection.
+
+For an unfamiliar server:
 
 ```text
 grid://connect?host=203.0.113.20&port=4312&key=<fingerprint>&token=<one-time-token>

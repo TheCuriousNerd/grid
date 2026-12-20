@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Passkeys (WebAuthn) for browsed content. What Electron 43 actually provides
 // differs sharply by platform, and this module implements the two pieces that
 // are Grid's to implement rather than pretending the rest exists:

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { GRADIENT_MAX_STOPS, sanitizeGradient } from '../PropertyValues.js';

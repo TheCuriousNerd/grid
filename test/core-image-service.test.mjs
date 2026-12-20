@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -10,7 +11,8 @@ import {
     CORE_IMAGE_DATA_SCHEMA,
     CORE_IMAGE_FORMAT,
     CORE_IMAGE_FORMAT_VERSION,
-    CORE_IMAGE_MODULE_IDS
+    CORE_IMAGE_MODULE_IDS,
+    defaultCoreImageShellRange
 } from '../shared/core-image-contract.js';
 import {
     computeCoreImageId,
@@ -244,22 +246,126 @@ test('a corrupt pending image falls back to the confirmed active image without a
     assert.equal(recovered.bootToken, null);
 });
 
-test('a trusted Ed25519 image installs without Developer Mode', async (t) => {
+function testKeys() {
+    const ed = crypto.generateKeyPairSync('ed25519');
+    const ml = crypto.generateKeyPairSync('ml-dsa-65');
+    return {
+        privateKey: { ed25519: ed.privateKey, mlDsa65: ml.privateKey },
+        publicKey: { ed25519: ed.publicKey, mlDsa65: ml.publicKey }
+    };
+}
+
+test('the bundled core key set rejects a different pair using its ID', async (t) => {
+    const keyId = 'grid-zero-core-2026-01';
+    const url = new URL('../server/core-image-trusted-keys.json', import.meta.url);
+    const trusted = JSON.parse(await fs.readFile(url, 'utf8'));
+    assert.match(trusted[keyId].ed25519, /^-----BEGIN PUBLIC KEY-----/);
+    const key = crypto.createPublicKey(trusted[keyId].ed25519);
+    assert.equal(key.asymmetricKeyType, 'ed25519');
+    const spki = key.export({ type: 'spki', format: 'der' });
+    assert.equal(crypto.createHash('sha256').update(spki).digest('hex'),
+        '45a43c44b2323a7a4554dd9887cbc7e23bc8b0cf9fc9420f2ea2a568a42ae471');
+
+    const service = createCoreImageService({
+        dataDir: await tempData(t), shellVersion: '0.0.6', logger: quietLogger
+    });
+    const { privateKey } = testKeys();
+    const forged = artifact({ signer: { keyId, privateKey } });
+    assert.throws(() => service.installArtifact(forged), {
+        code: 'invalid-signature'
+    });
+});
+
+test('a trusted dual-signed image installs without Developer Mode', async (t) => {
     const dataDir = await tempData(t);
-    const keys = crypto.generateKeyPairSync('ed25519');
+    const keys = testKeys();
     const signer = { keyId: 'release-2026', privateKey: keys.privateKey };
     const service = createCoreImageService({
         dataDir,
         shellVersion: '0.0.6',
         logger: quietLogger,
         trustedKeys: {
-            [signer.keyId]: keys.publicKey.export({ type: 'spki', format: 'pem' })
+            [signer.keyId]: keys.publicKey
         }
     });
     const image = artifact({ signer });
+    for (const field of ['ed25519', 'mlDsa65']) {
+        const broken = structuredClone(image);
+        broken.manifest.signature[field] = Buffer.alloc(field === 'ed25519' ? 64 : 3309).toString('base64');
+        assert.throws(() => service.installArtifact(broken), { code: 'invalid-signature' });
+        delete broken.manifest.signature[field];
+        assert.throws(() => service.installArtifact(broken), { code: 'invalid-signature' });
+    }
+    service.setDeveloperMode(true);
+    const legacy = structuredClone(image);
+    legacy.manifest.signature = { algorithm: 'ed25519', keyId: signer.keyId, value: image.manifest.signature.ed25519 };
+    assert.throws(() => service.installArtifact(legacy), { code: 'invalid-signature' });
+    service.setDeveloperMode(false);
 
     assert.equal(service.installArtifact(image).image.signed, true);
     assert.equal(service.activate(image.manifest.imageId).activated, true);
+});
+
+test('default shell ranges keep Alpha, Beta and later minor lines separate', async (t) => {
+    const keys = testKeys();
+    const signer = { keyId: 'fixture', privateKey: keys.privateKey };
+    for (const [version, laterPatch, earlier, nextMinor] of [
+        ['0.0.41', '0.0.42', '0.0.40', '0.1.0'],
+        ['0.1.0', '0.1.3', '0.0.41', '0.2.0'],
+        ['1.12.5', '1.12.10', '1.12.4', '1.13.0']
+    ]) {
+        const requiresShell = defaultCoreImageShellRange(version);
+        assert.equal(requiresShell, `>=${version} <${nextMinor}`);
+        const image = artifact({ version, requiresShell, signer });
+        for (const shellVersion of [version, laterPatch, earlier, nextMinor]) {
+            const service = createCoreImageService({
+                dataDir: await tempData(t), shellVersion, logger: quietLogger,
+                trustedKeys: { fixture: keys.publicKey }
+            });
+            if (shellVersion === earlier || shellVersion === nextMinor) {
+                assert.throws(() => service.installArtifact(image), { code: 'incompatible-shell' });
+            } else {
+                assert.equal(service.installArtifact(image).image.signed, true);
+            }
+        }
+    }
+    for (const bad of ['0.1', '0.1.0-beta', '0.x.0', '0.01.0', '0.9007199254740991.0']) {
+        assert.throws(() => defaultCoreImageShellRange(bad), TypeError);
+    }
+});
+
+test('signed core updates install on verified earlier shells without filling untested gaps', async (t) => {
+    const { publicKey, privateKey } = testKeys();
+    const version = '0.0.45';
+    const requiresShell = defaultCoreImageShellRange(version, ['0.0.44', '0.0.41', '0.0.43']);
+    assert.equal(requiresShell, '0.0.41 || >=0.0.43 <0.1.0');
+    const image = artifact({ version, requiresShell, signer: { keyId: 'test', privateKey } });
+    for (const shellVersion of ['0.0.40', '0.0.41', '0.0.42', '0.0.43', '0.0.44', version, '0.0.46', '0.1.0']) {
+        const service = createCoreImageService({
+            dataDir: await tempData(t), shellVersion, logger: quietLogger, trustedKeys: { test: publicKey }
+        });
+        if (['0.0.40', '0.0.42', '0.1.0'].includes(shellVersion)) {
+            assert.throws(() => service.installArtifact(image), { code: 'incompatible-shell' });
+            continue;
+        }
+        assert.equal(service.installArtifact(image).image.signed, true);
+        service.activate(image.manifest.imageId);
+        const boot = service.bootSelection();
+        assert.equal(boot.image.version, version);
+        service.confirmBoot({ imageId: boot.image.imageId, bootToken: boot.bootToken });
+        assert.equal(service.bootSelection().image.imageId, image.manifest.imageId);
+    }
+});
+
+test('verified patches stay within the build series and fit the manifest', () => {
+    assert.equal(defaultCoreImageShellRange('0.0.42', ['0.0.41']), '>=0.0.41 <0.1.0');
+    assert.equal(defaultCoreImageShellRange('0.1.2', ['0.1.0']), '0.1.0 || >=0.1.2 <0.2.0');
+    for (const bad of [null, '0.0.41', ['*'], ['0.1.0'], ['0.0.42'], ['0.0.43'], [1]]) {
+        assert.throws(() => defaultCoreImageShellRange('0.0.42', bad));
+    }
+    assert.throws(() => defaultCoreImageShellRange('0.1.0', ['0.0.42']), /same minor/);
+    assert.throws(() => defaultCoreImageShellRange('0.0.99',
+        Array.from({ length: 30 }, (_, i) => '0.0.' + i * 2)), /manifest limit/);
 });
 
 test('shell and data compatibility fail closed', async (t) => {

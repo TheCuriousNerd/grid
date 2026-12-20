@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Contract shared by the signed/runtime loader, the host-side image store,
 // and the build tool. Keep this file dependency-free: it is imported by both
 // browser and Node entry points.
@@ -6,6 +7,39 @@ export const CORE_IMAGE_FORMAT = 'grid-core-image';
 export const CORE_IMAGE_FORMAT_VERSION = 1;
 export const CORE_IMAGE_API_VERSION = 1;
 export const CORE_IMAGE_DATA_SCHEMA = 1;
+
+function shellParts(shellVersion) {
+    if (typeof shellVersion !== 'string') throw new TypeError('Expected a shell version string');
+    const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(shellVersion);
+    if (!match || !match.slice(1).every(part => Number.isSafeInteger(Number(part))) ||
+        !Number.isSafeInteger(Number(match[2]) + 1)) {
+        throw new TypeError('Expected a numeric major.minor.patch shell version');
+    }
+    return match.slice(1).map(Number);
+}
+
+// Older patches are opt-in per build. Never bridge a gap in verification.
+// Use only the range syntax already understood by previously shipped shells.
+export function defaultCoreImageShellRange(shellVersion, verified = []) {
+    const [major, minor, patch] = shellParts(shellVersion);
+    if (!Array.isArray(verified)) throw new TypeError('Expected an array of verified shells');
+    const older = new Set();
+    for (const version of verified) {
+        const [a, b, p] = shellParts(version);
+        if (a !== major || b !== minor || p >= patch) {
+            throw new RangeError('Verified shells must be older patches in the same minor series');
+        }
+        older.add(p);
+    }
+    let floor = patch;
+    while (older.delete(floor - 1)) floor--;
+    const series = major + '.' + minor + '.';
+    const clauses = [...older].sort((a, b) => a - b).map(p => series + p);
+    clauses.push(`>=${series}${floor} <${major}.${minor + 1}.0`);
+    const range = clauses.join(' || ');
+    if (range.length > 200) throw new RangeError('Shell range exceeds the 200-character manifest limit');
+    return range;
+}
 
 // This is also the boot order. A core image is coherent only when it provides
 // every definition in this list; partial images are deliberately rejected.

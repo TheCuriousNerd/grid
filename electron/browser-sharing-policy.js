@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Pure validation shared by the renderer's collaboration controller and the
 // Electron main-process input gate. There are deliberately no Electron or DOM
 // imports here so the complete trust boundary is covered by Node tests.

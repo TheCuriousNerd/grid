@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Trust policy for public Grid server connections.
 //
 // The backend authenticates a server cryptographically: by the time a
@@ -28,7 +29,7 @@ export const TRUST_STATES = {
 };
 
 // States that may connect without asking the user again.
-const AUTOMATIC = new Set([TRUST_STATES.VERIFIED_FRIEND, TRUST_STATES.PREVIOUSLY_TRUSTED]);
+const AUTOMATIC = new Set([TRUST_STATES.PREVIOUSLY_TRUSTED]);
 // States no confirmation can rescue: the user must resolve them explicitly
 // (unblock, or forget the pin) before a connection is even offered.
 const HARD_STOP = new Set([
@@ -159,10 +160,11 @@ export function evaluateServerTrust(summary, context = {}) {
         };
     }
 
-    if (summary.claimState === 'valid' && owner && friends.has(owner)) {
+    if (!pin && summary.claimState === 'valid' && owner && friends.has(owner)) {
         return {
             ...base,
             state: TRUST_STATES.VERIFIED_FRIEND,
+            requiresConfirmation: !invited,
             title: `Verified server owned by ${ownerName || 'your friend'}`,
             detail: `${describeOwner} signed this server's identity, and they are in your friends list.`,
             canConnect: true
@@ -175,7 +177,7 @@ export function evaluateServerTrust(summary, context = {}) {
             state: TRUST_STATES.PREVIOUSLY_TRUSTED,
             title: 'Previously trusted server',
             detail: owner
-                ? `You have connected to this server before. Its owner ${describeOwner} is not in your friends list.`
+                ? `You have connected to this server before. Its owner is ${describeOwner}.`
                 : 'You have connected to this server before. It does not claim an owner.',
             canConnect: true
         };

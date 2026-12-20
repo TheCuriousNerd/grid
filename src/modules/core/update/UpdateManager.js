@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
 import { reloadCoreRenderer } from '../../../core/CoreReload.js';
 
@@ -106,7 +107,7 @@ export class UpdateManager {
 
     // Whether a machine-wide token is STORED (the state Store/Clear manage).
     // Release checks may still authenticate without one, through GH_TOKEN in
-    // the environment or the committed pre-public default.
+    // the environment.
     async isGithubTokenStored() {
         if (isStandaloneRuntime()) return false;
         const response = await fetch(this.appSettingsUrl, { signal: this.ctx.signal });
@@ -367,22 +368,24 @@ export class UpdateManager {
             onProgress?.(`Update ${check.latest?.tag || ''} found; asking the updater...`);
             let state = await bridge.check();
             if (state.phase === 'error') {
-                const fallback = this._releaseFallback(check, 'updater-error');
-                return { ...fallback, started: false, detail: state.error, hint: state.hint };
+                return { started: false, channel: 'release', reason: 'updater-error', detail: state.error, hint: state.hint };
             }
             if (state.upToDate && state.phase === 'idle') {
                 return { started: true, supported: true, channel: 'release', upToDate: true, latest: check.latest };
             }
+            if (state.signer) onProgress?.('Release manifest verified · ' + state.signer);
             state = await bridge.download();
             if (state.phase === 'error') {
-                const fallback = this._releaseFallback(check, 'updater-error');
-                return { ...fallback, started: false, detail: state.error, hint: state.hint };
+                return { started: false, channel: 'release', reason: 'updater-error', detail: state.error, hint: state.hint };
             }
             if (state.phase !== 'downloaded') {
                 return { started: false, supported: true, channel: 'release', reason: 'download-incomplete' };
             }
-            onProgress?.('Update downloaded; installing and restarting...');
-            await bridge.install();
+            if (state.verified) onProgress?.('Download integrity verified · ' + state.source);
+            const result = await bridge.install();
+            if (result?.phase === 'error') {
+                return { started: false, channel: 'release', reason: 'updater-error', detail: result.error, hint: result.hint };
+            }
             return { started: true, supported: true, channel: 'release', installing: true, latest: check.latest };
         } finally {
             unsubscribe?.();

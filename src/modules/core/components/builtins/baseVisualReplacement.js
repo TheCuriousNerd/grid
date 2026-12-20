@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 const BASE_VISUAL_REPLACEMENT = Symbol.for('grid.baseVisual.replacement');
 

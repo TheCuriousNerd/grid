@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -390,16 +391,16 @@ test('the switch is withdrawn when the profile store is unreachable', async () =
 
 test('creating a profile shows the default it will connect with, not a legacy value', async () => {
     const document = new FakeDocument();
-    // A hidden preference exists in the unprefixed document, but a brand new
+    // A visible preference exists in the unprefixed document, but a brand new
     // profile does not inherit it, so the switch must not promise otherwise.
-    const manager = makeManagerStub({ stored: { legacy: false } });
+    const manager = makeManagerStub({ stored: { legacy: true } });
     const gate = new ProfileGate(manager, document);
 
     gate.open({});
     await settle();
     assert.equal(findNode(document, (node) => node.tagName === 'h1')?.textContent,
         'Create your Grid profile');
-    assert.equal(switchState(gate).on, true);
+    assert.equal(switchState(gate).on, false);
     assert.equal(manager.reads.at(-1), null);
     assert.equal(manager.pending, null);
 });

@@ -1,8 +1,9 @@
-import { spawnSync } from 'node:child_process';
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { electronBuilderMacOutputDirectory } from './mac-build-paths.mjs';
+import { electronBuilderMacOutputDirectory, verifyUniversalArchitectures } from './mac-build-paths.mjs';
 
 const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageJson = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
@@ -47,7 +48,7 @@ if (!localOnly && !notarizationCredentials()) {
 }
 
 run(path.join(repoDir, 'node_modules', '.bin', 'vite'), ['build']);
-const builderArgs = ['--mac'];
+const builderArgs = ['--mac', '--universal'];
 if (localOnly) builderArgs.push('-c.mac.notarize=false');
 if (publish) builderArgs.push('--publish', 'always');
 run(path.join(repoDir, 'node_modules', '.bin', 'electron-builder'), builderArgs);
@@ -55,7 +56,7 @@ run(path.join(repoDir, 'node_modules', '.bin', 'electron-builder'), builderArgs)
 const appPath = path.join(
     repoDir,
     packageJson.build?.directories?.output || 'dist-electron',
-    electronBuilderMacOutputDirectory(process.arch),
+    electronBuilderMacOutputDirectory('universal'),
     `${packageJson.build?.productName || packageJson.productName || packageJson.name}.app`
 );
 if (!fs.existsSync(appPath)) {
@@ -63,6 +64,14 @@ if (!fs.existsSync(appPath)) {
     process.exit(1);
 }
 
+// Both the launcher and Electron must run on each supported CPU.
+const executable = packageJson.build.productName;
+for (const binary of [
+    path.join(appPath, 'Contents', 'MacOS', executable),
+    path.join(appPath, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Electron Framework')
+]) {
+    verifyUniversalArchitectures(execFileSync('lipo', ['-archs', binary], { encoding: 'utf8' }), binary);
+}
 run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]);
 if (!localOnly) {
     run('spctl', ['-a', '-vv', '-t', 'exec', appPath]);

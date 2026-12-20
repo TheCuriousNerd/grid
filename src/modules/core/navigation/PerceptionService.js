@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const PERCEPTION_LIMITS = Object.freeze({
     maxSensors: 512,
     maxCandidatesPerSense: 1024,

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Presence and persisted profiles carry metadata only, never URLs or bytes.
 export const MAX_AVATAR_BYTES = 1024 * 1024 * 1024;
 export const MIN_AVATAR_SCALE = 0.25;

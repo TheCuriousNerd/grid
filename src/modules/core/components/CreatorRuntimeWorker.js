@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 /*
  * This function is stringified into a dedicated Worker. Keep every dependency
  * inside the function: creator source never shares the renderer realm and the

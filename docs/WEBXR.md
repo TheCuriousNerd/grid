@@ -23,15 +23,14 @@ headset browser.
    browser exposes WebXR and runs the session request directly inside that
    button activation because browsers require a user gesture to enter immersive
    XR. The button turns green while an immersive session is presenting.
-4. If the widget was hidden, restore it under **Cyberdeck → Settings → Widgets**,
+4. If the widget was hidden, restore it under **Cyberdeck → Settings → UI → Buttons**,
    or use **Cyberdeck → Modules → `core.webxr` → Enter / Exit XR**.
 5. Leave through the headset/browser's normal exit affordance, or press the same
    round widget/module action after the page becomes visible again.
 
 The WebXR button uses Grid's normal widget behavior: drag it to another position,
-right-click it to hide it, and use Settings → Widgets to toggle it or return it
-to a named screen corner. Its visibility and position persist with the rest of
-the widget layout.
+right-click it to hide it, or drag it near a corner to dock it. Toggling visibility
+keeps its saved position.
 
 The console also provides:
 

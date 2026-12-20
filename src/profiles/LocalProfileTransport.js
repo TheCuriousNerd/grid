@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // ProfileTransport over the in-browser LocalGridStore, used when no Grid
 // server is reachable (static host, saved single-file build). Matches
 // HttpProfileTransport's contract: load() resolves null for a missing file,

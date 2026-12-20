@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export function createEphemeralPartitionPool({ createPartition, prepare, clear }) {
     if (typeof createPartition !== 'function' || typeof prepare !== 'function'
         || typeof clear !== 'function') {

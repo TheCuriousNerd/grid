@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const RENDER_FEATURE_LIMITS = Object.freeze({
     drawCalls: 2048,
     triangles: 5_000_000,

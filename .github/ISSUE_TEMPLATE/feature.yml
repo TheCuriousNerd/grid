@@ -1,0 +1,36 @@
+name: Feature request
+description: Propose an improvement to Grid Zero.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use fictional examples. Keep private data out of public issues.
+        Email grid@thecuriousnerd.com privately for security issues or conduct reports.
+
+        The examples below use a fictional request titled **[Feature] Bookmark a viewpoint in a shared space**.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do?
+      description: Describe who would benefit and what gets in the way today.
+      placeholder: |-
+        I compare gallery layouts from the entrance. Each time I rejoin, I have to line up the camera by hand.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like?
+      description: Give one concrete example we could try in a space, module or client.
+      placeholder: |-
+        I can save a view as “Entrance” and select it after rejoining to restore the same position and camera angle.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Alternatives and compatibility
+      description: Mention workarounds and any impact on existing content, privacy, offline use or other devices.
+      placeholder: |-
+        I use a screenshot as a guide today. The bookmark should stay on my device and leave other visitors’ views unchanged.

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 
 import dgram from 'dgram';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -779,7 +780,7 @@ export class P2PManager extends EventEmitter {
         return false;
     }
 
-    broadcastToMesh(msg) {
+    broadcastToMesh(msg, include = null) {
         console.log('[P2P] Broadcasting to mesh:', msg.type);
         // Stamp an id and remember it so any echo of this message (self-link,
         // old server re-relaying) is dropped on receipt.
@@ -789,6 +790,7 @@ export class P2PManager extends EventEmitter {
         this._markSeen(`id:${msg._meshId}`);
         const data = JSON.stringify(msg);
         for (const [peerId, peer] of this.peers) {
+            if (include && !include(peerId)) continue;
             if (peer.ws.readyState === WebSocket.OPEN) {
                 console.log(`[P2P] Sending to peer ${peerId}`);
                 peer.ws.send(data);

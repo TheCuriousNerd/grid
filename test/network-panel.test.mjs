@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -489,7 +490,7 @@ test('an unrecognized public server waits for explicit confirmation before joini
     assert.match(confirm.querySelector('.gn-server-confirm-detail').textContent, /Confirm the fingerprint/);
     assert.deepEqual(
         confirm.querySelectorAll('.gn-server-facts dt').map((node) => node.textContent),
-        ['Server', 'Owner', 'Transport']
+        ['Server', 'Privacy (self-reported)', 'Owner', 'Transport']
     );
     assert.deepEqual(completions, [], 'nothing is completed before the user chooses');
 
@@ -877,6 +878,7 @@ test('peer reconnect restores only a fresh verified server reply; a signed DM re
     manager.send = msg => sent.push(msg);
     manager._renderPeerList = () => {};
     manager._updateRemoteUsers = () => {};
+    manager.discoverable = true;
     const waiting = manager.reconnectPeer('alice');
     await manager._handleMessage({ type: 'peer-reconnect-result', payload: { requestId: sent.at(-1).requestId,
         peer: { id: 'new-id', publicKey: 'alice', publicKeyVerified: true, name: 'Alice' } } });

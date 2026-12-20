@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { UpdateManager } from './UpdateManager.js';
 
 // core.update — keep a source checkout current with its upstream.
@@ -181,11 +182,9 @@ export default {
                 automatic check runs in the background and notifies once per
                 new commit set or release; turn it off with
                 <code>update auto off</code>.</p>
-                <p>While the repository is private, release checks and
-                downloads need a GitHub token with read-only repository
-                access. Store one in Cyberdeck → System (it stays on this
-                machine and is never sent anywhere but api.github.com), or
-                set <code>GH_TOKEN</code> in the environment.</p>
+                <p>Public releases need no GitHub token. For a private release
+                feed, configure read-only repository access in Cyberdeck → System
+                or set <code>GH_TOKEN</code> on the host.</p>
                 <p>Updates never touch local work: a checkout with uncommitted
                 changes or local commits is left alone and reported instead.
                 A packaged build that cannot replace itself — the portable
@@ -284,7 +283,7 @@ export default {
         statusCard.append(statusHeading, status, channelRow, controls, autoRow);
 
         // The stored GitHub token: read-only repository access for release
-        // checks and downloads while the repository is private. Writes go to
+        // checks and downloads for private repositories. Writes go to
         // the host-machine-guarded app-settings route; the value itself is
         // write-only from here — status reports only whether one is stored.
         const tokenBlock = document.createElement('details');
@@ -313,9 +312,8 @@ export default {
         tokenControls.append(tokenInput, tokenSave, tokenClear);
         const tokenHint = document.createElement('div');
         tokenHint.className = 'cyb-settings-description';
-        tokenHint.textContent = 'Stored on this machine only and sent only to api.github.com. ' +
-            'Needed for release checks and downloads while the repository is private; ' +
-            'use a fine-grained token limited to read-only repository access.';
+        tokenHint.textContent = 'Public releases need no token. For private repositories, use a ' +
+            'read-only token limited to that repository. Grid stores it on this machine.';
         tokenBlock.append(tokenHeading, tokenStatus, tokenControls, tokenHint);
 
         const coreCard = document.createElement('div');
@@ -718,16 +716,13 @@ export default {
             await refresh();
         });
         restartButton.addEventListener('click', () => { manager.restart(); });
-        // Reports the STORED machine token — what Store/Clear manage. Checks
-        // can still authenticate without one (GH_TOKEN, or the committed
-        // pre-public default), which the fallback wording covers.
         const refreshTokenStatus = async () => {
             try {
                 const stored = await manager.isGithubTokenStored();
                 if (disposed) return;
                 tokenStatus.textContent = stored
-                    ? 'GitHub token: stored for this machine (overrides every fallback).'
-                    : 'GitHub token: none stored — updates use GH_TOKEN or the built-in read-only default when available.';
+                    ? 'GitHub token: stored on this machine.'
+                    : 'GitHub token: none stored. Public updates work without one.';
             } catch (error) {
                 if (!disposed) tokenStatus.textContent = `GitHub token: status unavailable (${error?.message || error})`;
             }

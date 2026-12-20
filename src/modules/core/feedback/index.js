@@ -1,4 +1,5 @@
-export const FEEDBACK_URL = 'https://feedback.gridzero.dev/access?code=cyber';
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+export const FEEDBACK_URL = 'https://github.com/TheCuriousNerd/grid/issues';
 export const FEEDBACK_WIDGET_KIND = 'core.feedback:launcher';
 export const FEEDBACK_WIDGET_ID = 'core.feedback:launcher';
 
@@ -96,7 +97,7 @@ export default {
             {
                 owner: this.grid.moduleId,
                 label: 'Feedback button',
-                description: 'Round launcher for sending alpha feedback and bug reports.',
+                description: 'Browse GitHub Issues, report a bug or suggest an improvement.',
                 defaultPlacement: 'bottom-right',
                 defaultVisible: true,
                 configurable: true
@@ -111,19 +112,19 @@ export default {
         track(ui.registerHelpPage?.({
             id: `${this.grid.moduleId}:manual`,
             icon: 'grid:bug',
-            title: 'Send feedback',
-            blurb: 'Report a bug or idea directly from Grid during the alpha.',
+            title: 'Open GitHub Issues',
+            blurb: 'Find an existing issue or open a new one.',
             section: 'System',
             order: 910,
-            keywords: ['feedback', 'bug', 'issue', 'github', 'alpha'],
+            keywords: ['feedback', 'bug', 'issue', 'github', 'public'],
             html: `
-                <p>Use the round bug button to report a problem, suggest an
-                idea, or send general alpha feedback. Grid opens the hosted
-                feedback site in its built-in browser, where you can review
-                everything before submitting.</p>
+                <p>The bug button opens Grid’s issue list on GitHub. Search for similar reports
+                before you open a new issue. Sign in to GitHub to post.
+                Treat reports as public. Leave out passwords, personal information and
+                private space data. Grid sends no report automatically.</p>
                 <p>The button can be moved like the chat and microphone
                 controls, hidden from its context menu, and restored under
-                <strong>Cyberdeck → Settings → Widgets</strong>.</p>
+                <strong>Cyberdeck → Settings → UI → Buttons</strong>.</p>
             `
         }, { owner: this.grid.moduleId }));
 
@@ -149,8 +150,8 @@ export default {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'grid-feedback-launcher';
-        button.title = 'Send feedback';
-        button.setAttribute('aria-label', 'Send feedback');
+        button.title = 'Open GitHub Issues';
+        button.setAttribute('aria-label', 'Open GitHub Issues');
         button.innerHTML = `
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
                 stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
@@ -176,7 +177,7 @@ export default {
             content: button,
             width: LAUNCHER_SIZE,
             className: 'grid-feedback-widget',
-            ariaLabel: 'Send feedback',
+            ariaLabel: 'Open GitHub Issues',
             cornerSnapping: {
                 size: LAUNCHER_SIZE,
                 gap: LAUNCHER_GAP,
@@ -205,14 +206,20 @@ export default {
     open() {
         if (!this._surfacesActive) return null;
         const ui = this.grid?.modules?.get('core.ui')?.api;
+        // A web iframe cannot reliably host GitHub. Keep the tab open
+        // synchronous with the user gesture and isolate the opener.
+        if (typeof globalThis.window?.open === 'function' && !globalThis.gridDesktop) {
+            globalThis.window.open(FEEDBACK_URL, '_blank', 'noopener,noreferrer');
+            return null;
+        }
         const browser = this.grid?.modules?.get('core.browser')?.api;
         if (typeof browser?.open !== 'function') {
-            ui?.showNotification?.('Enable the Web Browser to open the feedback site', 5000);
+            ui?.showNotification?.('Enable the Web Browser to open GitHub Issues', 5000);
             return null;
         }
         return browser.open(FEEDBACK_URL, { mode: 'panel' }).catch((error) => {
             ui?.showNotification?.(
-                `Could not open the feedback site: ${error?.message || error}`,
+                `Could not open GitHub Issues: ${error?.message || error}`,
                 5000
             );
             return null;

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { cloneJSON } from './ComponentRegistry.js';
 
 export const COMPONENT_CLIPBOARD_KIND = 'grid/component';

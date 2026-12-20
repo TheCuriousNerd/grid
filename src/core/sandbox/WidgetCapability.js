@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Managed widgets expose bounded text and button declarations. Their DOM,
 // placement settings and owner-aware registrations stay entirely in the host.
 const PLACEMENTS = new Set(['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right']);

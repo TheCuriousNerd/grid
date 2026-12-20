@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';

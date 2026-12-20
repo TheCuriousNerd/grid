@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // core.desktops — explicit, owner-authoritative sharing of an OS window or
 // display into a managed Grid window. The selected DesktopCapturerSource stays
 // in Electron's main process; only the same opaque share descriptor used by the

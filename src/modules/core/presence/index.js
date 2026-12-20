@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { AVATAR_LIMITS_SETTING } from '../../../../shared/avatar-limits.js';
 import { ACTIVE_AVATAR } from './AvatarEditing.js';
 import { PresenceManager } from './PresenceManager.js';

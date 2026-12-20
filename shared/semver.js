@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Minimal semver range matching for Grid manifests — exact versions, ^, ~,
 // comparators, inclusive hyphen ranges, wildcards, AND clauses, and || groups.
 // No prerelease/build handling.

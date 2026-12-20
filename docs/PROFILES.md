@@ -40,13 +40,13 @@ re-apply it over a change made from the Network panel.
 
 Discoverability is stored per profile in `profile_<id>_user_settings.json`, and
 `core.network` reads it before it opens its socket, so a session enters in the
-state it last left. Two places set it:
+state it last left. New profiles start hidden. Cyberdeck → Privacy changes
+the same setting as these controls:
 
-- The **Discoverable** switch in the corner of the profile picker. Untouched, it
+- The **Local discovery** switch in the corner of the profile picker. Untouched, it
   shows what the profile the current view would open saved last time. Touched,
   it stages that choice for whichever profile is actually entered — the picker
-  never writes to a profile that is not opened. With the launch flags above, it
-  is the only way to start a session hidden.
+  only writes to the profile you enter.
 - **Network panel → Discoverable** (`N`), or `net discoverable on|off`, once a
   session is running.
 
@@ -96,8 +96,7 @@ This is local server administration, separate from remote-server trust and space
 Hidden fails closed at every step. When the hidden setting cannot be written,
 Grid refuses to enter the profile rather than connecting more visibly than
 asked, and when the settings document cannot be read back at connect time,
-`core.network` identifies as hidden instead of falling back to the discoverable
-default. The opposite direction only warns, because the Network panel can
+`core.network` identifies as hidden and keeps discovery off. The opposite direction only warns, because the Network panel can
 restore discoverability from inside the session.
 
 ## Multiple desktop windows

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Everything the browser remembers between panels, reloads and restarts, in
 // profile-scoped localStorage through core.storage.
 //

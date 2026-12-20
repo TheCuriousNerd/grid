@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -426,7 +427,7 @@ test('the button is a bare circle in the slot above the chat bubble', (t) => {
     assert.deepEqual(handle.cornerSlot,
         { corner: 'bottom-right', axis: 'vertical', index: 1 });
 
-    assert.equal(handle.configurable, true, 'so Settings → Widgets can turn it off');
+    assert.equal(handle.configurable, true, 'so Settings → UI → Buttons can turn it off');
     assert.equal(handle.visible, true);
 });
 
@@ -566,7 +567,7 @@ test('the Flatland circle toggles and reflects the live scene view mode', (t) =>
     assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
     assert.deepEqual(handle.cornerSlot,
         { corner: 'bottom-right', axis: 'vertical', index: 3 });
-    assert.equal(handle.configurable, true, 'Settings → Widgets can restore it');
+    assert.equal(handle.configurable, true, 'Settings → UI → Buttons can restore it');
     assert.equal(button.getAttribute('aria-pressed'), 'false');
     assert.match(button.getAttribute('aria-label'), /Enter Flatland/);
 

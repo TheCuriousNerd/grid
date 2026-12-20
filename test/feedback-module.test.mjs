@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -69,10 +70,10 @@ class FakeNode {
     }
 }
 
-test('core.feedback opens its hosted form through the Grid browser', async (t) => {
+test('core.feedback opens the GitHub issue list without a report payload on desktop and web', async (t) => {
     assert.equal(
         FEEDBACK_URL,
-        'https://feedback.gridzero.dev/access?code=cyber'
+        'https://github.com/TheCuriousNerd/grid/issues'
     );
 
     const previousDocument = globalThis.document;
@@ -170,14 +171,28 @@ test('core.feedback opens its hosted form through the Grid browser', async (t) =
         index: 4
     });
     assert.equal(widget.content.tagName, 'BUTTON');
-    assert.equal(widget.content.attributes.get('aria-label'), 'Send feedback');
-    assert.match(registrations.help.page.html, /Settings → Widgets/);
+    assert.equal(widget.content.attributes.get('aria-label'), 'Open GitHub Issues');
+    assert.equal(widget.content.title, 'Open GitHub Issues');
+    assert.equal(widget.ariaLabel, 'Open GitHub Issues');
+    assert.match(registrations.help.page.html, /issue list/);
+    assert.match(registrations.help.page.html, /Settings → UI → Buttons/);
     widget.content.listeners.get('click')({});
     assert.deepEqual(opened, [{
         url: FEEDBACK_URL,
         options: { mode: 'panel' }
     }]);
 
+    const previousWindow = globalThis.window;
+    const tabs = [];
+    try {
+        globalThis.window = { open: (...args) => tabs.push(args) };
+        widget.content.listeners.get('click')({});
+        assert.deepEqual(tabs, [[FEEDBACK_URL, '_blank', 'noopener,noreferrer']]);
+        assert.match(registrations.help.page.html, /Treat reports as public/);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
     CoreFeedback.onDisable();
     assert.deepEqual(removed, { widget: 1, help: 1 });
     assert.equal(CoreFeedback.api.open(), null);

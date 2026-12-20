@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Only physical right-button drags leave the guest. Page coordinates and
 // ordinary pointer motion never cross into Grid's renderer.
 export function createBrowserCameraDrag({ send, showMenu = () => {}, enabled = () => true }) {

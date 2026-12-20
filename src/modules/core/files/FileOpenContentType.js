@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Files opened as documents keep Grid's origin. Only passive browser decoders
 // may receive their native MIME type; source documents must render as text.
 // Keep the media entries aligned with server/server.js's blob-response policy.

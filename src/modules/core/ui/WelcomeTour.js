@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
 
 const TOUR_KIND = 'welcome-tour';

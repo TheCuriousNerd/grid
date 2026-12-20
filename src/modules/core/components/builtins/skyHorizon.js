@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Shared sky/ground transition for atmosphere and celestial discs. Evaluate per
 // viewing ray, not per body center, so large discs pass smoothly through it.
 export const SKY_HORIZON_DEPTH = 0.13;

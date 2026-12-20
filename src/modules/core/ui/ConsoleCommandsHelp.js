@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Resolve the console live: command owners and the console itself can reload.
 export function buildConsoleCommandsPage(grid) {
     const content = document.createElement('div');

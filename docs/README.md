@@ -3,11 +3,15 @@
 Start with the [project README](../README.md) to run Grid from source or
 [AGENTS.md](../AGENTS.md) to find implementation entry points and development rules.
 
+See the [privacy guide](../PRIVACY.md), [security reporting process](../SECURITY.md)
+and [roadmap](../ROADMAP.md) before sharing a project or planning an integration.
+
 ## Setup and operation
 
 - [Local profiles and data](./PROFILES.md) covers guests, vaults, backups, and migration.
 - [Private mobile access](./MOBILE_ACCESS.md) covers HTTPS on a LAN or tailnet.
 - [Standalone web build](./STANDALONE_WEB_BUILD.md) covers static hosting, offline use, and browser-local storage.
+- [PDF fonts](./PDF_FONTS.md) describes the shipped fonts, their source and offline limits.
 - [Public peer connections](./PUBLIC_PEERS.md) covers configured server-to-server connections over TLS.
 - [Operating-system permissions](./SYSTEM_PERMISSIONS.md) covers macOS permissions and System Settings.
 - [Console commands](./CONSOLE_COMMANDS.md) covers in-app diagnostics and command registration.
@@ -24,16 +28,16 @@ Start with the [project README](../README.md) to run Grid from source or
 | Shared surfaces and output | [Shared browser](./SHARED_BROWSER.md), [Screen sharing](./SCREEN_SHARING.md), [Broadcast](./BROADCAST.md) |
 | Extending Grid | [Hot reload](./HOT_RELOAD.md), [Current Extension API](./EXTENSION_API.md#current-runtime-api), [Optional module sandbox](./MODULE_SANDBOX.md), [Module registry format](./module-registry/README.md) |
 | Authored behavior | [Creator Runtime](./CREATOR_RUNTIME.md), [Runtime replication](./RUNTIME_REPLICATION.md) |
-| Access and feedback | [Current layer and object permissions](./PERMISSIONS.md#current-layer-and-object-permission-runtime), [Alpha feedback](./FEEDBACK.md) |
+| Access and feedback | [Current layer and object permissions](./PERMISSIONS.md#current-layer-and-object-permission-runtime), [GitHub Issues and feedback](./FEEDBACK.md) |
 | Verification | [Smoke tests](./SMOKE_TESTS.md), [Flatland depth checks](./testing/FLATLAND_DEPTH.md) |
 
-## Designs, roadmaps, and history
+## Designs and project history
 
 - [Module System](./MODULE_SYSTEM.md), [Permissions](./PERMISSIONS.md), and
   [Extension API](./EXTENSION_API.md) mix implemented behavior with earlier
   designs. Start with their current-runtime sections when writing code.
 - [Module Interface](./MODULE_INTERFACE.md) proposes a versioned module API.
-  Its proposed entry points remain design material.
+  Its inventory describes the checkout at the time of the proposal. Use the current Extension API above for working examples.
 - [Component Power Roadmap](./COMPONENT_ROADMAP.md) records the July audit and
   tier-by-tier work. Use the feature guides above for current behavior.
-- [MVP Task List](./MVP_TASK_LIST.md) records the original MVP milestone and tracks landed and open post-MVP work.
+- [MVP Task List](./MVP_TASK_LIST.md) records the original milestones. See the [roadmap](../ROADMAP.md) for current priorities.

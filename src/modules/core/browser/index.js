@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // core.browser — web browsing as a first-class Grid capability.
 //
 // `browse <url>` opens a managed 2D Grid window that can be placed into the 3D

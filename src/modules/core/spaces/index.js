@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { SpaceManager } from './SpaceManager.js';
 import { HomeSpace } from './default/home.js';
 import { VoidSpace } from './default/void.js';

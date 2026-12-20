@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 import { EMOTE_FILE_LIMIT } from '../../../../shared/avatar-emotes.js';
 import { retargetHumanoidMotion } from './AvatarHumanoidMotion.js';

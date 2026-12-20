@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // The Escape menu owns profile and native window actions. Settings,
 // keybinds, widgets, module settings, and the startup space all live in the
 // Cyberdeck's Settings tab (C); the Settings shortcut opens that tab.
@@ -79,6 +80,15 @@ export class MainMenu {
             card.appendChild(this._createNewWindowShortcut());
         }
         card.appendChild(this._createSettingsShortcut());
+        const editor = document.createElement('button');
+        editor.type = 'button';
+        editor.className = 'mm-settings-shortcut';
+        editor.dataset.menuAction = 'editor';
+        editor.textContent = 'Open Grid Editor';
+        editor.onclick = () => {
+            if (this.ui?.api?.openGridEditor?.() && this.visible) this.toggle();
+        };
+        card.appendChild(editor);
 
         // Nothing else opens the moved surfaces from here, so the menu says
         // where they went rather than leaving a dead end.

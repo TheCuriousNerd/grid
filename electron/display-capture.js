@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // One display-media handler per Electron Session, with short-lived grants for
 // the exact frame that is about to call getDisplayMedia().
 //

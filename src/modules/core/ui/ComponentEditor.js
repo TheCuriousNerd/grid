@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { normalizeAvatarExemptUsers, MAX_AVATAR_EXEMPT_USERS } from '../../../../shared/avatar-role-levels.js';
 import { prepareSpaceModuleSources, MAX_SPACE_MODULES } from '../components/SpaceModuleSources.js';
 import {

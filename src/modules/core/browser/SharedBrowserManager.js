@@ -1,3 +1,5 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { iceServers, privacy } from '../users/Privacy.js';
 import {
     createSharedBrowserInputGate,
     isFreshSharedBrowserSignal,
@@ -16,13 +18,6 @@ export const SHARED_BROWSER_SIGNAL = Object.freeze({
     input: 'browser-share-input',
     leave: 'browser-share-leave'
 });
-
-const RTC_CONFIG = {
-    iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-    ]
-};
 
 export const SHARED_BROWSER_SIGNAL_LIMITS = Object.freeze({
     maxSdpBytes: 128 * 1024,
@@ -537,6 +532,7 @@ export class SharedBrowserManager {
     }
 
     _canView(publicKey, host, { requireSharing = true } = {}) {
+        if (privacy(this.grid)?.blocked(publicKey)) return false;
         if (!host?.entityId || !this._isColocated(publicKey)) return false;
         if (requireSharing && !host.shareEnabled) return false;
         const spaces = this.grid.modules.get('core.spaces')?.api;
@@ -931,7 +927,7 @@ export class SharedBrowserManager {
             // without allowing a copied descriptor to take over the session.
             anchorEntityId: entityId || null,
             shareEnabled: carried?.shareEnabled ?? (initialShareEnabled === true),
-            allowControl: controlSupported && (carried?.allowControl ?? false),
+            allowControl: false, // A replacement surface always starts view-only.
             controlSupported: controlSupported === true,
             keepCaptureAlive: keepCaptureAlive === true,
             captureStream: typeof captureStream === 'function' ? captureStream : null,
@@ -1110,13 +1106,39 @@ export class SharedBrowserManager {
         return true;
     }
 
+    _controls(host, key) {
+        return host.controlSupported !== false && host.allowControl && !privacy(this.grid)?.blocked(key)
+            && (!host.controllers || host.controllers.has(key));
+    }
+
     async setHostControl(shareId, enabled, expected = null) {
         const host = this.hosts.get(shareId);
         if (!host
             || (expected && host !== expected)
             || !host.shareEnabled
             || (enabled === true && !host.controlSupported)) return false;
+        let controllers = null;
+        if (enabled) {
+            const viewers = [...host.viewers].slice(0, 31);
+            const selected = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                title: 'Who can control this shared browser?',
+                message: 'Selected viewers can click and type in this panel. Turn Control off to revoke access.',
+                choices: [{ id: 'all', label: 'Everyone, including new viewers', checked: false },
+                    ...viewers.map((key, i) => {
+                        const peer = this.grid.modules.get('core.network')?.api?.getPeerByPublicKey?.(key);
+                        return { id: 'v' + i, label: String(peer?.name || 'Viewer').slice(0, 64)
+                            + ' · ' + key.slice(0, 16) + '…' + key.slice(-8), checked: false };
+                    })],
+                confirmLabel: 'Grant control'
+            });
+            if (!Array.isArray(selected) || !selected.length || this.hosts.get(shareId) !== host
+                || !host.shareEnabled) return false;
+            if (!selected.includes('all')) controllers = new Set(viewers.filter((_, i) => selected.includes('v' + i)));
+        }
+        host.controllers = controllers;
         host.allowControl = enabled === true;
+        this.grid.modules.emit?.('privacy:changed');
+        host.content?._gridBrowserPanel?.setSharingState?.({ shareEnabled: true, allowControl: host.allowControl });
         this._advanceHostRevision(host);
         await this._broadcastHostState(
             host,
@@ -1523,7 +1545,7 @@ export class SharedBrowserManager {
         if (typeof this.RTCPeerConnection !== 'function') {
             throw new Error('WebRTC is unavailable');
         }
-        const pc = new this.RTCPeerConnection(RTC_CONFIG);
+        const pc = new this.RTCPeerConnection({ iceServers: iceServers(this.grid) });
         pc.onicecandidate = (event) => {
             if (!event.candidate) return;
             const candidate = normalizeSharedBrowserIceCandidate(
@@ -1702,7 +1724,7 @@ export class SharedBrowserManager {
                 revision: negotiationRevision,
                 sdp: offer.sdp,
                 sharing: host.shareEnabled,
-                allowControl: host.allowControl
+                allowControl: this._controls(host, event.signer)
             });
             if (this.hosts.get(host.descriptor.shareId) !== host
                 || host.stream !== stream
@@ -2154,7 +2176,7 @@ export class SharedBrowserManager {
         // An input that arrived while control was being revoked must not become
         // replayable if control is granted again inside the freshness window.
         if (!parsed.valid
-            || !host.allowControl
+            || !this._controls(host, event.signer)
             || !this._canView(event.signer, host)
             || !host.surfaceId) return false;
         const result = await this.bridge?.dispatchSharedInput?.(
@@ -2236,7 +2258,7 @@ export class SharedBrowserManager {
             ...(isSharedBrowserOpaqueId(negotiationId) ? { negotiationId } : {}),
             revision: this._hostRevision(host),
             sharing: host.shareEnabled,
-            allowControl: host.allowControl,
+            allowControl: this._controls(host, publicKey),
             status,
             ...overrides
         });

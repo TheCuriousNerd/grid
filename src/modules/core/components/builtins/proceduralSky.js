@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { sampleCloudDensity, sampleCloudTransmission } from './skyClouds.js';
 import { skyHorizonVisibility } from './skyHorizon.js';
 import { SKY_PALETTE_DEFAULTS, skyPaletteConfiguration, applySkyGradient, applySkyLowerOverlay } from './skyPalette.js';

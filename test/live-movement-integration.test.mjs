@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -85,6 +86,7 @@ async function runtime(name, dir, port) {
     for(const [name,fn] of Object.entries(PermissionModule.api))if(typeof fn==='function')permissions.api[name]=fn.bind(permissions);
     modules.set('core.permissions',permissions);
     const net = new NetworkManager(grid);
+    net.discoverable = true; // These participants explicitly join the test roster.
     modules.set('core.network',{manager:net,api:{...bindApi(net,['broadcast','broadcastSigned','sendMessage','sendToPublicKey','sendSignedToPeer','sendSignedToPublicKey','getPeerById','getPeerByPublicKey','on','off']),getConnectionStatus:()=>net.connectionStatus}});
     net.on('broadcast',spaces._onRemoteEntityBroadcast);
     net.on('broadcast',spaces._onPlazaSyncRequest);

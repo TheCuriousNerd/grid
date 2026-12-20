@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 // Apply only the edits made since this window read the index. An unchanged
 // descriptor must not overwrite another window's edits or resurrect a deletion.
 export function mergeProfileIndex(baseline, proposed, latest) {

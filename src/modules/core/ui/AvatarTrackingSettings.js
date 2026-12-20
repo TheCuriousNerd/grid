@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { createSettingsDisclosure } from './SettingsDisclosure.js';
 import { AVATAR_TRACKING_GROUPS, AVATAR_TRACKING_PRESETS, avatarTrackingPreset, normalizeAvatarTracking } from '../../../../shared/avatar-tracking.js';
 

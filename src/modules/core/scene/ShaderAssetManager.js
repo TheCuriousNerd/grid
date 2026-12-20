@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const SHADER_ASSET_LIMITS = Object.freeze({
     maxAssets: 128,
     maxSourceBytes: 32 * 1024,

@@ -1,3 +1,4 @@
+// Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 export const CONFIRM_SINGLE_OBJECT_DELETE_SETTING = 'confirmSingleObjectDelete';
 export const CONFIRM_GROUP_OBJECT_DELETE_SETTING = 'confirmGroupObjectDelete';
 
