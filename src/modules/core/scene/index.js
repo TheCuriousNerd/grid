@@ -3088,7 +3088,10 @@ export default {
             return true;
         },
 
-        resetMovement() {
+        resetMovement(options) {
+            // Go To already replaced the camera orientation. Forget the old
+            // bank without rotating the new view. Position-only moves keep it.
+            if (options?.viewReplaced === true) this._clearFlightRoll({ viewReplaced: true });
             this.walkInputVelocity = null;
             if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
                 // Legacy navigation/spawn APIs write scene.camera directly and
@@ -4199,8 +4202,8 @@ export default {
         return true;
     },
 
-    _clearFlightRoll() {
-        if (this._flightRoll) this.camera.rotateZ(-this._flightRoll);
+    _clearFlightRoll({ viewReplaced = false } = {}) {
+        if (!viewReplaced && this._flightRoll) this.camera.rotateZ(-this._flightRoll);
         this._flightRoll = 0;
         this._rollReset = null;
         this._rollChord = false;

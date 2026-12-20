@@ -4,6 +4,7 @@ import * as THREE from 'three';
 
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import { InputController } from '../src/modules/core/input/InputController.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { playerAvatarMotion } from '../shared/avatar-model.js';
 import { CapsuleCharacterController } from '../src/modules/core/physics/CharacterController.js';
 import { SpatialQueryService } from '../src/modules/core/physics/SpatialQueryService.js';
@@ -1896,4 +1897,42 @@ test('wheel round trip removes only the flight bank before capturing the handoff
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
     assert.equal(scene.cameraMode, 'first');
     assert.ok(scene.camera.quaternion.angleTo(initial) < 1e-6);
+});
+
+test('Go To replaces a flight bank without applying it again on leveling or walking', () => {
+    for (const walk of [false, true]) {
+        const { scene, modules } = createHarness();
+        const entity = { position: new THREE.Vector3(7, 2, -3), mesh: new THREE.Mesh(new THREE.BoxGeometry()) };
+        entity.mesh.position.copy(entity.position);
+        modules.set('core.entities', { api: { get: () => entity } });
+        modules.set('core.scene', scene);
+        const interactions = new WorldInteractions(scene.grid);
+        scene.cameraDirectedFlight = true;
+        scene._updateFlightRoll({ rollLeft: true }, 0.25);
+        if (walk) scene._updateFlightRoll({ rollLeft: true, rollRight: true }, 0.1);
+        assert.equal(interactions.goToEntity('target'), true);
+        const targetView = scene.camera.quaternion.clone();
+        assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
+        if (walk) scene.api.setWalkMode(true);
+        scene._updateFlightRoll(walk ? null : { rollLeft: true, rollRight: true }, 0.5);
+        assert.ok(scene.camera.quaternion.angleTo(targetView) < 1e-6);
+        assert.equal(scene._flightRoll, 0);
+        assert.equal(scene._rollReset, null);
+    }
+});
+
+test('coordinate teleports retain a live flight bank until explicitly leveled', () => {
+    const { scene, modules } = createHarness();
+    modules.set('core.scene', scene);
+    const interactions = new WorldInteractions(scene.grid);
+    const position = { x: 3, y: 4, z: 5 };
+    scene._updateFlightRoll({ rollRight: true }, 0.25);
+    const banked = scene.camera.quaternion.clone();
+    for (const lookAt of [null, position, { x: NaN, y: 0, z: 1 }]) {
+        assert.equal(interactions.teleportTo(position, { lookAt }), true);
+        assert.ok(scene.camera.quaternion.angleTo(banked) < 1e-6);
+        assert.ok(Math.abs(scene._flightRoll + Math.PI / 4) < 1e-6);
+    }
+    scene._updateFlightRoll({ rollLeft: true, rollRight: true }, 0.5);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
 });
