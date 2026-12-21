@@ -44,10 +44,11 @@ public issue or pull request.
 | Module lifecycle | Run `npm run test:modules`. Follow the [hot reload guide](docs/HOT_RELOAD.md) and check for duplicate controls, listeners or actions after reload. |
 
 Use `npm run` to list available suites. [AGENTS.md](AGENTS.md) has the full test
-matrix and version rules. For each changed distributable, increment the patch
-once per PR relative to its target. Keep the app and core image on the same
-version and update both root lockfile versions. Keep an independent add-on’s
-manifest and `addon.json` in sync. Docs-only and test-only PRs need no bump.
+matrix. Leave release versions and `docs/releases/` unchanged for routine
+PRs. Describe user-visible changes and any upgrade or migration steps in
+the PR so the maintainer can combine them at [release time](docs/RELEASE.md#when-to-change-a-version).
+Include schema or protocol changes and required migrations with the code
+that needs them.
 
 ## Writing a pull request
 

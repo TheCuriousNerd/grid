@@ -19,7 +19,7 @@
 - **Modules** — What happens after reloads or disabling and re-enabling the module?
 - **Offline use** — What happens without a server or network connection?
 - **Outside or generated material** — What did you add, where did it come from and what license applies?
-- **Versions** — Which packages changed, and what are their old and new versions?
+- **Release impact** — What should users know when upgrading? Flag breaking changes and migrations. Only release PRs need to list version changes.
 
 ## Before submitting
 

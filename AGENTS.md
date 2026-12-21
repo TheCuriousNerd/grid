@@ -78,26 +78,19 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
-- Apply one patch-version increment (the smallest/rightmost number) per PR
-  for each affected distributable. Grid and its coherent core image share
-  `package.json`'s version; keep both root versions in `package-lock.json` in
-  sync. Independently distributed add-ons use their own versions; keep each
-  add-on's client manifest and `addon.json` aligned. Built-in core modules
-  have no individual versions; do not invent separate versions for them.
-- Creating or updating a PR includes the required patch increments; no
-  separate version-bump request is needed. This policy supersedes older saved
-  instructions to preserve all versions unless explicitly asked. Before
-  opening or updating a PR, compare affected versions with its target branch
-  and verify the matching manifests and lockfile entries.
-- Count the bump once for the whole PR, relative to its target branch.
-  Follow-up commits, review fixes, local builds, packaging, and reloads do not
-  add further increments. If another PR advances the target's version before
-  merge, reconcile this PR to the next patch of that updated target. Use Git
-  commits and core-image hashes to distinguish intermediate builds. Changes
-  limited to documentation or tests do not need a distributable bump.
-  Explicit user version instructions for the current task override this
-  default; do not choose a larger minor/major increment without such an
-  instruction.
+- Use [release-based versioning](docs/RELEASE.md#when-to-change-a-version).
+  Routine PRs, merges, reviews, development builds and reloads leave release
+  versions and `docs/releases/` alone. Identify development builds by commit
+  and core images by their image ID. Mention user-facing changes, migrations
+  and compatibility risks in the PR.
+- Change a distributable's version once when preparing its release or at the
+  maintainer's explicit request. For a shell release, synchronize package.json
+  and both root package-lock.json versions, review verifiedCoreShells, and
+  include one consolidated release document. A coordinated core uses that
+  version. For a standalone core release use the image's own version and
+  tested shell range. Document major or breaking core changes and migrations.
+- For an independently released add-on, keep its client manifest and addon.json
+  aligned where both exist. Built-in modules inherit the core version.
 - Component integer versions describe saved-data compatibility, not PR or
   commit counts. Increment them only when a saved format or its meaning needs
   migration, and provide every consecutive `n -> n + 1` migration. Compatible
@@ -1698,10 +1691,9 @@ automatic: a git checkout follows **commits**, a packaged install follows
   (Squirrel refuses at install) — report why, and the renderer falls back to
   opening the release page.
 
-A new auto-updatable release requires a package.json `version` newer than the
-previously published release. The per-PR patch bump above normally supplies it;
-building, packaging, staging, or publishing the same PR does not add another
-increment. Verify the release version and matching lockfile before packaging.
+Before packaging a desktop update, verify that the release version is newer
+than the previous published desktop version and matches both root lockfile
+entries. Rebuilding the same candidate does not advance the version.
 Publishing uses `npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
 uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
 hand-made release without those yml files is invisible to it). `publish:mac`

@@ -96,6 +96,16 @@ function checkDesktop(dir, read, version, commit) {
     for (const name of assetNames(version).slice(0, 2)) verifyUnsignedPE(read(name), 0x14c);
 }
 
+// A build rehearsal validates artifacts even when no release is planned.
+export function verifyReleaseNotes(mode, version, names, directory = path.join(root, 'docs', 'releases')) {
+    if (mode === 'build') return;
+    assert.ok(mode === 'assets' || mode === 'distribution', 'Unknown release verification mode');
+    const notes = fs.readFileSync(path.join(directory, version + '.md'), 'utf8');
+    assert.ok(notes.startsWith('# Grid Zero ' + version + ' — Alpha\n'), 'Expected matching Alpha release title');
+    for (const name of names.filter(n => /\.(exe|dmg|AppImage|html)$/.test(n))) assert.ok(notes.includes(name), name);
+    assert.ok(notes.includes('/archive/refs/tags/v' + version + '.tar.gz'));
+}
+
 function main([mode, commit, dir, ...extra]) {
     assert.ok(['build', 'assets', 'distribution'].includes(mode) && !extra.length && commit && dir,
         'Usage: verify-release.mjs build|assets|distribution FULL_COMMIT DIRECTORY');
@@ -109,10 +119,7 @@ function main([mode, commit, dir, ...extra]) {
     const lock = json('package-lock.json');
     assert.equal(lock.version, version);
     assert.equal(lock.packages[''].version, version);
-    const notes = fs.readFileSync(path.join(root, 'docs/releases', version + '.md'), 'utf8');
-    assert.ok(notes.startsWith('# Grid Zero ' + version + ' — Alpha\n'));
-    for (const name of names.filter(n => /\.(exe|dmg|AppImage|html)$/.test(n))) assert.ok(notes.includes(name), name);
-    assert.ok(notes.includes('/archive/refs/tags/v' + version + '.tar.gz'));
+    verifyReleaseNotes(mode, version, names);
     run('licensing', 'check');
     if (mode === 'distribution') assert.ok(effectiveDate, 'License adoption is inactive');
     const core = names.find(name => name.endsWith('.gridcore'));

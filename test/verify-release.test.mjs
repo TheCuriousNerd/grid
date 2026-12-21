@@ -5,13 +5,59 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
-import { checkBlockmap, feeds, releaseFiles, verifyCore, verifyDirectory, verifyFeed } from '../scripts/verify-release.mjs';
+import { checkBlockmap, feeds, releaseFiles, verifyCore, verifyDirectory, verifyFeed, verifyReleaseNotes } from '../scripts/verify-release.mjs';
 import { defaultCoreImageShellRange } from '../shared/core-image-contract.js';
 
 const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url)));
 const { version } = pkg;
 const commit = 'a'.repeat(40);
+
+test('the renderer labels development builds without changing the package version', async () => {
+    const { build, loadConfigFromFile } = await import('vite');
+    const { config } = await loadConfigFromFile({ command: 'build', mode: 'development' });
+    const label = config.plugins.find(plugin => plugin.name === 'grid-development-label');
+    assert.ok(label);
+    const revision = fs.existsSync('.git') ? '+' + execFileSync('git', ['rev-parse', 'HEAD'],
+        { encoding: 'utf8' }).slice(0, 12) : '';
+    for (const mode of ['development', 'production']) {
+        const [bundle] = await build({
+            configFile: false, plugins: [label], mode, logLevel: 'silent',
+            build: { write: false, lib: { entry: 'src/core/appInfo.js', formats: ['es'] } }
+        });
+        const code = Buffer.from(bundle.output[0].code).toString('base64');
+        const info = await import('data:text/javascript;base64,' + code);
+        assert.equal(info.GRID_VERSION, version);
+        assert.equal(info.GRID_DISPLAY_VERSION, mode === 'development' ? version + '-dev' + revision : version);
+    }
+});
+
+test('routine builds need no release document, while shell verification requires complete notes', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-release-notes-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const candidate = '0.0.999';
+    const names = releaseFiles(candidate, commit);
+    const file = path.join(dir, candidate + '.md');
+    const title = '# Grid Zero ' + candidate + ' — Alpha';
+    const downloads = names.filter(name => /\.(exe|dmg|AppImage|html)$/.test(name));
+    const source = 'https://github.com/TheCuriousNerd/grid/archive/refs/tags/v' + candidate + '.tar.gz';
+    const check = mode => verifyReleaseNotes(mode, candidate, names, dir);
+
+    check('build');
+    assert.throws(() => check('unknown'), /Unknown/);
+    for (const mode of ['assets', 'distribution']) {
+        assert.throws(() => check(mode), /ENOENT/);
+        const lines = [title, ...downloads, source];
+        for (const omitted of lines) {
+            fs.writeFileSync(file, lines.filter(line => line !== omitted).join('\n'));
+            assert.throws(() => check(mode), assert.AssertionError);
+        }
+        fs.writeFileSync(file, lines.join('\n'));
+        check(mode);
+        fs.unlinkSync(file);
+    }
+});
 
 test('only the complete release set for one version and source is accepted', t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-list-'));

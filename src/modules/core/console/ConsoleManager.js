@@ -2,7 +2,7 @@
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
-import { GRID_PRODUCT_NAME, GRID_VERSION } from '../../../core/appInfo.js';
+import { GRID_DISPLAY_VERSION, GRID_PRODUCT_NAME, GRID_VERSION } from '../../../core/appInfo.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
@@ -1508,7 +1508,7 @@ export class ConsoleManager {
         registerDefault('status', () => {
             const diagnostics = collectRuntimeDiagnostics(this.grid);
             this.log(
-                `${diagnostics.product} ${diagnostics.version} · ${diagnostics.runtime}`
+                `${diagnostics.product} ${GRID_DISPLAY_VERSION} · ${diagnostics.runtime}`
                 + ` · ${diagnostics.mode}`,
                 '#67d8ef',
                 'info'
