@@ -1,8 +1,44 @@
 # Verifying a Grid Zero release
 
-Use the exact source commit for the [0.0.42 Alpha notes](releases/0.0.42.md).
-A release uses a regular GitHub tag such as `v0.0.42`. Alpha appears in the
-title. Keep the draft private until the maintainer approves publication.
+## When to change a version
+
+The maintainer chooses when to prepare a release. Merge ordinary PRs without
+changing release versions or adding files under `docs/releases/`. Collect
+user-facing changes and compatibility warnings in the PR descriptions. A
+batch of fixes and features can ship together under one new version.
+
+| What ships | Version and documentation |
+| --- | --- |
+| Desktop shell and accompanying downloads | Choose a new version above the last published shell. Update `package.json` and both root versions in `package-lock.json` together. Record tested older shells in `verifiedCoreShells` for this version, or use `[]` for none. The accompanying core uses the same version. Write one consolidated release document. |
+| Standalone core image | Use the [core build options](CORE_IMAGES.md) to set its own release version and tested shell range. Keep the shell version unchanged. Summarize routine updates in the release description. Add a document for milestones, breaking changes, migrations or significant compatibility changes. |
+| Independently distributed module | Advance its version when distributing an update. Keep the client manifest and `addon.json` aligned when both exist. Built-in modules inherit the core version. |
+
+Change data schemas and protocol versions when their compatibility changes.
+Ship necessary migrations with the implementation. Registry revisions advance
+when signing a changed catalog and are independent of Grid releases.
+
+### Development builds
+
+Use the Git commit and core image ID to identify intermediate builds. Vite
+development sessions and `npm run build -- --mode development` show a label
+such as `0.0.43-dev+8b7754b8f9c8` in About, the profile picker and console
+`status`. The revision is captured at startup. Restart Vite after switching
+commits. Without a Git checkout the label ends in `-dev`. Production builds,
+update comparisons and compatibility checks use the numeric package version.
+Keep track of local edits separately.
+
+### Shell release notes
+
+Prepare `docs/releases/<version>.md` in the release PR. During Alpha, start
+with `# Grid Zero <version> — Alpha`. Include highlights, upgrade instructions,
+compatibility limits, exact installer and standalone HTML filenames, and
+the matching source archive link. See the [0.0.43 example](releases/0.0.43.md).
+The `build` rehearsal works without release notes. Both `assets` and
+`distribution` require the matching document and check its contents.
+
+Use a regular GitHub tag such as `v0.0.43` for the exact release commit.
+Include Alpha in the title. Keep the draft private until the maintainer
+approves publication. Do not reuse a published version for changed downloads.
 
 ## Review the terms
 

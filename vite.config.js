@@ -3,6 +3,7 @@ import { gridEditorPlugin } from './scripts/grid-editor-bundle.mjs';
 import { noticesPlugin } from './scripts/third-party-notices.mjs';
 import { fontDownload, fontSource, pdfFamilies } from './scripts/pdf-assets.mjs';
 import { defineConfig } from 'vite';
+import { execFileSync } from 'node:child_process';
 import path from 'path';
 import fs from 'fs';
 
@@ -57,11 +58,27 @@ const denyPrivateGridData = () => ({
     }
 });
 
+// Keep Git optional for source archives. Only expose a commit ID to the UI.
+const developmentLabel = {
+    name: 'grid-development-label',
+    config(_, { mode }) {
+        if (mode !== 'development') return;
+        let suffix = '-dev';
+        try {
+            const head = fs.existsSync(path.join(__dirname, '.git')) && execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+                cwd: __dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+            }).trim();
+            if (/^[a-f0-9]{40}$/.test(head)) suffix += '+' + head.slice(0, 12);
+        } catch { /* Source archives can still run in development mode. */ }
+        return { define: { __GRID_DEV_SUFFIX__: JSON.stringify(suffix) } };
+    }
+};
+
 export default defineConfig({
     root: '.',
     base: './',
     publicDir: 'public',
-    plugins: [gridEditorPlugin(), noticesPlugin(), denyPrivateGridData(), copyPdfjsAssets()],
+    plugins: [developmentLabel, gridEditorPlugin(), noticesPlugin(), denyPrivateGridData(), copyPdfjsAssets()],
     build: {
         outDir: 'dist',
         emptyOutDir: true,

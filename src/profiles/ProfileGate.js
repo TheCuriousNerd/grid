@@ -2,7 +2,7 @@
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
-    GRID_VERSION
+    GRID_DISPLAY_VERSION
 } from '../core/appInfo.js';
 
 export class ProfileGate {
@@ -111,7 +111,7 @@ export class ProfileGate {
         shell.appendChild(this.panel);
         const about = this.document.createElement('footer');
         about.className = 'profile-about';
-        about.textContent = `${GRID_PRODUCT_NAME} ${GRID_VERSION} · Made by ${GRID_AUTHOR}`;
+        about.textContent = `${GRID_PRODUCT_NAME} ${GRID_DISPLAY_VERSION} · Made by ${GRID_AUTHOR}`;
         shell.appendChild(about);
         this.root.appendChild(shell);
         this.document.body.appendChild(this.root);

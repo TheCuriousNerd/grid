@@ -36,7 +36,7 @@ import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
-    GRID_VERSION
+    GRID_DISPLAY_VERSION
 } from '../../../core/appInfo.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
@@ -1405,7 +1405,7 @@ function createSystemAboutPane(grid, notify) {
     brand.textContent = GRID_PRODUCT_NAME;
     const version = document.createElement('div');
     version.className = 'cyb-about-version';
-    version.textContent = `Version ${GRID_VERSION}`;
+    version.textContent = `Version ${GRID_DISPLAY_VERSION}`;
     const maker = document.createElement('div');
     maker.className = 'cyb-about-maker';
     maker.textContent = `Made by ${GRID_AUTHOR}`;
