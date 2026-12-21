@@ -13,6 +13,24 @@
   "packages/spz/decoder.js": "52e2284549f2a089c813caf734b654f7b830234151699b6854154d6551ee058d",
   "packages/spz/LICENSES.txt": "5774bc0a9696d112f70fb2e2b36204956f354f2ff3794e7c4fc1e0fa629b8549",
   "scripts/build-spz.py": "a5191a0004946c04df663e9eacb8efc1bf34444540c33cf3c77bf36762f97bc0",
+  "node_modules/@noble/curves": {
+    "version": "2.5.0",
+    "license": "MIT",
+    "integrity": "sha512-5PmvPl+TYtKIANX9oGbLxmwjRI2LDwO4jtu5KdHZxm+jVKpRcs8BGlBj3kZjIPkYnVMyEzEzdSXHtsuhcMuidQ==",
+    "notice": "4f221aee6e072336700c408c68ab3b96a3fc09f6aebe6f48f1bd99e5ef13faec"
+  },
+  "node_modules/@noble/hashes": {
+    "version": "2.5.0",
+    "license": "MIT",
+    "integrity": "sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA==",
+    "notice": "4f221aee6e072336700c408c68ab3b96a3fc09f6aebe6f48f1bd99e5ef13faec"
+  },
+  "node_modules/@noble/post-quantum": {
+    "version": "0.8.0",
+    "license": "MIT",
+    "integrity": "sha512-9ce7fJde2iItyW7zUS4GH3d3xhOshmLs9+a7Lv1nKyNELuLs0ylq9+wT6ASuERGjac0wH0MqaNlMcCAJRDYAtw==",
+    "notice": "0dea4b70b40ca57e3cfe30186e3dbd245147fe4d83ac566e92e70203aac59034"
+  },
   "node_modules/@pixiv/three-vrm": {
     "version": "3.5.5",
     "license": "MIT",
@@ -727,5 +745,5 @@
     "integrity": "sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==",
     "notice": "7adebaeee45b60d995843745060fe5486b76eb6c9e8fc7bca6fbc67b8680d96d"
   },
-  "outputSha256": "d9a41110d38dad1f1c298bc776b76b3714a3a0f499915b36cdf960ce486235e6"
+  "outputSha256": "dfffddc16eb30efa9210fb10000f49a2b3131b8c21b0c851ac927d28cb6b32ba"
 }

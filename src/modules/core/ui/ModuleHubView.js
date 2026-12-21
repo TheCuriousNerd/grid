@@ -1,7 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import {
     BUNDLED_MODULES, DEFAULT_MODULE_REGISTRY, MODULE_REGISTRIES_KEY,
-    catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon,
+    catalogURL, discoverGitHubModules, loadCatalogSnapshot, cachedOfficialCatalog, moduleCatalogIcon,
     fetchCatalogSource, moduleSourceURL, moduleUpdateSource
 } from './ModuleCatalog.js';
 import { computeCodeIntegrity } from '../../../core/ModuleManager.js';
@@ -78,10 +78,16 @@ export class ModuleHubView {
         this.catalogs.set(url, { status: 'Loading…', modules: [] });
         this.notify();
         try {
-            const modules = await loadModuleCatalog(url, this.signal());
-            this.catalogs.set(url, { status: `${modules.length} modules`, modules });
+            const { modules, revision } = await loadCatalogSnapshot(url, this.signal());
+            const trust = revision ? `Verified · revision ${revision}` : 'Independent registry · no signature check';
+            this.catalogs.set(url, { status: `${modules.length} modules · ${trust}`, modules });
         } catch (error) {
-            this.catalogs.set(url, { status: error.message, modules: [], error: true });
+            if (this.abort.signal.aborted) return;
+            const cached = await cachedOfficialCatalog(url).catch(() => null);
+            const status = cached
+                ? `${error.message}. Showing verified revision ${cached.revision} cached ${new Date(cached.savedAt).toLocaleString()}. Listings may be outdated. Refresh to install.`
+                : error.message;
+            this.catalogs.set(url, { status, modules: cached?.modules || [], cached: !!cached, error: true });
         } finally {
             this.pending.delete(url); this.catalogLoads.delete(url);
             if (!this.abort.signal.aborted) this.notify();
@@ -124,10 +130,13 @@ export class ModuleHubView {
         }
         this.catalogs.delete(url);
     }
-    rows() {
+    rows(includeCached = true) {
         return [
             ...BUNDLED_MODULES.map(entry => ({ ...entry, origin: 'Bundled with Grid' })),
-            ...this.registries().flatMap(url => this.catalogs.get(url)?.modules || []),
+            ...this.registries().flatMap(url => {
+                const catalog = this.catalogs.get(url);
+                return !includeCached && catalog?.cached ? [] : catalog?.modules || [];
+            }),
             ...this.discovered
         ];
     }
@@ -139,6 +148,9 @@ export class ModuleHubView {
     }
     updateFor(id, source = null) {
         const update = this.updates.get(id);
+        const registry = update?.updateSource?.registry;
+        const catalog = this.catalogs.get(registry);
+        if (registry && (catalog?.cached || !catalog?.modules.includes(update.entry))) return null;
         if (source && update && JSON.stringify(moduleUpdateSource(source)) !== JSON.stringify(update.updateSource)) return null;
         const installed = this.grid.modules.getInstalled?.().find(entry => entry.id === id);
         return installed && update && JSON.stringify(installed) === update.expectedInstall &&
@@ -161,7 +173,7 @@ export class ModuleHubView {
         try {
             if (installed.length) await Promise.all(this.registries().map(url =>
                 !this.catalogs.has(url) || this.catalogLoads.has(url) || refresh ? this.load(url) : null));
-            const rows = this.rows();
+            const rows = this.rows(false);
             // Check one module at a time to keep source reads and memory bounded.
             for (const record of installed) {
                 if (this.abort.signal.aborted) return;
@@ -285,17 +297,22 @@ export class ModuleHubView {
                 const info = element('div', 'cyb-hub-info');
                 info.append(element('strong', '', entry.name), element('p', '', entry.description || entry.id || ''),
                     element('small', '', `${entry.origin}${entry.server ? ' · Server add-on' : ''}`));
+                const cached = this.catalogs.get(entry.origin)?.cached;
                 const isInstalled = entry.id && installed.has(entry.id);
                 const update = isInstalled && this.updateFor(entry.id, entry);
-                const action = button(update ? `Review & update to v${update.version}` : isInstalled ? 'Installed' : this.pending.has(entry.url || entry.repository) ? 'Reading…' : 'Review & install', async () => {
-                    const key = entry.url || entry.repository;
+                const key = entry.url || entry.repository;
+                const label = cached ? 'Cached · read only'
+                    : update ? `Review & update to v${update.version}`
+                    : isInstalled ? 'Installed' : this.pending.has(key) ? 'Reading…' : 'Review & install';
+                const action = button(label, async () => {
+                    if (cached) return;
                     if (this.abort.signal.aborted || this.pending.has(key) || (isInstalled && !this.updateFor(entry.id, entry))) return;
                     this.pending.add(key); this.message = ''; paint();
                     try { if (isInstalled) await this.reviewUpdate(entry.id); else await this.review(entry, this.signal()); }
                     catch (error) { this.message = `Review failed: ${error.message}`; }
                     finally { this.pending.delete(key); if (!this.abort.signal.aborted) this.notify(); }
                 });
-                action.disabled = (!!isInstalled && !update) || this.pending.has(entry.url || entry.repository);
+                action.disabled = !!cached || (!!isInstalled && !update) || this.pending.has(key);
                 row.append(moduleIcon, info, action); list.append(row);
             }
             if (!rows.length) list.append(element('p', 'cyb-mod-hint', 'No modules match your search. Try another name or registry.'));

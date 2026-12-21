@@ -157,7 +157,7 @@ test('recorded update channels exclude unrelated catalogs, including when the re
             const calls = [];
             globalThis.fetch = async address => {
                 calls.push(address);
-                if (address.includes('/commits/')) return new Response(JSON.stringify({ sha: 'a'.repeat(40) }));
+                if (address.includes('/commits/')) return new Response('a'.repeat(40));
                 if (unavailable && address !== foreignURL) return new Response('', { status: 503 });
                 const version = address === foreignURL ? '99.0.0' : '2.0.0';
                 return new Response(`export const manifest={id:'ext.demo',version:'${version}'};export default {};`);
@@ -297,8 +297,7 @@ test('GitHub addon discovery retains validated artwork without evaluating source
         const calls = [];
         globalThis.fetch = async url => {
             calls.push(url);
-            return new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'f'.repeat(40) }
-                : { id: 'ext.demo', name: 'Demo', icon, client: { entry: 'index.js' } }));
+            return new Response(url.includes('/commits/') ? 'f'.repeat(40) : JSON.stringify({ id: 'ext.demo', name: 'Demo', icon, client: { entry: 'index.js' } }));
         };
         const found = await discoverGitHubModules('https://github.com/owner/demo/blob/main/addon.json');
         assert.equal(found[0].icon, expected);
@@ -334,8 +333,11 @@ test('GitHub repo discovery pins commit, reads manifests, and does not fetch or 
     globalThis.fetch = async (url, options) => {
         calls.push(url);
         assert.equal(options.credentials, 'omit');
-        const data = url.includes('/commits/') ? { sha }
-            : url.includes('/git/trees/') ? { tree: [{ type: 'blob', path: 'modules/demo/addon.json' }, { type: 'blob', path: 'modules/demo/index.js' }] }
+        if (url.includes('/commits/')) {
+            assert.equal(options.headers.Accept, 'application/vnd.github.sha');
+            return new Response(sha);
+        }
+        const data = url.includes('/git/trees/') ? { tree: [{ type: 'blob', path: 'modules/demo/addon.json' }, { type: 'blob', path: 'modules/demo/index.js' }] }
                 : { id: 'ext.demo', name: 'Demo', client: { entry: 'index.js' } };
         return new Response(JSON.stringify(data));
     };
@@ -349,7 +351,7 @@ test('GitHub repo discovery pins commit, reads manifests, and does not fetch or 
 test('incomplete GitHub trees and private registry failures produce actionable errors', async t => {
     const previous = globalThis.fetch;
     t.after(() => { globalThis.fetch = previous; });
-    globalThis.fetch = async url => new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'b'.repeat(40) } : { tree: [], truncated: true }));
+    globalThis.fetch = async url => new Response(url.includes('/commits/') ? 'b'.repeat(40) : JSON.stringify({ tree: [], truncated: true }));
     await assert.rejects(discoverGitHubModules('https://github.com/owner/demo'), /incomplete/);
     globalThis.fetch = async () => new Response('{}', { status: 404 });
     await assert.rejects(loadModuleCatalog('https://example.com/private.json'), /Private repositories/);
@@ -413,7 +415,7 @@ test('GitHub registry folder URL resolves its index at the pinned commit', async
     const sha = 'c'.repeat(40), calls = [];
     globalThis.fetch = async url => {
         calls.push(url);
-        return new Response(JSON.stringify(url.includes('/commits/') ? { sha } : index([entry])));
+        return new Response(url.includes('/commits/') ? sha : JSON.stringify(index([entry])));
     };
     await loadModuleCatalog('https://github.com/owner/demo/tree/main/catalog');
     assert.equal(calls[1], `https://raw.githubusercontent.com/owner/demo/${sha}/catalog/index.json`);
@@ -426,7 +428,7 @@ test('malformed addon/tree payloads fail closed without fetching executable file
         const calls = [];
         globalThis.fetch = async url => {
             calls.push(url);
-            return new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'd'.repeat(40) } : url.endsWith('/addon.json') ? null : payload));
+            return new Response(url.includes('/commits/') ? 'd'.repeat(40) : JSON.stringify(url.endsWith('/addon.json') ? null : payload));
         };
         await assert.rejects(discoverGitHubModules('https://github.com/owner/demo'), /incomplete|malformed|must be an object/);
         assert.ok(!calls.some(url => url.endsWith('/index.js')));
@@ -482,7 +484,7 @@ test('GitHub discovery de-duplicates clicks and notifies the current view after 
     assert.equal(oldUpdates, 1);
     hub.listeners.delete(oldView);
     hub.listeners.add(() => { currentUpdates++; });
-    finishCommit(new Response(JSON.stringify({ sha: 'e'.repeat(40) })));
+    finishCommit(new Response('e'.repeat(40)));
     await discovery;
     assert.equal(calls, 3);
     assert.equal(currentUpdates, 1);
