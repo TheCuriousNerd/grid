@@ -2,9 +2,10 @@
     "name": "grid",
     "private": true,
     "license": "SEE LICENSE IN LICENSE.md",
-    "version": "0.0.42",
+    "version": "0.0.43",
     "verifiedCoreShells": {
-        "0.0.42": []
+        "0.0.42": [],
+        "0.0.43": []
     },
     "desktopName": "com.grid.app.desktop",
     "type": "module",
@@ -71,7 +72,7 @@
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:player-stats": "GRID_DISABLE_P2P=true node --test public/modules/player-stats/test/*.test.mjs",
-        "test:modules": "node --test test/module-catalog.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs test/module-sandbox.test.mjs test/sandbox-permissions.test.mjs test/sandbox-ui-capability.test.mjs test/sandbox-world-capability.test.mjs test/sandbox-data-capabilities.test.mjs test/sandbox-network.test.mjs test/sandbox-network-ipc.test.mjs test/sandbox-worker-runtime.test.mjs test/sandbox-widget-capability.test.mjs test/sandbox-file-capability.test.mjs test/sandbox-media-capability.test.mjs test/sandbox-resource-supervisor.test.mjs",
+        "test:modules": "node --test test/module-catalog.test.mjs test/registry-trust.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs test/module-sandbox.test.mjs test/sandbox-permissions.test.mjs test/sandbox-ui-capability.test.mjs test/sandbox-world-capability.test.mjs test/sandbox-data-capabilities.test.mjs test/sandbox-network.test.mjs test/sandbox-network-ipc.test.mjs test/sandbox-worker-runtime.test.mjs test/sandbox-widget-capability.test.mjs test/sandbox-file-capability.test.mjs test/sandbox-media-capability.test.mjs test/sandbox-resource-supervisor.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs test/release-signing.test.mjs test/lazy-adapter.test.mjs",
         "test:core-images": "GRID_DISABLE_P2P=true node --test test/core-reload.test.mjs test/core-image-service.test.mjs test/core-image-loader.test.mjs test/core-image-routes.test.mjs test/core-image-build.test.mjs",
         "test:feedback": "GRID_DISABLE_P2P=true node --test test/feedback-service.test.mjs test/feedback-module.test.mjs",
@@ -103,12 +104,16 @@
         "electron": "^43.8.3",
         "electron-builder": "^26.18.1",
         "esbuild": "0.25.12",
+        "fake-indexeddb": "6.2.9",
         "monaco-editor": "0.58.0",
         "pdfjs-dist": "^6.4.299",
         "vite": "^6.4.6",
         "wait-on": "^9.5.1"
     },
     "dependencies": {
+        "@noble/curves": "2.5.0",
+        "@noble/hashes": "2.5.0",
+        "@noble/post-quantum": "0.8.0",
         "@pixiv/three-vrm": "^3.5.5",
         "@pixiv/three-vrm-animation": "3.5.5",
         "@sparkjsdev/spark": "^2.1.0",

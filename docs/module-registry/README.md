@@ -13,6 +13,32 @@ limited, Browse reports the error and still shows the bundled modules.
 The `index.json` in this directory is a sample catalog. A public catalog must
 point to sources that Grid clients can read.
 
+## Official registry verification
+
+In Grid 0.0.43, open **Cyberdeck → Modules → Browse → Registries and GitHub**.
+The official registry shows **Verified** and a revision number after both
+signatures pass. An empty registry still leaves the bundled modules available.
+Independent registries remain usable with their own distribution policies.
+Grid labels them separately and does not apply the official keys to them.
+
+Grid asks GitHub for the commit SHA alone using `application/vnd.github.sha`.
+This keeps the response size independent of the commit patch. At that single
+commit, Grid downloads the index (512 KiB), history (8 MiB), publisher records
+(1 MiB) and signature envelope (8 KiB). It checks the exact signed bytes with
+the bundled Ed25519 and ML-DSA-65 keys for `grid-zero-registry-2026-01`.
+See the [signing format and key fingerprints](https://github.com/TheCuriousNerd/grid-module-registry/blob/main/SIGNING.md).
+Official entries must also supply a client integrity pin. A registry signature
+authenticates the catalog. Review the module source and permissions separately.
+
+Grid stores the last verified public snapshot in IndexedDB, shared by profiles
+on the same browser origin. It rejects earlier revisions and different content
+at the same revision. A fresh origin or clearing site data resets that local
+history. Signatures alone cannot establish that a first download is the latest.
+If verification or a network request fails, Grid rechecks the saved snapshot
+before showing it with a timestamp and warning. Cached entries are read-only.
+Refresh successfully to install or update. Without a usable cache or access to
+the database, the official registry stays unavailable.
+
 ## Index format
 
 The top level is `{ "format": "grid-module-registry", "version": 1,

@@ -1,5 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 
+import { REGISTRY_FILES, verifyRegistry, checkRevision } from './RegistryTrust.js';
+import { registrySnapshot } from './RegistryCache.js';
 import { gridIconName, iconToken } from './icons/GridIcon.js';
 
 // Catalogs are untrusted data: only existing semantic SVG tokens reach the UI.
@@ -55,29 +57,39 @@ export function githubLocation(value) {
     return { owner, repo: repo.replace(/\.git$/, ''), ref: ref || 'HEAD', path: path.length ? safePath(path.join('/')) : '', kind };
 }
 
-async function read(url, maximum, signal) {
+async function readBytes(url, maximum, signal, headers) {
     // Discovery is data-only, anonymous, bounded, and never imports JavaScript.
-    const response = await fetch(url, { signal, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    const response = await fetch(url, { signal, headers, credentials: 'omit', cache: 'no-store', redirect: 'error' });
     if (!response.ok) {
         throw new Error(`Cannot read catalog/module (${response.status}). Private repositories require access Grid does not currently provide; check the URL, visibility, or GitHub rate limit.`);
     }
     const reader = response.body?.getReader?.();
     if (!reader) throw new Error('Bounded response streaming is unavailable');
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    let size = 0, text = '';
+    const chunks = [];
+    let size = 0;
     try {
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             size += value.byteLength;
             if (size > maximum) throw new Error('Catalog/module response exceeds its size limit');
-            text += decoder.decode(value, { stream: true });
+            chunks.push(value);
         }
-        return text + decoder.decode();
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return bytes;
     } catch (error) {
         await reader.cancel().catch(() => {});
         throw error;
     } finally { reader.releaseLock(); }
+}
+
+async function read(url, maximum, signal, headers) {
+    return new TextDecoder('utf-8', { fatal: true }).decode(await readBytes(url, maximum, signal, headers));
 }
 
 async function json(url, maximum, signal) {
@@ -86,9 +98,11 @@ async function json(url, maximum, signal) {
 
 async function pinnedRepository(location, signal) {
     const base = `https://api.github.com/repos/${location.owner}/${location.repo}`;
-    const commit = await json(`${base}/commits/${encodeURIComponent(location.ref)}`, 256 * 1024, signal);
-    if (!/^[a-f0-9]{40}$/.test(commit?.sha || '')) throw new Error('GitHub did not return a commit SHA');
-    return { ...location, sha: commit.sha, base };
+    // Full commit JSON includes the patch and can exceed the response budget.
+    const sha = (await read(`${base}/commits/${encodeURIComponent(location.ref)}`, 64, signal,
+        { Accept: 'application/vnd.github.sha' })).trim();
+    if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('GitHub did not return a commit SHA');
+    return { ...location, sha, base };
 }
 
 function raw(repo, path) {
@@ -124,13 +138,62 @@ export function parseModuleCatalog(value, origin) {
     });
 }
 
-export async function loadModuleCatalog(value, signal) {
+// Trust follows the canonical publisher, independently of build-time defaults.
+// Raw and blob URLs for the same repository cannot downgrade verification.
+function officialRef(url) {
+    const { hostname, pathname, port } = new URL(url);
+    if (port || !['github.com', 'raw.githubusercontent.com'].includes(hostname)) return null;
+    const [, owner, repo, ...parts] = decodeURIComponent(pathname).split('/');
+    if (owner?.toLowerCase() !== 'thecuriousnerd' ||
+        repo?.toLowerCase().replace(/\.git$/, '') !== 'grid-module-registry') return null;
+    const path = parts.join('/').replace(/\/$/, '');
+    if (!path) return 'HEAD';
+    const match = hostname === 'github.com'
+        ? /^(?:tree|blob|raw)\/([^/]+)(?:\/index\.json)?$/.exec(path)
+        : /^(?:refs\/heads\/)?([^/]+)\/index\.json$/.exec(path);
+    if (!match) throw new Error('Use the official registry root or its index.json');
+    return match[1];
+}
+
+function verifiedCatalog(files, origin) {
+    const { revision, digest, index } = verifyRegistry(files);
+    const modules = parseModuleCatalog(index, origin);
+    if (modules.some(entry => !entry.integrity)) throw new Error('Missing official module integrity pin');
+    return { revision, digest, modules };
+}
+
+export async function loadCatalogSnapshot(value, signal) {
     let url = catalogURL(value);
+    const ref = officialRef(url);
+    if (ref) {
+        const repo = await pinnedRepository({ owner: 'TheCuriousNerd', repo: 'grid-module-registry', ref }, signal);
+        const files = Object.fromEntries(await Promise.all(Object.entries(REGISTRY_FILES).map(async ([name, limit]) =>
+            [name, await readBytes(raw(repo, name), limit, signal)])));
+        signal?.throwIfAborted();
+        const result = verifiedCatalog(files, value);
+        const { revision, digest } = result;
+        await registrySnapshot({ revision, digest, files, savedAt: Date.now() });
+        return result;
+    }
     if (new URL(url).hostname === 'github.com') {
         const repo = await pinnedRepository(githubLocation(url), signal);
         url = raw(repo, repo.kind === 'tree' && repo.path ? repo.path + '/index.json' : repo.path || 'index.json');
     }
-    return parseModuleCatalog(await json(url, 512 * 1024, signal), value);
+    return { modules: parseModuleCatalog(await json(url, 512 * 1024, signal), value) };
+}
+
+export async function cachedOfficialCatalog(value) {
+    if (!officialRef(catalogURL(value))) return null;
+    const saved = await registrySnapshot();
+    if (!saved) return null;
+    const result = verifiedCatalog(saved.files, value);
+    checkRevision(saved, result);
+    if (saved.revision !== result.revision) throw new Error('Invalid cached registry revision');
+    return { ...result, savedAt: saved.savedAt };
+}
+
+export async function loadModuleCatalog(value, signal) {
+    return (await loadCatalogSnapshot(value, signal)).modules;
 }
 
 async function addonEntry(repo, path, signal) {
