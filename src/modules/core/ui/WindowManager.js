@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
-import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
+import { createWindowRenderer } from './WindowRenderer.js';
+import { CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
 import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
 import {
     DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
@@ -1969,9 +1970,10 @@ export class WindowManager {
             saved.push([node, property, node.style[property]]);
             node.style[property] = value;
         };
-        // The underlay container stacks beneath the raised canvas and forms
-        // a stacking context, so the element's own z lift cannot escape it —
-        // raise the container itself for the duration of the probe.
+        // Touch releases hover before the compatibility click. The canvas
+        // can then cover the entire renderer stacking context. Occlusion was
+        // already checked, so exclude it only for this synchronous probe.
+        setStyle(this.fallbackCanvas, 'pointerEvents', 'none');
         setStyle(viewElement, 'transform', 'none');
         setStyle(viewElement, 'zIndex', '2147483647');
         setStyle(cameraElement, 'transform', 'none');
@@ -3879,7 +3881,7 @@ export class WindowManager {
             // path that can preserve scene pixels beneath translucent CSS,
             // iframe content, masks, rounded corners, and other internal
             // alpha that WindowManager cannot inspect safely.
-            this.cssRenderer = new CSS3DRenderer();
+            this.cssRenderer = createWindowRenderer();
             this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
             const overlayDom = this.cssRenderer.domElement;
             overlayDom.style.cssText =
@@ -3894,7 +3896,7 @@ export class WindowManager {
         // callers guarantee a fully opaque rectangle. Each shows through its
         // alpha-0 punch. The canvas uses a positive stacking level because
         // Chromium will not hit-test transformed DOM in a negative-z context.
-        this.cssUnderlayRenderer = new CSS3DRenderer();
+        this.cssUnderlayRenderer = createWindowRenderer();
         this.cssUnderlayRenderer.setSize(window.innerWidth, window.innerHeight);
         const underlayDom = this.cssUnderlayRenderer.domElement;
         underlayDom.style.cssText =

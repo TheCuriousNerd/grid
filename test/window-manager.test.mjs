@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { createWindowRenderer } from '../src/modules/core/ui/WindowRenderer.js';
 import { FLATLAND_CAMERA_FACING_BASIS } from '../src/core/FlatlandPresentation.js';
 import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
 import {
@@ -4701,6 +4702,63 @@ test('Gaussian sources occlude punched DOM input without raycasting the shared d
         parts.occluder.geometry.dispose();
         parts.occluderMaterial.dispose();
     });
+});
+
+test('a touch click finds the control below the restored scene canvas', (t) => {
+    const { document, manager } = createHarness(t);
+    const canvas = manager.fallbackCanvas = document.createElement('canvas');
+    const button = document.createElement('button');
+    const win = manager.create({ title: 'Touch target', content: button });
+    const layer = document.createElement('div');
+    document.createElement('div').appendChild(layer);
+    layer.appendChild(win.el);
+    canvas.style.pointerEvents = 'auto';
+    document.elementFromPoint = () => canvas.style.pointerEvents === 'none' ? button : canvas;
+    const probe = () => manager._elementAtPlacedWindowPoint(win.el, 30, 40, 200, 120);
+    assert.equal(probe(), button);
+    assert.equal(canvas.style.pointerEvents, 'auto');
+    document.elementFromPoint = () => { throw new Error('probe failed'); };
+    assert.throws(probe, /probe failed/);
+    assert.equal(canvas.style.pointerEvents, 'auto');
+});
+
+test('WebKit plane corners match the 3D window through perspective and orthographic cameras', (t) => {
+    const { document } = createHarness(t);
+    window.navigator = { userAgent: 'AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1' };
+    const renderer = createWindowRenderer();
+    renderer.setSize(768, 1024);
+    const scene = new THREE.Scene();
+    const plane = new THREE.Object3D();
+    plane.element = document.createElement('div');
+    scene.add(plane);
+    plane.position.set(1, -0.4, -8);
+    plane.rotation.set(0.5, -0.3, 0.1);
+    plane.scale.setScalar(0.01);
+    plane.updateMatrixWorld();
+    for (const camera of [
+        new THREE.PerspectiveCamera(60, 768 / 1024, 0.1, 100),
+        new THREE.OrthographicCamera(-3, 3, 4, -4, 0.1, 100)
+    ]) {
+        camera.position.set(0.5, 0.3, 1);
+        camera.updateMatrixWorld();
+        renderer.render(scene, camera);
+        assert.ok(renderer.domElement.contains(plane.element));
+        assert.equal(plane.element.style.left, '50%');
+        assert.equal(plane.element.style.top, '50%');
+        const css = plane.element.style.transform;
+        const values = css.split('matrix3d(')[1].slice(0, -1).split(',').map(Number);
+        assert.equal(values[15], 1);
+        const matrix = new THREE.Matrix4().fromArray(values);
+        camera.layers.set(1);
+        renderer.render(scene, camera);
+        assert.equal(plane.element.style.display, 'none');
+        for (const x of [-175, 175]) for (const y of [-220, 220]) {
+            const expected = new THREE.Vector3(x, -y, 0).applyMatrix4(plane.matrixWorld).project(camera);
+            const actual = new THREE.Vector3(x, y, 0).applyMatrix4(matrix);
+            assert.ok(Math.abs(actual.x - expected.x * 384) < 1e-8);
+            assert.ok(Math.abs(actual.y + expected.y * 512) < 1e-8);
+        }
+    }
 });
 
 test('the canvas yields native pointer events over visible window pixels only', (t) => {
