@@ -1724,10 +1724,15 @@ test('system ground follows the active grid footprint, edits, and scene replacem
     assert.equal(ray(4, 4).length, 0, 'square corners are outside the circular floor');
     assert.ok(Math.abs(ray(4.9, 0)[0]?.point.y) < 1e-8);
     assert.equal(ray(0, 0, -0.2).length, 0, 'space beneath the slab is empty');
+    floor.infinite = true;
+    h.emit('scene:grid-changed');
+    assert.ok(Math.abs(ray(800000, -900000)[0]?.point.y) < 1e-8);
+    assert.equal(ray(800000, -900000, -0.2).length, 0);
     floor.floorEnabled = false;
     h.emit('scene:grid-changed');
     assert.equal(ray(0, 0).length, 0, 'disabled grid has no ground collision');
     assert.equal(h.physics.world.bodies.has('core.physics:ground'), false);
+    floor.infinite = false;
     floor.floorEnabled = true;
     h.emit('scene:grid-changed');
     assert.ok(Math.abs(ray(0, 0)[0]?.point.y) < 1e-8, 're-enabling restores ground');
@@ -2000,4 +2005,43 @@ for (const bodyType of ['static', 'kinematic']) test(`stationary ${bodyType} com
     task.run({ delta: 1 / 60 }); runtime.updateFrame();
     assert.deepEqual(world.getBodyState(component.id).velocity, { x: 0, y: 0, z: 0 },
         'an unchanged kinematic target stops after the move');
+});
+
+test('infinite floor supports distant teleports, simultaneous bodies and long casts on both faces', async () => {
+    const floor = { infinite: true, size: 2 };
+    const h = await createHarness({ floor });
+    const { api, world } = h.physics;
+    const owner = Symbol('traveller');
+    try {
+        api.createController(owner, { id: 'walker', position: { x: 0, y: 1, z: 0 },
+            radius: 0.3, halfHeight: 0.6, groundSnap: 0.2 });
+        for (const x of [1e9, -1e12]) {
+            const z = -x;
+            api.teleportController(owner, 'walker', { x, y: 0.92, z });
+            const result = api.moveController(owner, 'walker', { x: 0.25, y: -0.1, z: 0 });
+            assert.equal(result.grounded, true);
+            assert.ok(result.position.x > x);
+            assert.ok(Math.abs(result.position.y - 0.9) < 0.06);
+            const hit = api.sphereCast({ center: { x, y: 500, z }, radius: 0.25,
+                direction: { x: 0, y: -1, z: 0 }, distance: 20000 })[0];
+            assert.equal(hit.distance, 499.75);
+            const underside = api.raycast({ origin: { x, y: -1, z }, direction: { x: 0, y: 1, z: 0 } })[0];
+            assert.equal(underside.normal.y, -1);
+            assert.ok(Math.abs(underside.point.y + 0.1) < 1e-8);
+            api.createBody(owner, { id: String(x), type: 'dynamic', position: { x, y: 2, z },
+                shape: x > 0 ? { type: 'sphere', radius: 0.5 }
+                    : { type: 'box', halfExtents: { x: 0.5, y: 0.5, z: 0.5 } } });
+        }
+        for (let i = 0; i < 150; i++) world.step(1 / 60);
+        for (const x of [1e9, -1e12]) {
+            const y = api.getBodyState(owner, String(x)).position.y;
+            assert.ok(Math.abs(y - 0.5) < 0.02, String(y));
+        }
+        floor.infinite = false;
+        h.emit('scene:grid-changed');
+        for (let i = 0; i < 60; i++) world.step(1 / 60);
+        assert.ok(api.getBodyState(owner, '1000000000').position.y < -1);
+    } finally {
+        h.disposeContext();
+    }
 });

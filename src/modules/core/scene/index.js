@@ -1381,6 +1381,92 @@ function applyGridHelperColors(helper, centerLineColor, gridLineColor) {
     return true;
 }
 
+function createInfiniteGridLines(geometry) {
+    const mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
+        uniforms: {
+            tiles: { value: 1 },
+            lineTint: { value: new THREE.Vector4() },
+            centerTint: { value: new THREE.Vector4() }
+        },
+        vertexShader: `
+            varying vec2 patchUv;
+            varying vec2 worldXZ;
+            void main() {
+                patchUv = uv;
+                worldXZ = (modelMatrix * vec4(position, 1.0)).xz;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `,
+        fragmentShader: `
+            varying vec2 patchUv;
+            varying vec2 worldXZ;
+            uniform float tiles;
+            uniform vec4 lineTint;
+            uniform vec4 centerTint;
+            void main() {
+                vec2 cell = patchUv * tiles;
+                vec2 footprint = max(fwidth(cell), vec2(0.000001));
+                vec2 dist = abs(fract(cell + 0.5) - 0.5) / footprint;
+                // Fade each direction before its lines become subpixel.
+                vec2 lines = (1.0 - smoothstep(vec2(0.0), vec2(1.0), dist))
+                    * (1.0 - smoothstep(vec2(0.25), vec2(0.75), footprint));
+                float center = 0.0;
+                if (mod(tiles, 2.0) == 0.0) {
+                    vec2 axis = abs(worldXZ) / max(fwidth(worldXZ), vec2(0.000001));
+                    center = 1.0 - step(1.0, min(axis.x, axis.y));
+                }
+                gl_FragColor = mix(lineTint, centerTint, center);
+                gl_FragColor.a *= max(lines.x, lines.y);
+                #include <colorspace_fragment>
+            }
+        `,
+        side: THREE.DoubleSide, transparent: true, depthWrite: false, toneMapped: false
+    }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.name = 'grid-scene-grid';
+    mesh.raycast = () => {};
+    return mesh;
+}
+
+function configureInfiniteFloor(scene, appearance) {
+    if (appearance.infinite) {
+        if (!scene.infiniteGridLines) {
+            scene.infiniteGridLines = createInfiniteGridLines(scene.gridFloorGeometry);
+            scene.scene.add(scene.infiniteGridLines);
+        }
+        const lines = scene.infiniteGridLines;
+        lines.geometry = scene.gridFloorGeometry;
+        lines.visible = appearance.floorEnabled && appearance.showGrid;
+        const uniforms = lines.material.uniforms;
+        uniforms.tiles.value = appearance.tileCount;
+        for (const [key, tint] of [['centerLineColor', uniforms.centerTint], ['gridLineColor', uniforms.lineTint]]) {
+            const { rgb, alpha } = splitSerializedColor(appearance[key], DEFAULT_SCENE_GRID[key]);
+            const color = new THREE.Color(rgb);
+            tint.value.set(color.r, color.g, color.b, alpha);
+        }
+    } else if (scene.infiniteGridLines) {
+        scene.infiniteGridLines.removeFromParent();
+        scene.infiniteGridLines.material.dispose();
+        scene.infiniteGridLines = null;
+    }
+
+    // Snap to whole pattern periods for each view, including secondary cameras.
+    // Three computes the model-view matrix immediately after onBeforeRender.
+    const size = appearance.size;
+    function followCamera(renderer, world, camera) {
+        const elements = camera.matrixWorld.elements;
+        this.position.x = Math.round(elements[12] / size) * size;
+        this.position.z = Math.round(elements[14] / size) * size;
+        this.updateMatrixWorld();
+    }
+    for (const layer of [scene.gridFloorTexture, scene.gridFloorBackground, scene.shadowCatcher, scene.infiniteGridLines]) {
+        if (!layer) continue;
+        layer.frustumCulled = !appearance.infinite;
+        layer.onBeforeRender = appearance.infinite ? followCamera : THREE.Object3D.prototype.onBeforeRender;
+        if (!appearance.infinite) layer.position.set(0, layer.position.y, 0);
+    }
+}
+
 function ensureSceneGridGeometry(sceneModule, appearance) {
     const lineKey = `${appearance.size}:${appearance.tileCount}:${appearance.circular}`;
     if (sceneModule._gridLineGeometryKey !== lineKey) {
@@ -1391,7 +1477,7 @@ function ensureSceneGridGeometry(sceneModule, appearance) {
     }
     // Circle segment count tracks tile density, while square floor geometry
     // depends only on side length.
-    const floorKey = gridFloorKey(appearance);
+    const floorKey = appearance.infinite ? `infinite:${appearance.size}` : gridFloorKey(appearance);
     if (sceneModule._gridFloorGeometryKey !== floorKey) {
         const previous = sceneModule.gridFloorGeometry;
         const geometry = createGridFloorGeometry(appearance);
@@ -1408,7 +1494,8 @@ function applySceneGridResources(sceneModule, value = {}) {
     const appearance = normalizeSceneGrid(value);
     const texture = value?.texture?.isTexture ? value.texture : null;
     ensureSceneGridGeometry(sceneModule, appearance);
-    sceneModule.gridHelper.visible = appearance.floorEnabled && appearance.showGrid;
+    configureInfiniteFloor(sceneModule, appearance);
+    sceneModule.gridHelper.visible = !appearance.infinite && appearance.floorEnabled && appearance.showGrid;
     applyGridHelperColors(
         sceneModule.gridHelper,
         appearance.centerLineColor,
@@ -2311,6 +2398,9 @@ export default {
         this.renderer?.domElement?.remove();
         this.crosshair?.remove();
         this.crosshair = null;
+        this.infiniteGridLines?.removeFromParent();
+        this.infiniteGridLines?.material.dispose();
+        this.infiniteGridLines = null;
         this.gridHelper?.removeFromParent?.();
         this.gridHelper?.geometry?.dispose?.();
         const gridMaterials = Array.isArray(this.gridHelper?.material)

@@ -4598,6 +4598,8 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
     const definition = createSpaceGridComponentDefinition();
     assert.equal(definition.type, 'space-grid');
     assert.equal(definition.defaultProperties.floorEnabled, true);
+    assert.equal(definition.defaultProperties.infinite, false);
+    assert.equal(definition.propertySchema.infinite.type, 'boolean');
     assert.equal(definition.propertySchema.floorEnabled.type, 'boolean');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);

@@ -914,6 +914,15 @@ or hide the ground presentation entirely. When all three are enabled, the
 underlay remains visible through transparent parts of the image and the grid
 stays above both layers.
 
+Turn on **Infinite floor** to keep walking beyond the original edge. **Grid
+side length** sets the repeat distance for both lines and media. For example,
+a side length of 100 with 50 tiles gives two world units between lines.
+Center lines stay at the world origin. Turning the option off restores the
+previous square or circular footprint. The visible surface follows each camera.
+Collision extends across all X and Z coordinates, including locations far
+from every camera. As elsewhere in the world, floating-point precision limits
+how small a movement can be represented at extreme coordinates.
+
 The footprint also bounds Walk Mode and physics collision and the ground shadow
 catcher. Walking beyond a square edge or the circular rim starts a fall; authored
 platforms below zero can catch the player. Shadows stop at the same edge as the

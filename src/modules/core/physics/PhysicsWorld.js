@@ -99,7 +99,7 @@ function normalizeBodyType(value) {
     return ['static', 'kinematic', 'dynamic'].includes(value) ? value : 'static';
 }
 
-function normalizeColliderList(config) {
+function normalizeColliderList(config, bodyType) {
     const source = Array.isArray(config.colliders) && config.colliders.length
         ? config.colliders
         : [{
@@ -120,9 +120,16 @@ function normalizeColliderList(config) {
         const id = String(entry?.id || `collider-${index}`);
         if (ids.has(id)) throw new Error(`Duplicate collider id '${id}'`);
         ids.add(id);
+        const shape = normalizeSpatialShape(entry?.shape || entry || {});
+        if (bodyType !== 'static' && shape.type === 'grid-slab') {
+            throw new Error('Grid floors require a static body');
+        }
+        if (bodyType !== 'static' && shape.type === 'mesh') {
+            throw new Error('Triangle-mesh colliders are deliberately limited to static bodies');
+        }
         return {
             id,
-            shape: normalizeSpatialShape(entry?.shape || entry || {}),
+            shape,
             localPosition: vec(entry?.position || entry?.offset),
             localRotation: quat(entry?.rotation || entry?.quaternion),
             scale: vec(entry?.scale, { x: 1, y: 1, z: 1 }),
@@ -686,10 +693,7 @@ export class PhysicsWorld {
             throw new Error(`Physics body budget exhausted (${this.maxBodies})`);
         }
         const type = normalizeBodyType(configuration.type || configuration.bodyType);
-        const colliders = normalizeColliderList(configuration);
-        if (type !== 'static' && colliders.some((entry) => entry.shape.type === 'mesh')) {
-            throw new Error('Triangle-mesh colliders are deliberately limited to static bodies');
-        }
+        const colliders = normalizeColliderList(configuration, type);
         const position = vec(configuration.position);
         const rotation = quat(configuration.rotation || configuration.quaternion);
         const body = {
@@ -736,10 +740,7 @@ export class PhysicsWorld {
         if (!body || body.ownerToken !== ownerToken) return false;
         const merged = { ...body.authoredConfiguration, ...plain(patch), id: body.id };
         const nextType = normalizeBodyType(merged.type || merged.bodyType);
-        const nextColliders = normalizeColliderList(merged);
-        if (nextType !== 'static' && nextColliders.some((entry) => entry.shape.type === 'mesh')) {
-            throw new Error('Triangle-mesh colliders are deliberately limited to static bodies');
-        }
+        const nextColliders = normalizeColliderList(merged, nextType);
         const next = cloneBodyRecord(body);
         next.type = nextType;
         next.enabled = merged.enabled !== false;
