@@ -14,6 +14,7 @@ const STOP_WORDS = new Set([
 
 // Everyday words → the words the manual uses. Checked after the word itself.
 const SYNONYMS = {
+    __proto__: null, // Any word can be typed, including "constructor".
     change: ['edit', 'properties', 'customize'],
     collide: ['collider'],
     colour: ['color'],

@@ -10,6 +10,8 @@
 export const ARRIVAL_WINDOW_MS = 8000;
 // How long a stationary pair waits for a newcomer's own client to step aside.
 export const LATE_OVERLAP_GRACE_MS = 3000;
+// The same wait for two arrivals who stepped aside to the same place.
+export const REPEAT_OVERLAP_GRACE_MS = 500;
 export const OVERLAP_DISTANCE = 1.25;
 const OVERLAP_HEIGHT = 2;
 const STATIONARY_DISTANCE = 0.05;
@@ -57,6 +59,7 @@ export class ArrivalSeparation {
         this.arrivedAt = now;
         this.restingAt = null;
         this.overlapSince = null;
+        this.steppedAside = false;
     }
 
     /**
@@ -82,9 +85,12 @@ export class ArrivalSeparation {
             return null;
         }
         this.overlapSince ??= now;
-        if (!arriving) {
+        // An arrival steps aside at once, but only once: two of them can pick the
+        // same place, and moving both again would send them off side by side.
+        if (!arriving || this.steppedAside) {
+            const grace = arriving ? REPEAT_OVERLAP_GRACE_MS : LATE_OVERLAP_GRACE_MS;
             // Someone who has walked around chose to stand here.
-            if (!stationary || now - this.overlapSince < LATE_OVERLAP_GRACE_MS) return null;
+            if (!stationary || now - this.overlapSince < grace) return null;
             // Both clients see the same pair, so exactly one of them moves.
             if (blocking.some((other) => String(other.publicKey) < String(publicKey))) return null;
         }
@@ -95,6 +101,7 @@ export class ArrivalSeparation {
         if (destination) {
             this.restingAt = { ...destination };
             this.overlapSince = null;
+            this.steppedAside = true;
         }
         return destination;
     }

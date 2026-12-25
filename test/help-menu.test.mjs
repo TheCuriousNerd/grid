@@ -1100,6 +1100,14 @@ test('Help search ignores word order and filler but keeps exact phrases first', 
     assert.equal(match.text.slice(match.matchIndex, match.matchIndex + match.matchLength), 'decorated');
 });
 
+test('Help search accepts words that are also built-in object properties', () => {
+    const page = { id: 'x', title: 'Page', order: 0 };
+    for (const word of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
+        assert.equal(searchHelpPages([page], word, () => `Uses ${word} here`).length, 1, word);
+        assert.deepEqual(searchHelpPages([page], word, () => 'Nothing related'), [], word);
+    }
+});
+
 test('the tour only teaches selection gestures that are on by default', () => {
     const defaults = normalizePointerTools();
     const copy = TOUR_SLIDES.flatMap((slide) => [slide, resolveTourSlide(slide, true)])

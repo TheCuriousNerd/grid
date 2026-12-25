@@ -20,22 +20,49 @@ test('arriving alone or beside someone keeps the authored spawn pose', () => {
     }
 });
 
-test('two people arriving together both end up clear of each other', () => {
-    for (let index = 0; index < 60; index++) {
-        const keys = [`peer-${index}`, `peer-${index * 7 + 1000}`];
-        const clients = keys.map(() => new ArrivalSeparation());
-        const positions = [{ ...spawn }, { ...spawn }];
-        clients.forEach((client) => client.arrive(0));
-        for (let now = 0; now < ARRIVAL_WINDOW_MS + LATE_OVERLAP_GRACE_MS * 3; now += 100) {
-            const seen = positions.map((position) => ({ ...position }));
-            clients.forEach((client, at) => {
-                positions[at] = client.resolve({
-                    now, position: positions[at], publicKey: keys[at],
-                    others: [person(keys[1 - at], seen[1 - at])]
-                }) || positions[at];
+// Every client acts on where the others were `lag` ago, as presence delivers it.
+function arriveTogether(keys, lag) {
+    const clients = keys.map(() => new ArrivalSeparation());
+    const history = [keys.map(() => ({ ...spawn }))];
+    const moves = keys.map(() => 0);
+    clients.forEach((client) => client.arrive(0));
+    for (let now = 0; now < 30_000; now += 100) {
+        const current = history.at(-1);
+        const seen = history[Math.max(0, history.length - 1 - lag / 100)];
+        history.push(clients.map((client, at) => {
+            const destination = client.resolve({
+                now, position: current[at], publicKey: keys[at],
+                others: keys.map((key, index) => person(key, seen[index])).filter((_, index) => index !== at)
             });
+            if (destination) moves[at]++;
+            return destination || current[at];
+        }));
+    }
+    return { positions: history.at(-1), moves };
+}
+
+test('two people arriving together step clear of each other without drifting away', () => {
+    for (const lag of [0, 200, 400]) {
+        for (let index = 0; index < 300; index++) {
+            const keys = [`peer-${index}`, `peer-${index * 7 + 1000}`];
+            const { positions, moves } = arriveTogether(keys, lag);
+            const label = `${keys.join(' / ')} at ${lag} ms`;
+            assert.ok(apart(...positions), label);
+            assert.ok(Math.max(...moves) <= 2, `${label} moved ${moves}`);
+            for (const position of positions) {
+                assert.ok(Math.hypot(position.x - spawn.x, position.z - spawn.z) <= 7, label);
+            }
         }
-        assert.ok(apart(...positions), keys.join(' / '));
+    }
+});
+
+test('a dozen people arriving together all end up apart and near the spawn point', () => {
+    for (let round = 0; round < 20; round++) {
+        const { positions } = arriveTogether(Array.from({ length: 12 }, (_, at) => `r${round}-${at}`), 200);
+        positions.forEach((position, at) => {
+            assert.ok(Math.hypot(position.x - spawn.x, position.z - spawn.z) <= 15, `round ${round}`);
+            positions.slice(at + 1).forEach((other) => assert.ok(apart(position, other), `round ${round}`));
+        });
     }
 });
 
