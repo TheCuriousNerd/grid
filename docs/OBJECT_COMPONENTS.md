@@ -1245,6 +1245,13 @@ location** to capture the author's current camera position and facing direction
 in one persisted, synchronized update. Editing the point does not move users
 who are already in the space; it takes effect on their next entry.
 
+Arrivals land on the authored point exactly. Only when that puts someone inside
+another person's avatar does `core.presence` step them aside, 2.5 or 4.5 metres
+away: the newcomer moves during the first eight seconds, and two people who only
+discover each other later resolve it by moving one of them. Walk mode refuses a
+step through a solid collider or off a ledge. Flatland and XR are left alone. See
+`src/modules/core/presence/ArrivalSeparation.js`.
+
 ### Users
 
 `space-users` is a single-instance space component that controls local movement

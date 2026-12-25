@@ -1120,8 +1120,9 @@ export class CyberdeckWindow {
                 root.querySelector('.cyb-avatar-view')?._disposeAvatarView?.();
             },
             // The default gives content-heavy panes useful working room while
-            // the minimum still lets a user keep a compact deck.
-            width: 560,
+            // the minimum still lets a user keep a compact deck. All six tabs
+            // of your own deck have to fit without scrolling the strip.
+            width: 640,
             height: 560,
             minWidth: 340,
             minHeight: 360

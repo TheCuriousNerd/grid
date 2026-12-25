@@ -4793,6 +4793,28 @@ export default {
         }
     },
 
+    /**
+     * Whether the player root could walk in a straight line between two points.
+     * Fly mode has no collision, so only Walk mode can refuse.
+     */
+    canStepTo(from, to) {
+        if (!this.walkMode || this.viewMode === 'flatland') return true;
+        const height = walkBodyHeight(this);
+        const colliders = [...(this.walkColliders?.values?.() || [])];
+        const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.z - from.z) / 0.25));
+        let feetY = from.y;
+        for (let step = 1; step <= steps; step++) {
+            const ground = computeWalkRecoveryGroundY({
+                x: from.x + (to.x - from.x) * step / steps,
+                z: from.z + (to.z - from.z) * step / steps,
+                feetY, height, maxRise: WALK_STEP_HEIGHT, maxDrop: WALK_STEP_HEIGHT
+            }, colliders, this._gridFloorBounds);
+            if (ground === null) return false;
+            feetY = ground;
+        }
+        return true;
+    },
+
     _teleportWalkPhysicsController(position) {
         const api = this._ensureWalkPhysicsController(position);
         if (!api) return false;

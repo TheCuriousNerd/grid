@@ -26,7 +26,8 @@ with its original finger and does not turn into a pinch.
 - Drag an ordinary popup by its title bar to move it. The title does not select
   text or open a text-selection callout during the gesture.
 - Window contents retain their text selection, scrolling, links and inputs.
-  Close, minimize, maximize and placement buttons keep their own actions.
+  Close, minimize, maximize and placement buttons keep their own actions, and
+  are 44 × 44 px on a coarse pointer.
 - A second finger can move a window while another finger holds the world
   joystick. Only the pointer that started the window drag may move or end it.
 - Maximized windows must be restored before moving. Placed windows continue

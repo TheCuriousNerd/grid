@@ -1980,3 +1980,14 @@ test('nested pose-rig prefabs and duplicated controls remap model and IK pole re
     assert.equal(copy[0].properties.ikPoleObjectId, 'copy-pole');
     assert.equal(hand.data.components[0].properties.boneModelObjectId, root.id, 'source stays untouched');
 });
+
+test('a Prefab is named after the label someone gave the object', () => {
+    const capture = (data, options) => captureObjectTemplate({
+        id: 'one', type: 'core:sphere', data,
+        rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 }
+    }, options).name;
+    assert.equal(capture({ displayLabel: ' Moon ', name: 'Ball' }), 'Moon');
+    assert.equal(capture({ displayLabel: '  ', name: 'Ball' }), 'Ball');
+    assert.equal(capture({}), 'sphere');
+    assert.equal(capture({ displayLabel: 'Moon' }, { name: 'Chosen' }), 'Chosen');
+});

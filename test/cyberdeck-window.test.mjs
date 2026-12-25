@@ -5649,7 +5649,7 @@ test('Cyberdeck defaults to a useful content workspace while keeping compact min
 
     const options = harness.cyberdeck._buildOptions({ user: 'me', tab: 'modules' });
 
-    assert.equal(options.width, 560);
+    assert.equal(options.width, 640);
     assert.equal(options.height, 560);
     assert.equal(options.minWidth, 340);
     assert.equal(options.minHeight, 360);

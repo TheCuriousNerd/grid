@@ -4969,3 +4969,8 @@ test('Flatland order patches replicate overrides and explicit reset, ignoring in
     assert.equal(manager._applyEntityPropertyPatch(target,{flatlandOrder:0}),true);
     assert.equal(Object.hasOwn(target.data,'flatlandOrder'),false);
 });
+
+test('the starter cubes can be told apart by name', () => {
+    const names = HomeSpace.entities.map((entity) => entity.data.name);
+    assert.deepEqual(names, ['Green cube', 'Red cube', 'Blue cube']);
+});

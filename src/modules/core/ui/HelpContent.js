@@ -1066,6 +1066,7 @@ const BUILT_IN_HELP_PAGES = [
             'interaction', 'trigger', 'trigger volume', 'action', 'no code', 'asset', 'lighting', 'light',
             'billboard', 'face user', 'skybox', 'ambient audio', 'grid', 'floor', 'timer', 'sequence',
             'state machine', 'transform animator', 'collider', 'walkable', 'portal', 'spawn point',
+            'physics', 'rigid body', 'gravity', 'fall',
             'users', 'starting mode', 'walk mode', 'fly mode',
             'parent', 'attachment', 'text', 'sign', 'material', 'particle', 'effects', 'media screen',
             'website', 'autoplay'],
@@ -1569,8 +1570,9 @@ const BUILT_IN_HELP_PAGES = [
             have sent, which you can withdraw. <strong>Blocked</strong> lists everyone you have blocked, with
             their full public key, and unblocks them.</p>
             <p>Add someone two ways. <strong>Nearby</strong> offers people already discovered on your network,
-            leaving out anyone who is already a friend, already asked, blocked, or you. The key field takes a
-            pasted public key for somebody who is not currently visible — that request is held and sent the
+            leaving out anyone who is already a friend, already asked, blocked, or you. Otherwise swap public
+            keys: <strong>Copy</strong> yours from the top of the add section, send it to them, and paste theirs.
+            The key field takes a pasted public key for somebody who is not currently visible — that request is held and sent the
             moment they next appear, so it survives a restart.</p>
             <p class="help-note">Nobody appearing under Nearby? Check that you are <strong>Discoverable</strong>
             (<kbd>N</kbd>), then see <strong>Network, Peers &amp; Diagnostics</strong> for local-network

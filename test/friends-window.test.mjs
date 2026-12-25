@@ -820,3 +820,25 @@ test('friend presence ticks use bounded lastSeen checkpoints without flooding se
         ['friends', 'friendRequests', 'blockedUsers'],
         'a real status transition still persists');
 });
+
+test('the add section shows your own key with a way to copy it', async (t) => {
+    const selfKey = '04bb7ca0308b1111111111111111111159e7a6';
+    const { view, calls } = harness(t, { selfKey });
+    const section = view._buildAddSection(null);
+    assert.match(section.text, /Swap public keys/);
+    const [value] = section.find('friends-own-key-value');
+    assert.equal(value.textContent, '04bb7ca0308b…59e7a6');
+
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    t.after(() => Object.defineProperty(globalThis, 'navigator', previous));
+    const copied = [];
+    const clipboard = { writeText: async (text) => { copied.push(text); } };
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard } });
+    await section.button('Copy').onclick();
+    assert.deepEqual(copied, [selfKey]);
+    assert.ok(calls.some(([kind, text]) => kind === 'notify' && /copied/.test(text)));
+
+    clipboard.writeText = async () => { throw new Error('denied'); };
+    await section.button('Copy').onclick();
+    assert.equal(value.textContent, selfKey, 'a refused clipboard leaves the full key selectable');
+});
