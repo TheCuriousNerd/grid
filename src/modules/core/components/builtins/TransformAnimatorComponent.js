@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import {
     clearEntityPersistenceTransform,
+    getEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../../entities/Entity.js';
 import {
@@ -43,28 +44,16 @@ function captureTransform(object) {
     };
 }
 
+// The authored pose is the live transform unless a presentation writer (physics,
+// a behavior, a gesture preview) is currently moving the object, in which case
+// that writer has pinned it. entity.data only holds the pose the object was
+// spawned with; moving an object does not update it.
 function captureAuthoredTransform(object) {
-    const data = object?.data || {};
-    const position = data.position || object.position;
-    const rotation = data.rotation || object.rotation;
-    const scale = data.scale || object.scale;
+    const { position, rotation, scale } = getEntityPersistenceTransform(object);
     return {
-        position: new THREE.Vector3(
-            finite(position?.x, object.position.x),
-            finite(position?.y, object.position.y),
-            finite(position?.z, object.position.z)
-        ),
-        rotation: new THREE.Euler(
-            finite(rotation?.x, object.rotation.x),
-            finite(rotation?.y, object.rotation.y),
-            finite(rotation?.z, object.rotation.z),
-            object.rotation.order
-        ),
-        scale: new THREE.Vector3(
-            finite(scale?.x, object.scale.x),
-            finite(scale?.y, object.scale.y),
-            finite(scale?.z, object.scale.z)
-        )
+        position: new THREE.Vector3(position.x, position.y, position.z),
+        rotation: new THREE.Euler(rotation.x, rotation.y, rotation.z, object.rotation.order),
+        scale: new THREE.Vector3(scale.x, scale.y, scale.z)
     };
 }
 

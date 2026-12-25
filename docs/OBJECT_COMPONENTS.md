@@ -1182,7 +1182,9 @@ The authored machine definition persists and synchronizes separately.
 ### Transform Animator
 
 `transform-animator` interpolates an object's position, Euler rotation, and
-scale from its authored base through an optional ordered waypoint path. Each
+scale from its authored base through an optional ordered waypoint path. The base
+is the object's current authored pose when the component starts, so adding it to
+an object that was already moved, rotated or scaled leaves it in place. Each
 waypoint has position, rotation, scale, duration, and easing; an empty path
 retains the compatible single relative/absolute target. It supports
 linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
