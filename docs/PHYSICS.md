@@ -237,7 +237,13 @@ restore spawning objects across frames) until creation has been quiet for that
 many steps, capped at one second, so a contraption starts with its joints.
 
 The module creates a nonserialized, module-owned static ground body matching the
-configured grid floor. Disabling `core.physics` leaves owner-scoped
+configured grid floor. Infinite mode uses a horizontal slab from Y = −0.1 to
+Y = 0. Rays, swept shapes and rigid-body contacts test its two faces directly.
+The slab has no X or Z boundary and stays fixed across camera moves and
+teleports. Switching back to a finite footprint wakes sleeping bodies so
+unsupported objects fall.
+
+Disabling `core.physics` leaves owner-scoped
 registrations intact but gates its fixed task completely. Enabling it resumes
 the same live world on the next fixed step; unload remains the operation that
 destroys bodies and proxies.

@@ -223,7 +223,7 @@ test('scene environment defaults preserve the legacy background and lights', () 
     });
     assert.deepEqual(normalizeSceneLighting(), DEFAULT_SCENE_LIGHTING);
     assert.deepEqual(DEFAULT_SCENE_GRID, {
-        floorEnabled: true,
+        floorEnabled: true, infinite: false,
         showGrid: true,
         centerLineColor: '#444444',
         gridLineColor: '#222222',
@@ -316,7 +316,7 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         showBackground: true,
         backgroundColor: '#fedcba'
     }), {
-        floorEnabled: true,
+        floorEnabled: true, infinite: false,
         showGrid: false,
         centerLineColor: '#aabbcc',
         gridLineColor: '#123456',
@@ -645,7 +645,7 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
     assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry,
         'shadows stop at exactly the same edge as the visible floor');
     assert.deepEqual(SceneModule.api.getGridFloorBounds.call(scene), {
-        floorEnabled: true, size: 50, tileCount: 10, circular: true
+        floorEnabled: true, infinite: false, size: 50, tileCount: 10, circular: true
     });
     assert.equal(scene.gridFloorTexture.visible, true);
     assert.equal(scene.gridFloorTexture.material.map, texture);
@@ -1378,4 +1378,42 @@ test('grid floor toggle removes every visual layer and Walk ground and preserves
     SceneModule.api.resetGridAppearance.call(scene, owner);
     assert.equal(SceneModule.api.getGridFloorBounds.call(scene).floorEnabled, true);
     texture.dispose();
+});
+
+test('infinite grid follows each camera in whole repeats and restores the finite footprint', () => {
+    const scene = createHarness();
+    const owner = Symbol('floor');
+    const appearance = { size: 12, tileCount: 6, circular: true, infinite: true, showBackground: true };
+    const apply = () => SceneModule.api.applyGridAppearance.call(scene, owner, appearance);
+    apply();
+    assert.equal(scene.gridHelper.visible, false);
+    assert.equal(scene.infiniteGridLines.visible, true);
+    assert.equal(scene._gridFloorBounds.circular, false);
+    const camera = new THREE.PerspectiveCamera();
+    for (const x of [1e9, -1e12, -7]) {
+        camera.position.set(x, 2, 15);
+        camera.updateMatrixWorld();
+        for (const layer of [scene.infiniteGridLines, scene.gridFloorBackground, scene.gridFloorTexture, scene.shadowCatcher]) {
+            assert.equal(layer.geometry, scene.gridFloorGeometry);
+            assert.equal(layer.frustumCulled, false);
+            layer.onBeforeRender(null, scene.scene, camera);
+            assert.equal(layer.position.x, Math.round(x / 12) * 12);
+            assert.equal(layer.position.z, 12);
+        }
+    }
+    const { scene: walk } = createWalkHarness({ walkMode: true });
+    walk._gridFloorBounds = scene._gridFloorBounds;
+    walk.camera.position.set(-1e12, WALK_CAMERA_HEIGHT, 15);
+    walk._updateWalkVertical(0.05);
+    assert.equal(walk.walkGrounded, true);
+    appearance.infinite = false;
+    apply();
+    assert.equal(scene.infiniteGridLines, null);
+    assert.equal(scene.gridHelper.visible, true);
+    assert.equal(scene.gridFloorGeometry.type, 'CircleGeometry');
+    assert.equal(scene.gridFloorBackground.position.x, 0);
+    assert.equal(scene.gridFloorBackground.frustumCulled, true);
+    walk._gridFloorBounds = scene._gridFloorBounds;
+    walk._updateWalkVertical(0.05);
+    assert.equal(walk.walkGrounded, false);
 });

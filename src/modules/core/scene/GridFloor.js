@@ -1,7 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
 
-export const DEFAULT_GRID_FLOOR = Object.freeze({ floorEnabled: true, size: 100, tileCount: 100, circular: false });
+export const DEFAULT_GRID_FLOOR = Object.freeze({ floorEnabled: true, infinite: false, size: 100, tileCount: 100, circular: false });
 export const MIN_SCENE_GRID_SIZE = 1;
 export const MAX_SCENE_GRID_SIZE = 10000;
 export const MIN_SCENE_GRID_TILES = 1;
@@ -19,7 +19,8 @@ export function normalizeGridFloor(value = {}) {
         size: bounded(value?.size, DEFAULT_GRID_FLOOR.size, MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE),
         tileCount: Math.round(bounded(value?.tileCount, DEFAULT_GRID_FLOOR.tileCount,
             MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES)),
-        circular: value?.circular === true
+        infinite: value?.infinite === true,
+        circular: value?.infinite !== true && value?.circular === true
     };
 }
 
@@ -29,11 +30,25 @@ export function gridFloorSegments(floor) {
 
 export function gridFloorKey(value) {
     const floor = normalizeGridFloor(value);
+    if (floor.infinite) return 'infinite';
     return floor.circular ? `${floor.size}:true:${gridFloorSegments(floor)}` : `${floor.size}:false`;
 }
 
 export function createGridFloorGeometry(value) {
     const floor = normalizeGridFloor(value);
+    if (floor.infinite) {
+        // Subdivide near the camera to retain UV precision across the large patch.
+        const span = 65536;
+        const geometry = new THREE.PlaneGeometry(span, span, 32, 32);
+        const { position, uv } = geometry.attributes;
+        for (let i = 0; i < position.count; i++) {
+            const x = position.getX(i) ** 3 / (span / 2) ** 2;
+            const y = position.getY(i) ** 3 / (span / 2) ** 2;
+            position.setXY(i, x, y);
+            uv.setXY(i, x / floor.size + 0.5, y / floor.size + 0.5);
+        }
+        return geometry;
+    }
     return floor.circular
         ? new THREE.CircleGeometry(floor.size / 2, gridFloorSegments(floor))
         : new THREE.PlaneGeometry(floor.size, floor.size);
@@ -44,6 +59,7 @@ export function gridFloorContains(value, x, z) {
     const radius = floor.size / 2;
     if (!floor.floorEnabled) return false;
     if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+    if (floor.infinite) return true;
     if (!floor.circular) return Math.abs(x) <= radius && Math.abs(z) <= radius;
     // Match the rendered polygon, including the small gaps between a circle's
     // ideal arc and its actual edge segments.
@@ -55,6 +71,7 @@ export function gridFloorContains(value, x, z) {
 
 export function createGridFloorShape(value) {
     const floor = normalizeGridFloor(value);
+    if (floor.infinite) return { type: 'grid-slab', halfHeight: 0.05 };
     if (!floor.circular) {
         return { type: 'box', halfExtents: { x: floor.size / 2, y: 0.05, z: floor.size / 2 } };
     }

@@ -694,6 +694,28 @@ function polyhedronFor(shape, cache = null) {
     return polyhedron;
 }
 
+// Project support points onto the nearer face. No horizontal extent or
+// camera position enters the contact calculation.
+function gridSlabContacts(shape, slab, margin, cache) {
+    if (shape.type === 'grid-slab' || shape.type === 'mesh') return [];
+    const bounds = shapeBounds(shape);
+    const top = slab.top - bounds.min.y <= bounds.max.y - slab.bottom;
+    const height = top ? slab.top : slab.bottom;
+    const normal = new THREE.Vector3(0, top ? -1 : 1, 0);
+    const points = shape.type === 'sphere' ? [shape.center]
+        : shape.type === 'capsule' ? [shape.a, shape.b]
+        : polyhedronFor(shape, cache).vertices;
+    const contacts = [];
+    for (const point of points) {
+        const surface = point.clone().addScaledVector(normal, shape.radius || 0);
+        const separation = (height - surface.y) * normal.y;
+        if (separation <= margin) {
+            contacts.push(contact(normal.clone(), surface, surface.clone().setY(height), separation));
+        }
+    }
+    return reduceManifold(contacts);
+}
+
 /**
  * Generates contacts between two world shapes. Returned normals point from A
  * to B; separation is negative when the shapes overlap. An optional WeakMap
@@ -703,6 +725,8 @@ export function generateContacts(shapeA, shapeB, margin = 0, cache = null) {
     const typeA = shapeA?.type;
     const typeB = shapeB?.type;
     if (!typeA || !typeB) return [];
+    if (typeB === 'grid-slab') return gridSlabContacts(shapeA, shapeB, margin, cache);
+    if (typeA === 'grid-slab') return flipContacts(gridSlabContacts(shapeB, shapeA, margin, cache));
     if (typeA === 'mesh' && typeB === 'mesh') return [];
     if (typeB === 'mesh') return flipContacts(meshContacts(shapeA, shapeB, shapeBounds(shapeA), margin, cache));
     if (typeA === 'mesh') return meshContacts(shapeB, shapeA, shapeBounds(shapeB), margin, cache);

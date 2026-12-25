@@ -1471,6 +1471,11 @@ export function createSpaceGridComponentDefinition() {
                 label: 'Enable grid floor',
                 description: 'Shows the grid floor and enables its ground collision. Turn off to remove all floor layers and shadows.'
             },
+            infinite: {
+                type: 'boolean',
+                label: 'Infinite floor',
+                description: 'Extends the floor and ground collision in every direction. Grid side length sets the repeat distance for tiles and media.'
+            },
             size: {
                 type: 'number',
                 editor: 'range-number',
@@ -1492,6 +1497,7 @@ export function createSpaceGridComponentDefinition() {
             circular: {
                 type: 'boolean',
                 label: 'Circular floor',
+                visibleWhen: { property: 'infinite', equals: false },
                 description: 'Clips grid lines and floor layers to a circle whose diameter is the side length.'
             },
             showGrid: {

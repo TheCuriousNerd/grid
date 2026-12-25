@@ -166,6 +166,7 @@ function convexHullTriangles(vertices) {
 export function normalizeSpatialShape(value = {}) {
     const source = value && typeof value === 'object' ? value : {};
     const type = String(source.type || source.shape || 'box').toLowerCase();
+    if (type === 'grid-slab') return { type, halfHeight: positive(source.halfHeight, 0.05) };
     if (type === 'sphere' || type === 'ball') {
         return { type: 'sphere', radius: positive(source.radius) };
     }
@@ -247,6 +248,11 @@ function transformVertex(vertex, transform, output = new THREE.Vector3()) {
 }
 
 function worldShape(shape, transform) {
+    if (shape.type === 'grid-slab') {
+        const y = transform.position.y;
+        const half = shape.halfHeight * transform.scale.y;
+        return { type: shape.type, top: y + half, bottom: y - half };
+    }
     if (shape.type === 'sphere') {
         return {
             type: 'sphere',
@@ -279,6 +285,13 @@ function worldShape(shape, transform) {
 
 function shapeAABB(shape, output = new THREE.Box3()) {
     output.makeEmpty();
+    if (shape.type === 'grid-slab') {
+        // Cover every finite coordinate in the broad phase and proxy snapshots.
+        // Narrow-phase tests only use the two Y planes.
+        output.min.set(-Number.MAX_VALUE, shape.bottom, -Number.MAX_VALUE);
+        output.max.set(Number.MAX_VALUE, shape.top, Number.MAX_VALUE);
+        return output;
+    }
     if (shape.type === 'sphere') {
         const radius = new THREE.Vector3(shape.radius, shape.radius, shape.radius);
         output.min.copy(shape.center).sub(radius);
@@ -474,6 +487,14 @@ function shapeTriangles(shape) {
 }
 
 function rayShapeHit(ray, shape, maxDistance) {
+    if (shape.type === 'grid-slab') {
+        if (!ray.direction.y) return null;
+        const y = ray.origin.y;
+        const top = y >= shape.top || (y > shape.bottom && ray.direction.y > 0);
+        const distance = ((top ? shape.top : shape.bottom) - y) / ray.direction.y;
+        if (!Number.isFinite(distance) || distance < 0 || distance > maxDistance) return null;
+        return { distance, point: ray.at(distance, new THREE.Vector3()), normal: new THREE.Vector3(0, top ? 1 : -1, 0) };
+    }
     if (shape.type === 'sphere') {
         const point = ray.intersectSphere(
             new THREE.Sphere(shape.center, shape.radius), new THREE.Vector3());
@@ -697,6 +718,9 @@ function boxShapeOverlap(box, shape) {
 }
 
 function overlaps(query, shape) {
+    if (shape.type === 'grid-slab' || query.type === 'grid-slab') {
+        return shapeAABB(query).intersectsBox(shapeAABB(shape));
+    }
     if (query.type === 'sphere') return pointShapeDistance(query.center, shape) <= query.radius + EPSILON;
     if (query.type === 'capsule') {
         return capsuleShapeDistanceSq(query, shape) <= query.radius * query.radius + EPSILON;
@@ -716,8 +740,16 @@ function queryCenter(shape) {
     return shapeAABB(shape).getCenter(new THREE.Vector3());
 }
 
-function approximateContact(query, target) {
+function approximateContact(query, target, bounds = null) {
     const center = queryCenter(query);
+    if (target.type === 'grid-slab') {
+        bounds ??= shapeAABB(query);
+        const top = target.top - bounds.min.y <= bounds.max.y - target.bottom;
+        return {
+            point: center.clone().setY(top ? target.top : target.bottom),
+            normal: new THREE.Vector3(0, top ? 1 : -1, 0)
+        };
+    }
     let point;
     if (target.type === 'sphere') {
         const normal = center.clone().sub(target.center);
@@ -771,6 +803,21 @@ function translatedShape(shape, delta) {
 function sweepShapeHit(query, target, direction, distance, steps, {
     escapeInitialOverlap = false, overlap = overlaps
 } = {}) {
+    if (target.type === 'grid-slab') {
+        // Solve first contact exactly, even when a long cast crosses both
+        // faces between two samples. A capsule can slide out of initial contact.
+        const bounds = shapeAABB(query);
+        const contact = approximateContact(query, target, bounds);
+        const gap = Math.max(bounds.min.y - target.top, target.bottom - bounds.max.y);
+        const speed = -direction.y * contact.normal.y;
+        if (gap > 0 && speed <= 0) return null;
+        if (gap <= 0 && escapeInitialOverlap && speed <= EPSILON) return null;
+        const travel = gap > 0 ? gap / speed : 0;
+        if (travel > distance) return null;
+        contact.point.x += direction.x * travel;
+        contact.point.z += direction.z * travel;
+        return { distance: travel, toi: travel / distance, ...contact };
+    }
     let previousT = 0;
     let foundT = overlap(query, target) ? 0 : null;
     if (foundT === 0 && escapeInitialOverlap) {
