@@ -4,6 +4,11 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import {
+    Entity,
+    clearEntityPersistenceTransform,
+    setEntityPersistenceTransform
+} from '../src/modules/core/entities/Entity.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
@@ -1163,6 +1168,132 @@ test('Transform Animator adopts a manually committed transform as its persistent
 
     harness.runtime.detachObject(object.id);
     assert.deepEqual(object.position.toArray(), [42, 7, -3]);
+    harness.runtime.destroy();
+});
+
+// Moving an object updates its live transform and the saved snapshot, never the
+// spawn-time copy left in entity.data, so these fixtures keep that copy stale.
+function createMovedAnimatorObject(registry, id, properties) {
+    const mesh = new THREE.Object3D();
+    mesh.position.set(3, 2, -1);
+    mesh.rotation.set(0.1, 0.7, -0.2);
+    mesh.scale.set(2, 3, 0.5);
+    return {
+        id,
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: {
+            position: { x: 0, y: 0.5, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
+            components: [registry.create('transform-animator', properties, {
+                id: `${id}-animator`, targetKind: 'object'
+            })]
+        }
+    };
+}
+
+const MOVED_POSE = {
+    position: { x: 3, y: 2, z: -1 },
+    rotation: { x: 0.1, y: 0.7, z: -0.2 },
+    scale: { x: 2, y: 3, z: 0.5 }
+};
+
+function assertPose(actual, expected, message) {
+    for (const channel of ['position', 'rotation', 'scale']) {
+        for (const axis of ['x', 'y', 'z']) {
+            assert.ok(Math.abs(actual[channel][axis] - expected[channel][axis]) < 1e-9,
+                `${message}: ${channel}.${axis} is ${actual[channel][axis]}, expected ${expected[channel][axis]}`);
+        }
+    }
+}
+
+test('adding a Transform Animator keeps a moved, rotated and scaled object where it is', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const object = createMovedAnimatorObject(registry, 'moved-then-animated', {
+        duration: 1, easing: 'linear', positionX: 10, syncPlayback: false
+    });
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    const spaces = new SpaceManager(harness.grid);
+    assertPose(spaces._serializeEntity(object).data, MOVED_POSE,
+        'saving after the component is added keeps the current pose');
+
+    assert.equal(harness.runtime.invokeComponentAction('moved-then-animated-animator', 'play'), true);
+    harness.runtime.update(0);
+    assertPose(object, MOVED_POSE, 'the first animation frame starts at the current pose');
+    assertPose(object.mesh, MOVED_POSE, 'the rendered object does not jump');
+    harness.runtime.update(0.5);
+    assertPose(object, { ...MOVED_POSE, position: { x: 8, y: 2, z: -1 } },
+        'the relative target is measured from the current pose');
+
+    harness.runtime.detachObject(object.id);
+    assertPose(object, MOVED_POSE, 'removing the component returns to the current pose');
+    harness.runtime.destroy();
+});
+
+test('Transform Animator keeps a moved base when its runtime restarts or its save reloads mid-animation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const object = createMovedAnimatorObject(registry, 'moved-restart', {
+        autoplay: true, duration: 1, easing: 'linear', positionX: 10, rotationY: 90, scaleX: 2
+    });
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(0.5);
+    assert.ok(Math.abs(object.position.x - 8) < 1e-9);
+    const spaces = new SpaceManager(harness.grid);
+    const saved = spaces._serializeEntity(object).data;
+    assertPose(saved, MOVED_POSE, 'a save during the animation stores the authored pose');
+
+    harness.runtime.detachObject(object.id);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    assertPose(spaces._serializeEntity(object).data, MOVED_POSE, 'a restarted runtime keeps the base');
+    harness.runtime.destroy();
+
+    const reloaded = createHarness(registry);
+    const restored = new Entity('moved-restart', 'core:cube', structuredClone(saved), null);
+    restored.mesh = new THREE.Object3D();
+    reloaded.entities.set(restored.id, restored);
+    reloaded.runtime.attachObject(restored);
+    await waitForAsyncWork();
+    reloaded.runtime.update(0.5);
+    assert.ok(Math.abs(restored.position.x - 8) < 1e-9, 'the offset does not accumulate over a reload');
+    reloaded.runtime.detachObject(restored.id);
+    assertPose(restored, MOVED_POSE, 'the reloaded object returns to its authored pose');
+    reloaded.runtime.destroy();
+});
+
+test('Transform Animator takes its base from the authored pose while another writer is presenting', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const object = createMovedAnimatorObject(registry, 'already-presented', {
+        duration: 1, easing: 'linear', positionX: 10, syncPlayback: false
+    });
+    // A behavior, physics body, or gesture preview pins the authored pose and
+    // then moves the live object; that transient frame must not become a base.
+    const otherWriter = {};
+    setEntityPersistenceTransform(object, otherWriter, MOVED_POSE);
+    object.position.set(50, 60, 70);
+    object.mesh.position.copy(object.position);
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.invokeComponentAction('already-presented-animator', 'reset'), true);
+    assertPose(object, MOVED_POSE, 'reset returns to the authored pose, not the presented frame');
+    clearEntityPersistenceTransform(object, otherWriter);
+    assertPose(new SpaceManager(harness.grid)._serializeEntity(object).data, MOVED_POSE,
+        'the authored pose survives the other writer finishing');
     harness.runtime.destroy();
 });
 
