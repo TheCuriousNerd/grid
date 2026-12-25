@@ -33,7 +33,8 @@ function planeTransform(matrix, width, height) {
 class PlaneRenderer {
     domElement = document.createElement('div');
     layer = document.createElement('div');
-    viewProjection = new Matrix4();
+    modelView = new Matrix4();
+    cameraToPlane = new Matrix4();
     clip = new Matrix4();
     transforms = new WeakMap();
 
@@ -50,14 +51,25 @@ class PlaneRenderer {
     }
 
     render(scene, camera) {
-        this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        const planes = [];
         for (const object of scene.children) {
             const el = object.element;
-            const visible = object.visible && object.layers.test(camera.layers);
+            let visible = object.visible && object.layers.test(camera.layers);
+            if (visible) {
+                this.modelView.multiplyMatrices(camera.matrixWorldInverse, object.matrixWorld);
+                if (el.style.backfaceVisibility === 'hidden') {
+                    // Flattening loses CSS back faces. In plane space, test the
+                    // eye for perspective or the direction toward the eye for
+                    // parallel rays. The inverse also handles sheared anchors.
+                    const local = this.cameraToPlane.copy(this.modelView).invert().elements;
+                    visible = (camera.isOrthographicCamera ? local[10] : local[14]) > 0;
+                }
+            }
             const display = visible ? '' : 'none';
             if (el.style.display !== display) el.style.display = display;
             if (!visible) continue;
-            this.clip.multiplyMatrices(this.viewProjection, object.matrixWorld);
+            planes.push({ el, z: this.modelView.elements[14] });
+            this.clip.multiplyMatrices(camera.projectionMatrix, this.modelView);
             const transform = planeTransform(this.clip, this.width, this.height);
             if (this.transforms.get(object) !== transform || el.parentNode !== this.layer) {
                 el.style.left = el.style.top = '50%';
@@ -65,6 +77,14 @@ class PlaneRenderer {
                 this.transforms.set(object, transform);
             }
             if (el.parentNode !== this.layer) this.layer.appendChild(el);
+        }
+        // Camera-space Z increases toward the viewer in both camera modes.
+        // Keep Flatland's presentation depth and never move mounted guests.
+        planes.sort((a, b) => a.z - b.z);
+        for (let i = 0; i < planes.length; i++) {
+            const style = planes[i].el.style;
+            const rank = String(i + 1);
+            if (style.zIndex !== rank) style.zIndex = rank;
         }
     }
 }

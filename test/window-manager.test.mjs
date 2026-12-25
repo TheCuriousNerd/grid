@@ -4722,6 +4722,52 @@ test('a touch click finds the control below the restored scene canvas', (t) => {
     assert.equal(canvas.style.pointerEvents, 'auto');
 });
 
+test('WebKit stacks by camera depth without moving guests and culls only single-sided backs', (t) => {
+    const { document } = createHarness(t);
+    window.navigator = { userAgent: 'AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1' };
+    for (const camera of [
+        new THREE.PerspectiveCamera(60, 1, 0.1, 100),
+        new THREE.OrthographicCamera(-4, 4, 4, -4, 0.1, 100)
+    ]) {
+        const renderer = createWindowRenderer();
+        renderer.setSize(800, 800);
+        const scene = new THREE.Scene();
+        camera.rotation.y = Math.PI;
+        camera.updateMatrixWorld();
+        const add = (z) => {
+            const plane = new THREE.Object3D();
+            plane.element = document.createElement('div');
+            plane.element.style.backfaceVisibility = 'hidden';
+            plane.position.z = z;
+            plane.rotation.y = Math.PI;
+            scene.add(plane);
+            return plane;
+        };
+        const first = add(2);
+        const second = add(5);
+        const draw = () => {
+            scene.updateMatrixWorld();
+            renderer.render(scene, camera);
+        };
+        draw();
+        const a = first.element.style;
+        const b = second.element.style;
+        assert.ok(Number(a.zIndex) > Number(b.zIndex));
+        first.element.parentNode.appendChild = () => assert.fail('reordering must not remount a guest');
+        second.position.z = 1;
+        draw();
+        assert.ok(Number(b.zIndex) > Number(a.zIndex));
+        second.rotation.y = 0;
+        draw();
+        assert.equal(b.display, 'none');
+        assert.equal(a.display, '');
+        second.element.style.backfaceVisibility = 'visible';
+        draw();
+        assert.equal(b.display, '');
+        assert.ok(Number(b.zIndex) > Number(a.zIndex));
+    }
+});
+
 test('WebKit plane corners match the 3D window through perspective and orthographic cameras', (t) => {
     const { document } = createHarness(t);
     window.navigator = { userAgent: 'AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1' };
