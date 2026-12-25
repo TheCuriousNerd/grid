@@ -418,6 +418,44 @@ export class FriendsWindow {
         }
     }
 
+    // Adding by key is a swap, so the half you have to give is right here.
+    _buildOwnKey() {
+        const publicKey = this.users?.api?.getPublicKey?.();
+        if (!publicKey) return null;
+        const box = document.createElement('div');
+        box.className = 'friends-own-key';
+        const help = document.createElement('div');
+        help.className = 'friends-own-key-help';
+        help.textContent = 'Swap public keys to become friends: send them yours, then paste theirs below. '
+            + 'A public key is safe to share.';
+        const row = document.createElement('div');
+        row.className = 'friends-own-key-row';
+        const caption = document.createElement('span');
+        caption.textContent = 'Your key';
+        const value = document.createElement('code');
+        value.className = 'friends-own-key-value';
+        value.textContent = publicKey.length > 20
+            ? `${publicKey.slice(0, 12)}…${publicKey.slice(-6)}`
+            : publicKey;
+        value.title = publicKey;
+        const copy = this._buildAction('Copy', async () => {
+            try {
+                await navigator.clipboard.writeText(publicKey);
+                this.ui?.api?.showNotification?.('Your public key was copied', 2000);
+            } catch {
+                // No clipboard permission: show the whole key to copy by hand.
+                value.textContent = publicKey;
+                this.ui?.api?.showNotification?.('Could not copy. Select the key and copy it yourself.', 3500);
+            }
+        }, '', 'Copy your full public key');
+        row.appendChild(caption);
+        row.appendChild(value);
+        row.appendChild(copy);
+        box.appendChild(help);
+        box.appendChild(row);
+        return box;
+    }
+
     // Two ways in, because both happen: someone already discovered on the LAN,
     // or a key pasted for somebody who is not currently visible.
     _buildAddSection(root) {
@@ -428,13 +466,15 @@ export class FriendsWindow {
         label.className = 'friends-section-label';
         label.textContent = 'Add a friend';
         section.appendChild(label);
+        const ownKey = this._buildOwnKey();
+        if (ownKey) section.appendChild(ownKey);
 
         const composeRow = document.createElement('div');
         composeRow.className = 'friends-compose';
         const input = document.createElement('input');
         input.className = 'friends-key-input';
         input.type = 'text';
-        input.placeholder = 'Paste a public key';
+        input.placeholder = 'Paste your friend’s public key';
         input.spellcheck = false;
         const send = document.createElement('button');
         send.className = 'friend-action';
@@ -946,6 +986,26 @@ export class FriendsWindow {
                 letter-spacing: 0.04em;
                 color: rgba(255,255,255,0.45);
                 margin: 10px 0 6px;
+            }
+            .friends-own-key-help {
+                font-size: 12px;
+                line-height: 1.4;
+                color: rgba(255,255,255,0.65);
+            }
+            .friends-own-key-row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin: 6px 0;
+                font-size: 12px;
+            }
+            .friends-own-key-value {
+                flex: 1 1 auto;
+                min-width: 0;
+                overflow-wrap: anywhere;
+                user-select: text;
+                -webkit-user-select: text;
+                color: #c7d2fe;
             }
             .friends-compose {
                 display: grid;

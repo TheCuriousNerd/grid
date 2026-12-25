@@ -14,6 +14,7 @@ import {
     enableTabStripWheelScroll,
     restoreTabStripOffset
 } from './TabStripScroll.js';
+import { searchHelpPages } from './HelpSearch.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -816,29 +817,7 @@ export class HelpMenu {
     }
 
     _search(query) {
-        const q = query.toLowerCase();
-        if (!q) return [];
-
-        const results = [];
-        for (const pageDef of this._listPages()) {
-            const text = this._pageText(pageDef);
-            const inTitle = pageDef.title.toLowerCase().includes(q);
-            const inKeywords = (pageDef.keywords || []).some((k) => k.includes(q));
-            const idx = text.toLowerCase().indexOf(q);
-            if (!inTitle && !inKeywords && idx === -1) continue;
-
-            results.push({
-                page: pageDef,
-                score: inTitle ? 0 : (inKeywords ? 1 : 2),
-                matchIndex: idx,
-                text
-            });
-        }
-        return results.sort((a, b) =>
-            a.score - b.score
-            || a.page.order - b.page.order
-            || a.page.title.localeCompare(b.page.title)
-        );
+        return searchHelpPages(this._listPages(), query, (pageDef) => this._pageText(pageDef));
     }
 
     _renderSearchResults(root, query) {
@@ -880,13 +859,13 @@ export class HelpMenu {
             };
 
             top.append(title, newTab);
-            row.append(top, this._buildSnippet(result, query));
+            row.append(top, this._buildSnippet(result));
             page.appendChild(row);
         }
     }
 
     // Snippet around the first content match, with the match highlighted.
-    _buildSnippet(result, query) {
+    _buildSnippet(result) {
         const snippet = document.createElement('div');
         snippet.className = 'help-result-snippet';
 
@@ -895,16 +874,16 @@ export class HelpMenu {
             return snippet;
         }
 
-        const { text, matchIndex } = result;
+        const { text, matchIndex, matchLength } = result;
         const start = Math.max(0, matchIndex - 40);
-        const end = Math.min(text.length, matchIndex + query.length + 90);
+        const end = Math.min(text.length, matchIndex + matchLength + 90);
 
         if (start > 0) snippet.appendChild(document.createTextNode('…'));
         snippet.appendChild(document.createTextNode(text.slice(start, matchIndex)));
         const mark = document.createElement('mark');
-        mark.textContent = text.slice(matchIndex, matchIndex + query.length);
+        mark.textContent = text.slice(matchIndex, matchIndex + matchLength);
         snippet.appendChild(mark);
-        snippet.appendChild(document.createTextNode(text.slice(matchIndex + query.length, end)));
+        snippet.appendChild(document.createTextNode(text.slice(matchIndex + matchLength, end)));
         if (end < text.length) snippet.appendChild(document.createTextNode('…'));
 
         return snippet;
@@ -979,6 +958,13 @@ export class HelpMenu {
                 border-color: rgba(99,102,241,0.6);
             }
             .help-search::placeholder { color: rgba(255,255,255,0.35); }
+            /* A phone-width toolbar gives search its own full row. */
+            .help-body { container: help-body / inline-size; }
+            @container help-body (max-width: 460px) {
+                .help-toolbar { flex-wrap: wrap; }
+                .help-search { order: 1; flex: 1 0 100%; box-sizing: border-box; }
+                .help-tour-btn { margin-left: auto; }
+            }
             .help-tour-btn {
                 flex-shrink: 0;
                 padding: 6px 11px;

@@ -25,10 +25,22 @@ export const TOUR_SLIDES = Object.freeze([
         bullets: [
             'W A S D moves · right-drag looks around',
             'Space flies up or jumps · Z flies down · Shift sprints',
-            'Left-click selects · right-click opens actions · drag moves objects'
+            'Drag moves an object · right-click opens its actions',
+            'Drag across empty space to select several objects'
         ],
         tip: 'Double-click empty space for free-look. Press Esc to release the pointer.',
-        visual: 'movement'
+        visual: 'movement',
+        touch: Object.freeze({
+            body: 'Move with one thumb and look with the other. Switch to INTERACT when you want to work with the things around you.',
+            bullets: [
+                'Slide on the left half to move · on the right half to look',
+                'Slide up or down at either screen edge to change height',
+                'Tap MOVE at the bottom to switch to INTERACT, then drag objects',
+                'Touch and hold an object to open its actions'
+            ],
+            tip: 'Double-tap empty space to switch between MOVE and INTERACT.',
+            visual: 'movement-touch'
+        })
     }),
     Object.freeze({
         id: 'windows',
@@ -42,6 +54,11 @@ export const TOUR_SLIDES = Object.freeze([
         ],
         tip: 'Every shortcut can be rebound in Cyberdeck → Settings → Keybinds.',
         visual: 'windows',
+        touch: Object.freeze({
+            title: 'The important windows are one tap away',
+            tip: 'Tap a round button at the edge of the screen to open its window.',
+            visual: 'windows-touch'
+        }),
         action: 'help',
         actionLabel: 'Open Help'
     }),
@@ -87,10 +104,37 @@ export const TOUR_SLIDES = Object.freeze([
         ],
         tip: 'Press H whenever you want the full manual—or its Tour button to see this again.',
         visual: 'create',
+        touch: Object.freeze({
+            bullets: [
+                'Touch and hold empty ground to create or paste content',
+                'Use Objects to inspect, rename, transform, and organize the world',
+                'Save useful object groups as Prefabs and reuse them elsewhere'
+            ],
+            tip: 'Tap the ? button whenever you want the full manual—or its Tour button to see this again.'
+        }),
         action: 'objects',
         actionLabel: 'Open Objects'
     })
 ]);
+
+/** The slide as this device should read it. */
+export function resolveTourSlide(slide, touch = false) {
+    return touch && slide.touch ? { ...slide, ...slide.touch } : slide;
+}
+
+const TOUR_WINDOW_STACK = `
+        <div class="tour-window-stack">
+            <div class="tour-mini-window tour-mini-window-back">
+                <span class="tour-mini-title">SPACE MAP</span>
+                <div class="tour-mini-map"><b></b><b></b><b></b></div>
+            </div>
+            <div class="tour-mini-window tour-mini-window-front">
+                <span class="tour-mini-title">CYBERDECK</span>
+                <div class="tour-mini-tabs"><b></b><b></b><b></b><b></b></div>
+                <div class="tour-mini-lines"><i></i><i></i><i></i></div>
+            </div>
+        </div>
+`;
 
 const TOUR_VISUALS = Object.freeze({
     welcome: `
@@ -113,6 +157,16 @@ const TOUR_VISUALS = Object.freeze({
         <div class="tour-mouse-card"><span>RIGHT + DRAG</span><b>LOOK</b></div>
         <div class="tour-interact-card"><span>RIGHT CLICK</span><b>ACTIONS</b></div>
     `,
+    'movement-touch': `
+        <div class="tour-path" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><i></i>
+        </div>
+        <div class="tour-avatar-mark" aria-hidden="true"><span></span></div>
+        <div class="tour-mouse-card tour-touch-move"><span>LEFT THUMB</span><b>MOVE</b></div>
+        <div class="tour-mouse-card"><span>RIGHT THUMB</span><b>LOOK</b></div>
+        <div class="tour-interact-card"><span>TOUCH + HOLD</span><b>ACTIONS</b></div>
+    `,
+    'windows-touch': TOUR_WINDOW_STACK,
     windows: `
         <div class="tour-window-stack">
             <div class="tour-mini-window tour-mini-window-back">
@@ -186,9 +240,15 @@ export class WelcomeTour {
             TOUR_KIND,
             (params) => this._buildOptions(params)
         );
+        this._onTouchControlsChanged = () => {
+            for (const root of this.roots) this._render(root);
+        };
+        this.grid?.modules?.on?.('touch-controls:changed', this._onTouchControlsChanged);
     }
 
     destroy() {
+        this.grid?.modules?.off?.('touch-controls:changed', this._onTouchControlsChanged);
+        this._onTouchControlsChanged = null;
         this._disposeKind?.();
         this._disposeKind = null;
         this.roots.clear();
@@ -366,6 +426,10 @@ export class WelcomeTour {
         });
     }
 
+    _usesTouch() {
+        return this.grid?.modules?.get?.('core.input')?.api?.getTouchControls?.()?.active === true;
+    }
+
     _setSlide(root, index) {
         if (!root?._tour) return false;
         root._tour.index = normalizeTourIndex(index);
@@ -375,7 +439,7 @@ export class WelcomeTour {
     }
 
     _render(root) {
-        const slide = TOUR_SLIDES[root._tour.index];
+        const slide = resolveTourSlide(TOUR_SLIDES[root._tour.index], this._usesTouch());
         const { index } = root._tour;
         const els = root._els;
         root.dataset.slide = slide.id;
@@ -632,6 +696,7 @@ export class WelcomeTour {
                 border-radius: 7px; background: rgba(20,22,38,.9);
             }
             .tour-mouse-card { top: 13%; }.tour-interact-card { bottom: 12%; }
+            .tour-mouse-card.tour-touch-move { right: auto; left: 5%; }
 
             /* Window gallery */
             .tour-window-stack { position: absolute; inset: 30px 23px 80px; }

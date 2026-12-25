@@ -107,6 +107,7 @@ export class SpaceMap {
         this.grid.modules.on('network-layers:changed', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
+        this.grid.modules.on('privacy:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
         this.grid.modules.on('space:definitions-changed', refresh);
         // ComponentEditor owns live component refreshes and deliberately
@@ -441,6 +442,10 @@ export class SpaceMap {
         const context = spacesModule.api.getContext?.() || { type: 'personal' };
         const inPlaza = context.type === 'plaza';
 
+        if (inPlaza) {
+            const hidden = this._buildHiddenInPlazaNotice();
+            if (hidden) root.appendChild(hidden);
+        }
         root.appendChild(this._buildMinimapToggle());
 
         // Navigation
@@ -1493,6 +1498,45 @@ export class SpaceMap {
         return ['Blocked', 'Viewer', 'Editor', 'Admin'][level] || 'Blocked';
     }
 
+    // Discovery is off by default, so an empty Plaza needs to say why it is
+    // empty. The default stays off; becoming visible is always a deliberate click.
+    _buildHiddenInPlazaNotice() {
+        const network = this.grid.modules.get('core.network')?.api;
+        if (!network?.setDiscoverable || network.getDiscoverable?.() !== false
+            || network.getConnectionStatus?.() === 'standalone') return null;
+
+        const notice = document.createElement('div');
+        notice.className = 'sm-hidden-notice';
+        notice.setAttribute('role', 'status');
+        const text = document.createElement('div');
+        text.className = 'sm-minimap-toggle-text';
+        const title = document.createElement('span');
+        title.className = 'sm-minimap-toggle-title';
+        title.textContent = 'You’re hidden';
+        const description = document.createElement('span');
+        description.className = 'sm-minimap-toggle-description';
+        description.textContent = 'People nearby can’t see you, and you won’t see them, until you become visible.';
+        text.append(title, description);
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'sm-btn sm-become-visible';
+        button.dataset.focusKey = 'become-visible';
+        button.textContent = 'Become visible';
+        button.title = 'Turn on Discoverable. You can turn it off again in the Network panel.';
+        button.onclick = async () => {
+            button.disabled = true;
+            try {
+                await this.grid.modules.get('core.network')?.api?.setDiscoverable?.(true);
+            } finally {
+                button.disabled = false;
+                this._refreshAll();
+            }
+        };
+        notice.append(text, button);
+        return notice;
+    }
+
     _buildNotice(message) {
         const notice = document.createElement('div');
         notice.className = 'sm-access-note';
@@ -2365,6 +2409,19 @@ export class SpaceMap {
                 background: rgba(99, 102, 241, 0.08);
                 cursor: pointer;
             }
+            .sm-hidden-notice {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px 14px;
+                padding: 9px 11px;
+                border: 1px solid rgba(251, 191, 36, 0.4);
+                border-radius: 8px;
+                background: rgba(251, 191, 36, 0.1);
+            }
+            .sm-hidden-notice .sm-minimap-toggle-text { flex: 1 1 180px; }
+            .sm-hidden-notice .sm-btn { flex: 0 0 auto; }
             .sm-minimap-toggle-text {
                 display: flex;
                 flex-direction: column;

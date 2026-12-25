@@ -15,6 +15,7 @@ import {
     avatarDiscDesignDigest
 } from '../../../core/avatarDiscDesign.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
+import { ArrivalSeparation } from './ArrivalSeparation.js';
 
 // Wire rounding. Non-finite values pass through untouched so a caller that
 // hands us a null gaze or a missing axis gets the same shape back.
@@ -58,6 +59,8 @@ export class PresenceManager {
         this._designRequests = new Map();
         this._designRequested = false;
         this._lastFullAppearanceAt = 0;
+
+        this.arrival = new ArrivalSeparation();
 
         this.eventListeners = new Map();
     }
@@ -338,6 +341,7 @@ export class PresenceManager {
     _setupContextListeners() {
         if (this.grid.modules?.on) {
             this.grid.modules.on('context:changed', () => {
+                this.arrival.arrive(performance.now());
                 this._syncSpaceAvatarPolicy();
                 this._updateActivityFromContext();
                 // We moved to a different space/layer — re-evaluate which
@@ -417,6 +421,33 @@ export class PresenceManager {
         }
     }
 
+    // Step aside when arriving put us inside someone else's avatar.
+    _separateArrival(now) {
+        if (this._paused || this._destroyed || !this.avatarEntities.size) return false;
+        const scene = this.grid.modules.get('core.scene');
+        const pose = scene?.api?.getPlayerPose?.();
+        // A canvas view has no body to stand inside, and XR owns its own space.
+        if (!pose || !scene.api.setPlayerPosition
+            || scene.api.getViewMode?.() === 'flatland'
+            || scene.renderer?.xr?.isPresenting) return false;
+        const others = [];
+        for (const publicKey of this.avatarEntities.keys()) {
+            const presence = this.remotePresences.get(publicKey);
+            // An older client that never says where it is cannot be placed here.
+            if (!presence || presence.poseHidden
+                || !this._isColocated(presence, { requireActivity: true })) continue;
+            others.push({ publicKey, position: presence.position });
+        }
+        const destination = this.arrival.resolve({
+            now,
+            position: pose.position,
+            publicKey: this.localPresence.publicKey,
+            others,
+            canReach: (from, to) => scene.canStepTo?.(from, to) ?? true
+        });
+        return destination ? scene.api.setPlayerPosition(destination) : false;
+    }
+
     // Driven by the module's onUpdate so broadcasting rides the engine loop,
     // which keeps ticking while the window is hidden (worker-backed).
     update() {
@@ -463,6 +494,7 @@ export class PresenceManager {
         this.localPresence.motion = playerAvatarMotion(this.grid.modules.get('core.scene'));
         this.selfAvatar?.setPresence?.({ motion: this.localPresence.motion });
         const now = performance.now();
+        this._separateArrival(now);
         if (now - this._lastBroadcastAt >= 1000 / this.broadcastRate) {
             this._lastBroadcastAt = now;
             this._broadcastPresence();

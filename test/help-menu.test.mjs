@@ -8,12 +8,15 @@ import {
     HelpMenu,
     normalizeHelpWindowState
 } from '../src/modules/core/ui/HelpMenu.js';
+import { searchHelpPages } from '../src/modules/core/ui/HelpSearch.js';
+import { normalizePointerTools } from '../src/modules/core/ui/PointerTools.js';
 import { HelpRegistry } from '../src/modules/core/ui/HelpRegistry.js';
 import { openOutboundLink, safeOutboundUrl } from '../src/modules/core/ui/OutboundLinks.js';
 import {
     TOUR_SLIDES,
     WelcomeTour,
-    normalizeTourIndex
+    normalizeTourIndex,
+    resolveTourSlide
 } from '../src/modules/core/ui/WelcomeTour.js';
 
 function createHarness() {
@@ -1050,4 +1053,66 @@ test('command reference filters metadata, follows console replacement, and relea
     view.dispose();
     assert.equal(listeners.size, 0);
     assert.equal(search.listeners.size, 0);
+});
+
+const plainHelpText = (page) => String(page.searchText || page.html || page.blurb || '')
+    .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const searchManual = (query) => searchHelpPages(HELP_PAGES, query, plainHelpText);
+
+test('ordinary questions reach a useful page near the top of Help search', () => {
+    const expected = {
+        'change color': ['avatars', 'components', 'objects'],
+        'import model': ['files'],
+        'invite friend': ['social', 'sharing'],
+        'share my space': ['sharing', 'spaces'],
+        multiplayer: ['network', 'social', 'spaces', 'sharing'],
+        'make object fall': ['components', 'objects'],
+        'put object on floor': ['objects', 'components', 'spaces'],
+        undo: ['objects'],
+        delete: ['objects'],
+        gravity: ['movement', 'components'],
+        select: ['objects', 'inventory'],
+        save: ['spaces', 'inventory']
+    };
+    for (const [query, ids] of Object.entries(expected)) {
+        const top = searchManual(query).slice(0, 4).map((result) => result.page.id);
+        assert.ok(top.some((id) => ids.includes(id)), `${query}: ${top.join(', ') || 'nothing'}`);
+    }
+});
+
+test('Help search ignores word order and filler but keeps exact phrases first', () => {
+    const page = (id, title, text, keywords = []) => ({ id, title, order: 1, keywords, searchText: text });
+    const pages = [
+        page('phrase', 'Walls', 'You can paint a wall quickly.'),
+        page('words', 'Walls again', 'A wall can be decorated. Paint comes in colours.'),
+        page('partial', 'Paint', 'Nothing else here.'),
+        page('inside', 'Repainting', 'Unrelated.')
+    ];
+    const ids = (query) => searchHelpPages(pages, query, plainHelpText).map((result) => result.page.id);
+    assert.deepEqual(ids('paint a wall'), ['phrase', 'words']);
+    assert.deepEqual(ids('how do I paint my wall?').sort(), ['phrase', 'words']);
+    assert.deepEqual(ids('zebra'), []);
+    assert.deepEqual(ids('paint zebra quagga'), [], 'one word in three is not an answer');
+    assert.deepEqual(ids(''), []);
+    assert.deepEqual(ids('c++ (['), []);
+
+    const [match] = searchHelpPages(pages, 'wall decorated', plainHelpText);
+    assert.equal(match.text.slice(match.matchIndex, match.matchIndex + match.matchLength), 'decorated');
+});
+
+test('the tour only teaches selection gestures that are on by default', () => {
+    const defaults = normalizePointerTools();
+    const copy = TOUR_SLIDES.flatMap((slide) => [slide, resolveTourSlide(slide, true)])
+        .flatMap((slide) => [slide.body, slide.tip, ...slide.bullets]).join('\n');
+    assert.equal(/click(ing)? selects|click (an object )?to select/i.test(copy), defaults.leftClickSelection);
+    assert.equal(/drag across empty space to select/i.test(copy), defaults.leftDragSelection);
+});
+
+test('the touch tour never asks for a mouse or keyboard', () => {
+    for (const slide of TOUR_SLIDES.map((candidate) => resolveTourSlide(candidate, true))) {
+        const copy = [slide.title, slide.body, slide.tip, ...slide.bullets].join('\n');
+        assert.doesNotMatch(copy, /W A S D|right-(click|drag)|left-click|double-click|\bEsc\b|\bPress [A-Z]\b|one key/, slide.id);
+    }
+    const desktop = TOUR_SLIDES.find((slide) => slide.id === 'movement');
+    assert.equal(resolveTourSlide(desktop, false), desktop);
 });

@@ -239,7 +239,13 @@ const CoreUI = {
         // Listen to events
         if (grid.modules.on) {
             grid.modules.on('space:loaded', (data) => {
-                this.api.showNotification(`Entered Space: ${data.name}`);
+                const network = grid.modules.get('core.network')?.api;
+                const hidden = data.id === 'plaza'
+                    && network?.getDiscoverable?.() === false
+                    && network.getConnectionStatus?.() !== 'standalone';
+                this.api.showNotification(hidden
+                    ? `Entered Space: ${data.name} · You’re hidden. Open Space Map to become visible.`
+                    : `Entered Space: ${data.name}`, hidden ? 6000 : undefined);
             });
         }
 

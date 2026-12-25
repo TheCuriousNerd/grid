@@ -324,6 +324,13 @@ export function canCreateObjectTemplate(entity) {
 
 export const canCreatePrefab = canCreateObjectTemplate;
 
+// The label someone typed is the name they know the object by; the type is only
+// a last resort.
+function capturedEntityName(entity) {
+    const label = typeof entity.data?.displayLabel === 'string' ? entity.data.displayLabel.trim() : '';
+    return label || entity.data?.name || entity.type.split(':').at(-1) || 'Object';
+}
+
 export function captureObjectTemplate(entity, {
     id = freshId(),
     now = Date.now(),
@@ -336,7 +343,7 @@ export function captureObjectTemplate(entity, {
 
     const data = sanitizeEntityData(entity);
 
-    const fallbackName = data.name || entity.type.split(':').at(-1) || 'Object';
+    const fallbackName = capturedEntityName(entity);
     return {
         version: 1,
         id,
@@ -1401,8 +1408,7 @@ export class ObjectTemplateManager {
             });
         }
         const now = Date.now();
-        const fallbackName = rootEntity.data?.name
-            || rootEntity.type.split(':').at(-1) || 'Object';
+        const fallbackName = capturedEntityName(rootEntity);
         return normalizePrefabDefinition({
             version: PREFAB_DEFINITION_VERSION,
             id: freshId('prefab'),

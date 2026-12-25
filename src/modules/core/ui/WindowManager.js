@@ -2288,6 +2288,7 @@ export class WindowManager {
         // rather than by individual window producers so every restorable
         // window gets the same world-placement boundary and accessible control.
         const header = document.createElement('div');
+        header.dataset.gridWindowHeader = '';
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
             'padding:8px 10px;border-bottom:1px solid #444;cursor:move;' +
@@ -2299,6 +2300,7 @@ export class WindowManager {
         const chromeBtn = (label) => {
             const btn = document.createElement('button');
             btn.type = 'button';
+            btn.dataset.gridWindowChrome = '';
             btn.title = label;
             btn.setAttribute('aria-label', label);
             btn.style.cssText =
@@ -3432,6 +3434,19 @@ export class WindowManager {
             }
             @media (max-width: 480px) {
                 .grid-window-minimized { flex-basis: 180px; min-width: 120px; }
+            }
+            /* Finger-sized title-bar controls. The inline chrome styles are
+               sized for a mouse, hence !important; [hidden] still wins. */
+            @media (pointer: coarse) {
+                [data-grid-window-header] { gap: 0 !important; padding: 0 0 0 10px !important; }
+                [data-grid-window-chrome]:not([hidden]) {
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    flex: 0 0 44px;
+                    height: 44px;
+                }
+                .grid-window-minimized-close { flex-basis: 44px; }
             }
         `;
     }
