@@ -2,10 +2,11 @@
     "name": "grid",
     "private": true,
     "license": "SEE LICENSE IN LICENSE.md",
-    "version": "0.0.43",
+    "version": "0.0.44",
     "verifiedCoreShells": {
         "0.0.42": [],
-        "0.0.43": []
+        "0.0.43": [],
+        "0.0.44": []
     },
     "desktopName": "com.grid.app.desktop",
     "type": "module",
