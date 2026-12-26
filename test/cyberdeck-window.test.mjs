@@ -69,7 +69,8 @@ import {
     CAMERA_INPUT_DEVICE_SETTING,
     createSoundPane,
     describeDevices,
-    volumeToPercent
+    volumeToPercent,
+    createHardwarePane
 } from '../src/modules/core/ui/SoundSettings.js';
 import {
     mediaOutputLevel,
@@ -8610,6 +8611,129 @@ test('Escape menu names the keys the current layout uses', (t) => {
     menu.toggle();
     assert.equal(where.textContent, 'Cyberdeck', 'an unbound key is left out');
     assert.doesNotMatch(menu.container.querySelector('.mm-hint').textContent, /[()]/);
+});
+
+
+test('Settings search names every built-in control the panes render', async (t) => {
+    const { listSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const harness = settingsHarness(t);
+    const known = listSettings(harness.grid);
+    const panes = {
+        general: createGeneralPane(harness.grid),
+        'ui:general': createGeneralPane(harness.grid, { uiOnly: true }),
+        hardware: createHardwarePane(harness.grid),
+        graphics: createGraphicsPane(harness.grid)
+    };
+    for (const [view, pane] of Object.entries(panes)) {
+        await pane._ready;
+        await flush();
+        const shown = [
+            ...pane.querySelectorAll('.cyb-settings-row-text').map((row) => row.children[0].textContent),
+            ...pane.querySelectorAll('.file-data-policy-label').map((label) => label.textContent)
+        ];
+        assert.ok(shown.length > 3, `${view} rendered its controls`);
+        const indexed = known.filter((entry) => entry.tab === 'settings' && entry.view === view);
+        for (const label of shown) {
+            assert.ok(indexed.some((entry) => entry.label === label), `${view}: "${label}" is missing from SettingsSearch.js`);
+        }
+        pane._dispose?.();
+    }
+});
+
+test('Settings search understands everyday words and opens the exact setting', async (t) => {
+    const { findSettingRow, searchSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const harness = settingsHarness(t, { bindings: [{ key: 'KeyI', action: 'toggleInventory' }] });
+    const top = (query) => { const [entry] = searchSettings(harness.grid, query); return entry && `${entry.where}: ${entry.title}`; };
+    assert.equal(top('mouse sensitivity'), 'Settings › General: Look speed');
+    assert.equal(top('invert'), 'Settings › General: Invert vertical look');
+    assert.equal(top('fov'), 'Avatar: Field of view');
+    assert.equal(top('master volume'), 'Settings › Hardware: Master volume');
+    assert.equal(top('cache cap'), 'Data › Storage Rules: Remote cache cap (GiB)');
+    assert.equal(top('inventory key'), 'Settings › Keybinds: Inventory window');
+    assert.equal(top('zzzz'), undefined);
+    assert.ok(searchSettings(harness.grid, 'volume').length >= 3);
+
+    // The same label twice in one pane: the heading above decides.
+    const pane = createHardwarePane(harness.grid);
+    await pane._ready;
+    const device = findSettingRow(pane, { label: 'Microphone', section: 'Devices' });
+    const toggle = findSettingRow(pane, { label: 'Microphone', section: 'Voice Chat' });
+    assert.ok(device.querySelector('select'));
+    assert.notEqual(device, toggle);
+    pane._dispose();
+});
+
+test('Settings search covers the open pane, opens results, and hands other tabs to the deck', async (t) => {
+    const harness = settingsHarness(t);
+    const elsewhere = [];
+    let query = '';
+    const view = createSettingsView(harness.grid, {
+        onQueryChange: (next) => { query = next; }, onOpenElsewhere: (entry) => elsewhere.push(entry)
+    });
+    harness.document.body.appendChild(view);
+    const field = view.querySelector('.cyb-settings-search');
+    const body = view.querySelector('.cyb-subtab-body');
+    const type = (text) => { field.value = text; field.dispatch('input'); };
+    assert.equal(view.querySelector('.cyb-settings-results').hidden, true);
+
+    type('shadow');
+    assert.equal(body.hidden, true);
+    assert.equal(query, 'shadow', 'the deck can restore the search after a refresh');
+    assert.equal(view.querySelector('.cyb-settings-result').children[0].textContent, 'Shadow quality');
+    field.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    assert.equal(body.hidden, false);
+    assert.equal(query, '');
+    assert.equal(view.querySelectorAll('.cyb-subtab').find((tab) => tab.getAttribute('aria-selected') === 'true').textContent, 'Graphics');
+
+    type('fov');
+    view.querySelector('.cyb-settings-result').dispatch('click');
+    assert.deepEqual(elsewhere.map(({ tab, label }) => [tab, label]), [['avatar', 'Field of view']]);
+
+    type('nothing matches');
+    assert.match(view.querySelector('.cyb-settings-results').children[0].textContent, /No settings match/);
+    field.dispatch('keydown', { key: 'Escape' });
+    assert.equal(body.hidden, false, 'Escape returns to the open tab');
+    view._disposeSettingsView();
+});
+
+
+test('A settings search result on another deck tab opens that tab and marks the setting', async (t) => {
+    const harness = settingsHarness(t, { bindings: [], actions: ['pushToTalk'] });
+    const { findSettingRow, listSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const deck = Object.create(CyberdeckWindow.prototype);
+    deck.grid = harness.grid;
+    const root = harness.document.createElement('div');
+    root._cyb = { tab: 'settings', settingsTab: 'general' };
+    harness.document.body.appendChild(root);
+    const control = harness.document.createElement('label');
+    deck._render = () => {
+        root.innerHTML = '';
+        const pane = harness.document.createElement('div');
+        pane.className = 'cyb-pane';
+        const name = harness.document.createElement('span');
+        name.textContent = 'Field of view';
+        control.appendChild(name);
+        pane.appendChild(control);
+        root.appendChild(pane);
+    };
+    const pane = harness.document.createElement('div');
+    root.appendChild(pane);
+    deck._renderSettingsPane(pane, root);
+    const field = pane.querySelector('.cyb-settings-search');
+    field.value = 'fov';
+    field.dispatch('input');
+    assert.equal(root._cyb.settingsQuery, 'fov');
+    pane.querySelector('.cyb-settings-result').dispatch('click');
+    await flush();
+    assert.equal(root._cyb.tab, 'avatar');
+    assert.equal(root._cyb.avatarTab, 'general');
+    assert.equal(root._cyb.settingsQuery, '');
+    assert.ok(control.classList.contains('cyb-setting-found'));
+
+    const keys = createKeybindsPane(harness.grid);
+    const entry = listSettings(harness.grid).find(({ action }) => action === 'pushToTalk');
+    assert.ok(findSettingRow(keys, entry), 'an action with no key is still found');
 });
 
 
