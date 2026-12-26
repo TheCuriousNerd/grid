@@ -29,6 +29,7 @@ import SceneModule, {
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
 } from '../src/modules/core/scene/index.js';
+import { normalizeLookSensitivity } from '../src/modules/core/scene/LookPreferences.js';
 
 const MODULE_METHODS = [
     '_thirdPersonOffsetQuaternion',
@@ -1936,4 +1937,35 @@ test('coordinate teleports retain a live flight bank until explicitly leveled', 
     }
     scene._updateFlightRoll({ rollLeft: true, rollRight: true }, 0.5);
     assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
+});
+
+test('look speed and invert reach mouse, touch and mouse look but not controllers', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    const turn = (stage) => {
+        scene.camera.quaternion.identity();
+        stage();
+        scene.handleInput(0.016);
+        const { x, y } = cameraOrientation(scene.camera);
+        return { yaw: Number(y.toFixed(6)), pitch: Number(x.toFixed(6)) };
+    };
+    const drag = () => input.look(20, 10);
+    const mouseLook = () => { scene.freeLookDelta = { x: 20, y: 10 }; };
+
+    // A scene restored without the preference keeps the original speed.
+    assert.deepEqual(turn(drag), { yaw: -0.1, pitch: -0.05 });
+    scene.lookSensitivity = 2;
+    scene.invertLookY = true;
+    assert.deepEqual(turn(drag), { yaw: -0.2, pitch: 0.1 });
+    assert.deepEqual(turn(mouseLook), { yaw: -0.2, pitch: 0.1 });
+
+    input.getDeviceLookDelta = () => ({ x: 20, y: 10 });
+    assert.deepEqual(turn(drag), { yaw: -0.1, pitch: -0.05 }, 'a stick keeps its own speed and direction');
+});
+
+test('look speed rejects unusable values and stays in range', () => {
+    for (const value of [undefined, null, '', 'fast', NaN]) assert.equal(normalizeLookSensitivity(value), 1);
+    assert.equal(normalizeLookSensitivity('0.5'), 0.5);
+    assert.equal(normalizeLookSensitivity(0), 0.1);
+    assert.equal(normalizeLookSensitivity(50), 3);
 });

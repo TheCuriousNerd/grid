@@ -4006,84 +4006,183 @@ test('local file lookups distrust a stale Inventory pane before reporting a file
         'a pane that has the row still answers without the catalog');
 });
 
-test('Graphics settings edit every preview budget and save them in one policy write', async (t) => {
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+
+function policyPaneHarness(t, build, initial) {
     const { document, grid } = createHarness(t);
     grid.ctx = { setTimeout: () => 0 };
-    let policy = {
-        modelPreviewMaxBytes: 50 * 1024 * 1024,
-        modelPreviewMaxVertices: 2_000_000,
-        imagePreviewMaxBytes: 128 * 1024 * 1024,
-        imagePreviewMaxDimension: 2048,
-        animatedImagePreviewMaxDimension: 1024
-    };
+    let policy = { ...initial };
     const saved = [];
-    grid.modules.get = (id) => id === 'core.files' ? {
-        api: {
-            getDownloadCachePolicy: () => ({ ...policy }),
-            setDownloadCachePolicy: (next) => {
-                saved.push(next);
-                policy = { ...policy, ...next };
-                return { ...policy };
-            }
+    const notices = [];
+    const questions = [];
+    const state = { answer: true, fail: null };
+    const files = { api: {
+        getDownloadCachePolicy: () => ({ ...policy }),
+        setDownloadCachePolicy: async (next, options) => {
+            await null;
+            if (state.fail) throw new Error(state.fail);
+            const changed = Object.fromEntries(Object.entries(next).filter(([key, value]) => policy[key] !== value));
+            saved.push({ changed, options });
+            policy = { ...next };
         }
-    } : null;
-
-    const view = createGraphicsResourcePane(grid);
+    } };
+    const ui = { api: { confirm: (options) => { questions.push(options); return state.answer; } } };
+    grid.modules.get = (id) => ({ 'core.files': files, 'core.ui': ui })[id] || null;
+    const view = build(grid, (message) => notices.push(message));
     document.body.appendChild(view);
-    await new Promise((resolve) => setImmediate(resolve));
-
-    const inputs = [];
-    const collect = (node) => {
-        if (node.className.includes('file-data-input')) inputs.push(node);
-        for (const child of node.children) collect(child);
+    const all = (className, node = view, found = []) => {
+        if (String(node.className).split(' ').includes(className)) found.push(node);
+        for (const child of node.children) all(className, child, found);
+        return found;
     };
-    collect(view);
+    const type = (input, value) => { input.value = value; input.dispatch('input'); };
+    const leave = (input) => input.dispatch('change');
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
+    return { view, all, type, leave, settle, saved, notices, questions, state, policy: () => policy };
+}
+
+const PREVIEW_POLICY = {
+    modelPreviewMaxBytes: 50 * MIB,
+    modelPreviewMaxVertices: 2_000_000,
+    imagePreviewMaxBytes: 128 * MIB,
+    imagePreviewMaxDimension: 2048,
+    animatedImagePreviewMaxDimension: 1024
+};
+
+test('Graphics preview budgets save when each field is left', async (t) => {
+    const h = policyPaneHarness(t, createGraphicsResourcePane, { ...PREVIEW_POLICY, autoDownload: 'small' });
+    await h.settle();
+    const inputs = h.all('file-data-input');
     const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
-    assert.equal(inputs.length, 5, 'model and image budgets remain separate from avatar presets');
-    assert.deepEqual(inputs.map((input) => input.value),
-        ['50', '2000000', '128', '2048', '1024'],
+    assert.deepEqual(inputs.map((input) => input.value), ['50', '2000000', '128', '2048', '1024'],
         'the saved policy is shown in MiB, vertices, and pixels');
     assert.equal(modelLimit.max, '5120', 'model previews go up to 5 GiB, still entered in MiB');
     assert.equal(imageLimit.max, '5120');
+    assert.deepEqual(h.all('file-data-btn').map((button) => button.textContent), ['Restore defaults']);
 
-    modelLimit.value = '2048';
-    modelVertices.value = '6000000';
-    imageLimit.value = '512';
-    imageDimension.value = '4096';
-    animatedDimension.value = '2048';
-    modelLimit.dispatch('input');
+    h.type(imageDimension, '4096');
+    await h.settle();
+    assert.equal(h.saved.length, 0, 'typing alone writes nothing');
+    h.leave(imageDimension);
+    // A second field left straight away merges into the first write.
+    h.type(modelLimit, '999999');
+    h.leave(modelLimit);
+    await h.settle();
+    assert.deepEqual(h.saved, [
+        { changed: { imagePreviewMaxDimension: 4096 }, options: { enforceCap: false } },
+        { changed: { modelPreviewMaxBytes: 5 * GIB }, options: { enforceCap: false } }
+    ]);
+    assert.equal(modelLimit.value, '5120', 'an over-max entry shows the limit it was saved as');
+    assert.equal(h.policy().autoDownload, 'small', 'other rules are kept');
 
-    const buttons = [];
-    const collectButtons = (node) => {
-        if (node.className.includes('file-data-btn')) buttons.push(node);
-        for (const child of node.children) collectButtons(child);
+    h.type(modelVertices, '');
+    h.leave(modelVertices);
+    await h.settle();
+    assert.equal(h.saved.length, 2);
+    assert.equal(modelVertices.value, '2000000', 'a blank field goes back to the saved value');
+
+    h.all('file-data-btn')[0].dispatch('click');
+    await h.settle();
+    assert.deepEqual(inputs.map((input) => input.value), ['50', '2000000', '128', '2048', '1024']);
+    assert.equal(h.policy().imagePreviewMaxDimension, 2048, 'defaults apply at once');
+    assert.equal(animatedDimension.value, '1024');
+
+    h.state.fail = 'Disk is full';
+    h.type(imageDimension, '512');
+    h.leave(imageDimension);
+    await h.settle();
+    assert.equal(imageDimension.value, '2048', 'a refused write never stays on screen');
+    assert.equal(h.all('file-data-message')[0].textContent, 'Disk is full');
+    h.view._dispose();
+});
+
+test('Leaving the Graphics tab saves a value still being typed', async (t) => {
+    const h = policyPaneHarness(t, createGraphicsResourcePane, PREVIEW_POLICY);
+    await h.settle();
+    const [, , , imageDimension, animatedDimension] = h.all('file-data-input');
+    h.type(imageDimension, '4096');
+    h.view._dispose();
+    h.view._dispose();
+    await h.settle();
+    assert.deepEqual(h.saved.map(({ changed }) => changed), [{ imagePreviewMaxDimension: 4096 }]);
+    assert.deepEqual(h.notices, []);
+    assert.equal(animatedDimension.value, '1024');
+});
+
+test('A save that fails after the Graphics tab closed is announced', async (t) => {
+    const failing = policyPaneHarness(t, createGraphicsResourcePane, PREVIEW_POLICY);
+    await failing.settle();
+    failing.state.fail = 'Disk is full';
+    failing.type(failing.all('file-data-input')[4], '512');
+    failing.view._dispose();
+    await failing.settle();
+    assert.deepEqual(failing.notices, ['Disk is full'], 'the pane is gone, so the failure is announced');
+});
+
+test('Storage rules save on leaving a field and ask only before lowering the cache cap', async (t) => {
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(label, value) {
+        const option = globalThis.document.createElement('option');
+        option.textContent = label;
+        option.value = value;
+        return option;
     };
-    collectButtons(view);
-    buttons.find((button) => button.textContent === 'Save preview settings').dispatch('click');
-    await new Promise((resolve) => setImmediate(resolve));
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    const h = policyPaneHarness(t, (grid, notify) => createDataManagerView(grid, { initialTab: 'storage-rules', notify }), {
+        ...PREVIEW_POLICY, autoDownload: 'always', autoDownloadMaxBytes: 25 * MIB, remoteCacheCapBytes: 5 * GIB,
+        cleanupAfterDays: 30, referenceLargeLocalFiles: false, localReferenceThresholdBytes: GIB
+    });
+    await h.settle();
+    const [referenceThreshold, threshold, cap, age] = h.all('file-data-input');
+    const [mode] = h.all('file-data-select');
+    assert.deepEqual([referenceThreshold, threshold, cap, age].map((input) => input.value), ['1', '25', '5', '30']);
+    assert.equal(h.all('file-data-btn').some((button) => /Save/.test(button.textContent)), false);
 
-    assert.equal(saved.length, 1, 'one policy write carries every budget');
-    assert.equal(saved[0].modelPreviewMaxBytes, 2048 * 1024 * 1024);
-    assert.equal(saved[0].modelPreviewMaxVertices, 6_000_000);
-    assert.equal(saved[0].imagePreviewMaxBytes, 512 * 1024 * 1024);
-    assert.equal(saved[0].imagePreviewMaxDimension, 4096);
-    assert.equal(saved[0].animatedImagePreviewMaxDimension, 2048);
+    mode.value = 'small';
+    h.leave(mode);
+    h.type(cap, '9');
+    h.leave(cap);
+    await h.settle();
+    assert.deepEqual(h.saved, [
+        { changed: { autoDownload: 'small' }, options: { enforceCap: false } },
+        { changed: { remoteCacheCapBytes: 9 * GIB }, options: { enforceCap: false } }
+    ]);
+    assert.equal(h.questions.length, 0, 'raising the cap needs no question');
 
-    // Over-max entries are clamped rather than rejected on save.
-    modelLimit.value = '999999';
-    animatedDimension.value = '1';
-    modelLimit.dispatch('input');
-    buttons.find((button) => button.textContent === 'Save preview settings').dispatch('click');
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(saved[1].modelPreviewMaxBytes, 5 * 1024 * 1024 * 1024);
-    assert.equal(saved[1].animatedImagePreviewMaxDimension, 64);
+    h.state.answer = false;
+    h.type(cap, '3');
+    h.leave(cap);
+    await h.settle();
+    assert.equal(h.questions.length, 1);
+    assert.match(h.questions[0].message, /from 9(\.0+)? GiB to 3(\.0+)? GiB/);
+    assert.equal(h.policy().remoteCacheCapBytes, 9 * GIB);
+    assert.equal(cap.value, '9', 'declining brings the saved cap back');
 
-    buttons.find((button) => button.textContent === 'Restore defaults').dispatch('click');
-    assert.deepEqual(inputs.map((input) => input.value),
-        ['50', '2000000', '128', '2048', '1024']);
-    assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
+    // An unanswered question must not hold up another field.
+    let answer;
+    h.state.answer = new Promise((resolve) => { answer = resolve; });
+    h.type(cap, '3');
+    h.leave(cap);
+    h.type(threshold, '40');
+    h.leave(threshold);
+    await h.settle();
+    assert.equal(h.policy().autoDownloadMaxBytes, 40 * MIB);
+    assert.equal(h.policy().remoteCacheCapBytes, 9 * GIB);
+    answer(true);
+    await h.settle();
+    assert.deepEqual(h.saved.at(-1), { changed: { remoteCacheCapBytes: 3 * GIB }, options: { enforceCap: true } });
 
-    view._dispose?.();
+    // Switching tabs with the cap half entered still asks rather than dropping it.
+    h.state.answer = true;
+    h.type(cap, '2');
+    h.view._disposeFileDataView();
+    await h.settle();
+    assert.equal(h.questions.length, 3);
+    assert.equal(h.policy().remoteCacheCapBytes, 2 * GIB);
 });
 
 test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview', (t) => {

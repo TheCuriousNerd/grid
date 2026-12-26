@@ -7,18 +7,20 @@ export function createAvatarLimitSettings(grid) {
     section.className = 'file-data-section';
     const heading = document.createElement('h3'); heading.textContent = 'VRM avatar quality';
     const hint = document.createElement('p');
-    hint.textContent = 'Choose resource limits separately for your avatar and other people’s avatars. Presets apply immediately. Medium is the default for others and supports standard VRoid avatars. High allows more complex avatars. Avatars above the limit use their lighter fallback or identity disc; meshes are not simplified.';
+    hint.textContent = 'Choose resource limits separately for your avatar and other people’s avatars. Changes apply immediately. Medium is the default for others and supports standard VRoid avatars. High allows more complex avatars. Avatars above the limit use their lighter fallback or identity disc; meshes are not simplified.';
     section.append(heading, hint);
     const inputs = {}, presets = {};
     const controls = [];
-    let disposed = false, busy = false, ready = false;
+    let disposed = false, ready = false;
+    let tail = Promise.resolve();
+    const edited = new Set(), saved = { own: AVATAR_LIMIT_DEFAULTS.own, remote: AVATAR_LIMIT_DEFAULTS.remote };
     const definitions = [['bytes', 'File size (MiB)', 1024 * 1024],
         ['elements', 'Geometry elements (including morph targets)', 1],
         ['textureDimension', 'Maximum texture edge (px)', 1],
         ['texturePixels', 'Total texture pixels (Mi pixels)', 1024 * 1024],
         ['rigScale', 'Rig complexity multiplier', 1]];
     const status = document.createElement('p'); status.setAttribute('role', 'status');
-    const setEnabled = () => { for (const control of controls) control.disabled = disposed || !ready || busy; };
+    const setEnabled = () => { for (const control of controls) control.disabled = disposed || !ready; };
     const rawScope = scope => Object.fromEntries(definitions.map(([key, , unit]) =>
         [key, Number(inputs[scope][key].value) * unit]));
     const markPreset = scope => {
@@ -30,28 +32,58 @@ export function createAvatarLimitSettings(grid) {
     };
     const paintScope = (scope, value) => {
         const limits = normalizeAvatarLimits(value, scope === 'own');
-        for (const [key, , unit] of definitions) inputs[scope][key].value = String(limits[key] / unit);
+        saved[scope] = limits;
+        for (const [key, , unit] of definitions) {
+            const input = inputs[scope][key];
+            // A save finishing must not overwrite the next field being typed in.
+            if (!edited.has(input)) input.value = String(limits[key] / unit);
+        }
         markPreset(scope);
     };
     const paint = value => { for (const scope of ['own', 'remote']) paintScope(scope, value?.[scope]); };
-    const persist = async patch => {
-        if (disposed || busy || !ready) return;
-        busy = true; setEnabled();
-        try {
-            // Resolve live and merge untouched scopes from storage. A preset for
-            // your avatar must never reset other people's saved resource limits.
-            const storage = grid.modules.get('core.storage')?.api;
-            if (!storage?.setUserSetting) throw new Error('Settings storage unavailable');
-            const settings = await storage.getUserSettings();
-            if (disposed) return;
-            const value = { ...settings?.[AVATAR_LIMITS_SETTING], ...patch };
-            if (await storage.setUserSetting(AVATAR_LIMITS_SETTING, value) === false) throw new Error('Avatar limits could not be saved');
-            if (disposed) return;
-            grid.modules.emit('settings:changed', { key: AVATAR_LIMITS_SETTING, value });
-            for (const [scope, limits] of Object.entries(patch)) paintScope(scope, limits);
-            status.textContent = 'Avatar limits saved. Avatars are being refreshed.';
-        } catch (error) { if (!disposed) status.textContent = error.message; }
-        finally { busy = false; if (!disposed) setEnabled(); }
+    const say = (message, { important = false } = {}) => {
+        status.textContent = message;
+        if (disposed && important) grid.modules.get('core.ui')?.api?.showNotification?.(message, 3500);
+    };
+    // One write at a time, so a quick second change merges into the first.
+    // `patch` may be a function, evaluated once earlier writes have landed.
+    const persist = change => {
+        tail = tail.then(async () => {
+            const patch = typeof change === 'function' ? change() : change;
+            if (!patch) return;
+            try {
+                // Resolve live and merge untouched scopes from storage. A preset for
+                // your avatar must never reset other people's saved resource limits.
+                const storage = grid.modules.get('core.storage')?.api;
+                if (!storage?.setUserSetting) throw new Error('Settings storage unavailable');
+                const settings = await storage.getUserSettings();
+                const value = { ...settings?.[AVATAR_LIMITS_SETTING], ...patch };
+                if (await storage.setUserSetting(AVATAR_LIMITS_SETTING, value) === false) throw new Error('Avatar limits could not be saved');
+                grid.modules.emit('settings:changed', { key: AVATAR_LIMITS_SETTING, value });
+                for (const [scope, limits] of Object.entries(patch)) paintScope(scope, limits);
+                say('Avatar limits saved. Avatars are being refreshed.');
+            } catch (error) {
+                for (const scope of Object.keys(patch)) paintScope(scope, saved[scope]);
+                say(error.message, { important: true });
+            }
+        });
+        return tail;
+    };
+    // Leaving a field saves it; a number that cannot be used goes back to the
+    // saved one instead of being applied as something else.
+    const commit = (scope, key) => {
+        const input = inputs[scope][key];
+        if (!edited.delete(input)) return;
+        const unit = definitions.find(([id]) => id === key)[2];
+        const text = String(input.value).trim(), number = Number(text);
+        if (!text || !Number.isFinite(number) || number < 0 || number * unit > AVATAR_LIMIT_MAX[key]) {
+            input.value = String(saved[scope][key] / unit);
+            markPreset(scope);
+            say(`Enter a number from 0 to ${(AVATAR_LIMIT_MAX[key] / unit).toLocaleString()}. The saved value was kept.`, { important: true });
+            return;
+        }
+        void persist(() => number * unit === saved[scope][key] ? null
+            : { [scope]: normalizeAvatarLimits({ ...saved[scope], [key]: number * unit }, scope === 'own') });
     };
     for (const [scope, title] of [['own', 'Your avatar'], ['remote', 'Other people’s avatars']]) {
         const label = document.createElement('h4'); label.textContent = title; section.append(label);
@@ -79,28 +111,16 @@ export function createAvatarLimitSettings(grid) {
             input.value = String(AVATAR_LIMIT_DEFAULTS[scope][key] / unit);
             input.disabled = true; controls.push(input);
             input.addEventListener('keydown', event => event.stopPropagation());
-            input.addEventListener('input', () => { markPreset(scope); status.textContent = 'Choose Save avatar limits to apply custom values.'; });
+            input.addEventListener('input', () => { edited.add(input); markPreset(scope); });
+            input.addEventListener('change', () => { edited.add(input); commit(scope, key); });
             inputs[scope][key] = input;
             row.append(text, input); advanced.append(row);
         }
         section.append(advanced);
     }
-    const save = document.createElement('button'); save.type = 'button'; save.className = 'file-data-btn'; save.textContent = 'Save avatar limits'; save.disabled = true; controls.push(save);
-    save.addEventListener('click', () => {
-        const value = {};
-        for (const scope of ['own', 'remote']) {
-            for (const input of Object.values(inputs[scope])) {
-                if (!input.value.trim() || !input.checkValidity()) {
-                    input.closest('details').open = true; input.reportValidity(); return;
-                }
-            }
-            value[scope] = normalizeAvatarLimits(rawScope(scope), scope === 'own');
-        }
-        void persist(value);
-    });
     const restore = document.createElement('button'); restore.type = 'button'; restore.className = 'file-data-btn'; restore.textContent = 'Restore avatar defaults'; restore.disabled = true; controls.push(restore);
-    restore.addEventListener('click', () => { paint(AVATAR_LIMIT_DEFAULTS); status.textContent = 'Defaults filled in. Save avatar limits to apply them.'; });
-    const actions = document.createElement('div'); actions.className = 'file-data-actions'; actions.append(save, restore);
+    restore.addEventListener('click', () => { edited.clear(); void persist({ own: AVATAR_LIMIT_DEFAULTS.own, remote: AVATAR_LIMIT_DEFAULTS.remote }); });
+    const actions = document.createElement('div'); actions.className = 'file-data-actions'; actions.append(restore);
     section.append(actions, status);
     section._ready = (async () => {
         try {
@@ -111,6 +131,12 @@ export function createAvatarLimitSettings(grid) {
             paint(settings?.[AVATAR_LIMITS_SETTING]); ready = true; setEnabled();
         } catch (error) { if (!disposed) status.textContent = error.message; }
     })();
-    section._dispose = () => { disposed = true; setEnabled(); };
+    section._dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        // A tab change can take the pane away before a field reports its change.
+        for (const scope of ['own', 'remote']) for (const [key] of definitions) commit(scope, key);
+        setEnabled();
+    };
     return section;
 }

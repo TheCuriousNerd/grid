@@ -30,6 +30,10 @@ persists independently and applies when that avatar type is selected. Left
 camera drag always leaves body facing unchanged; these controls do not move
 the player's position.
 
+**Look speed** and **Invert vertical look** in the same section apply to every
+mouse and touch look gesture in the 3D view. Controllers keep their own per-axis
+invert under **Settings → Hardware**, and Flatland panning is unaffected.
+
 Right-click **Pointer Tools** to toggle the draggable toolbar in the current
 view. It starts hidden in regular camera mode and visible in Flatland.
 Each view remembers its toolbar position, visibility and both mouse buttons.

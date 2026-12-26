@@ -1267,7 +1267,10 @@ export class WidgetManager {
                     id: widget.id,
                     kind: widget.kind,
                     params: widget.params,
-                    owner: widget.owner
+                    owner: widget.owner,
+                    // Set by the current view, not by the user's layout: the
+                    // Flatland toolbar stays out of the 3D view after a reset.
+                    temporarilyHidden: widget.temporarilyHidden === true
                 });
             } else {
                 skipped.push(widget);
@@ -1296,8 +1299,9 @@ export class WidgetManager {
 
         const restored = [];
         const failed = [];
-        for (const descriptor of rebuildable) {
+        for (const { temporarilyHidden, ...descriptor } of rebuildable) {
             if (this.create(descriptor)) {
+                if (temporarilyHidden) this.setTemporarilyVisible(descriptor.id, false, { notify: false });
                 restored.push(descriptor.id);
                 continue;
             }

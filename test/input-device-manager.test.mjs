@@ -132,6 +132,9 @@ test('standard gamepads map movement, look, buttons, and edge-triggered actions'
     assert.ok(move.x > 0 && move.y > move.x, 'the left stick is a continuous 2D movement vector');
     const look = controller.getMouseDelta();
     assert.ok(look.x > 0 && look.y < 0, 'the right stick joins the existing look-delta path');
+    assert.deepEqual(controller.getDeviceLookDelta(), look, 'and is reported as the controller share of it');
+    controller.getMouseDelta();
+    assert.deepEqual(controller.getDeviceLookDelta(), { x: 0, y: 0 }, 'one read never leaks into the next');
 
     pad.timestamp++;
     manager.update(0.02);
