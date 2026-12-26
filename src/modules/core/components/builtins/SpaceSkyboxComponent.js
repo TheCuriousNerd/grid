@@ -973,6 +973,7 @@ export function createSpaceSkyboxComponentDefinition() {
         displayName: 'Space Skybox',
         description: 'Sets the sky or background picture around this space.',
         keywords: ['sky', 'background', 'stars', 'panorama', 'clouds'],
+        essentials: ['asset', 'fallbackColor', 'affectLighting'],
         category: 'Environment',
         targets: ['space'],
         allowMultiple: false,

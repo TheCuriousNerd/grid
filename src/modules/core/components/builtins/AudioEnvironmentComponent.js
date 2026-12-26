@@ -310,6 +310,7 @@ export function createAudioZoneComponentDefinition() {
         displayName: 'Audio Environment Zone',
         description: 'Changes how sound behaves inside an area, such as echo or muffling.',
         keywords: ['echo', 'reverb', 'muffle', 'sound', 'room'],
+        essentials: ['shape', 'radius', 'size', 'preset', 'gain'],
         category: 'Audio',
         targets: ['object', 'space'],
         allowMultiple: true,

@@ -351,6 +351,7 @@ export function createColliderWalkableComponentDefinition() {
         displayName: 'Collider / Walkable Surface',
         description: 'Adds an invisible wall or floor for Walk Mode. For physics, use Physics Collider.',
         keywords: ['wall', 'solid', 'floor', 'block', 'stand', 'platform'],
+        essentials: ['shape', 'solid', 'walkable', 'sizeX', 'sizeY', 'sizeZ', 'radius'],
         category: 'Navigation',
         targets: ['object'],
         allowMultiple: true,

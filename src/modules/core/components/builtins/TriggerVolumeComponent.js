@@ -191,6 +191,7 @@ export function createTriggerVolumeComponentDefinition() {
         displayName: 'Trigger Volume',
         description: 'Notices when you walk into or out of an area.',
         keywords: ['enter', 'leave', 'area', 'near', 'zone'],
+        essentials: ['shape', 'width', 'height', 'depth', 'radius', 'showVolume'],
         category: 'Interaction',
         targets: ['object'],
         allowMultiple: true,

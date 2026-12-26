@@ -480,6 +480,27 @@ test('Audio Source rebuilds positional media when local spatial policy changes',
     runtime.spatialPolicyDisposer?.();
 });
 
+test('an Audio Source without a file accepts edits instead of trying to play', async () => {
+    const component = { id: 'audio-source', properties: { asset: null, autoplay: true, volume: 1 } };
+    const statuses = [];
+    const runtime = new AudioSourceComponentRuntime({
+        target: { kind: 'object', id: 'host' },
+        getComponent: () => component,
+        grid: { modules: { get: () => null } },
+        setStatus: (state) => statuses.push(state)
+    });
+    let disposed = 0;
+    runtime._disposeMedia = async () => { disposed++; };
+    runtime.play = async () => { throw new Error('nothing to play'); };
+    const before = (properties) => JSON.stringify({ properties });
+    await runtime.update(component, before({ asset: { hash: 'a' }, autoplay: true, volume: 1 }));
+    assert.equal(disposed, 1, 'clearing the file releases the old sound');
+    await runtime.update(component, before({ asset: null, autoplay: true, volume: 2 }));
+    runtime.pendingReplicatedState = { enabled: true, status: 'stopped', playing: false };
+    assert.equal(await runtime._applyPendingReplicatedState(), false);
+    assert.deepEqual(statuses, ['ready', 'ready'], 'synchronized playback reports no error either');
+});
+
 test('Audio Source applies authored fade-out before pause or reset', () => {
     const component = { properties: { fadeOut: 1.75 } };
     const stops = [];

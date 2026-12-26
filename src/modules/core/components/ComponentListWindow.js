@@ -158,7 +158,7 @@ export class ComponentListWindow {
         const registry = this._registry();
         if (!registry) return null;
         try {
-            return registry.create(definition.type, {}, {
+            return registry.create(definition.type, cloneJSON(definition.startProperties, {}) || {}, {
                 targetKind: targetKindFor(definition)
             });
         } catch {

@@ -713,7 +713,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
             this.lastConfiguration = snapshot;
         }
         if (this.bodyType === 'dynamic') this._setDynamicPersistence(true);
-        this.context.setStatus('ready', `${this.bodyType} body`);
+        this.context.setStatus('ready', '');
         return true;
     }
 
@@ -1157,6 +1157,7 @@ export function createPhysicsColliderComponentDefinition() {
         displayName: 'Physics Collider',
         description: 'Gives this object a solid shape that physics objects hit.',
         keywords: ['solid', 'collision', 'hit', 'shape', 'wall'],
+        essentials: ['shape', 'halfExtents', 'radius', 'halfHeight', 'trigger', 'walkable'],
         category: 'Physics',
         targets: ['object'],
         allowMultiple: true,
@@ -1218,6 +1219,8 @@ export function createRigidBodyComponentDefinition() {
         displayName: 'Rigid Body',
         description: 'Makes this object fall, bounce, and be pushed.',
         keywords: ['physics', 'gravity', 'fall', 'bounce', 'drop', 'push', 'heavy', 'weight', 'throw', 'roll'],
+        essentials: ['bodyType', 'restitution', 'mass', 'friction'],
+        startProperties: { bodyType: 'dynamic', restitution: 0.3 },
         category: 'Physics',
         targets: ['object'],
         allowMultiple: false,
@@ -1246,17 +1249,27 @@ export function createRigidBodyComponentDefinition() {
             lockRotationZ: false
         },
         propertySchema: {
-            bodyType: { type: 'enum', label: 'Body type', options: ['static', 'kinematic', 'dynamic'] },
+            bodyType: {
+                type: 'enum', label: 'Moves',
+                options: [
+                    { value: 'dynamic', label: 'Falls and can be pushed' },
+                    { value: 'kinematic', label: 'Only when something moves it' },
+                    { value: 'static', label: 'Never' }
+                ]
+            },
             enabled: { type: 'boolean', label: 'Enabled' },
             syncSimulation: {
                 type: 'boolean',
                 label: 'Synchronize dynamic motion',
                 description: 'Lets the layer owner simulate this body while visitors interpolate the same motion.'
             },
-            mass: { type: 'number', label: 'Mass', min: 0.0001, max: 1000000 },
-            gravityScale: { type: 'number', label: 'Gravity scale', min: -100, max: 100 },
-            friction: { type: 'number', label: 'Friction', min: 0, max: 4 },
-            restitution: { type: 'number', label: 'Restitution', min: 0, max: 1 },
+            mass: { type: 'number', label: 'Weight (kg)', min: 0.0001, max: 1000000 },
+            gravityScale: { type: 'number', label: 'Gravity strength', min: -100, max: 100 },
+            friction: { type: 'number', label: 'Grip', min: 0, max: 4 },
+            restitution: {
+                type: 'number', label: 'Bounciness', min: 0, max: 1, step: 0.05,
+                description: '0 lands flat. 1 bounces back almost as high as it fell.'
+            },
             rollingFriction: {
                 type: 'number', label: 'Rolling resistance', min: 0, max: 1,
                 description: 'Lever arm in meters that resists rolling and spinning in contact.'
@@ -1282,6 +1295,10 @@ export function createRigidBodyComponentDefinition() {
             wake: { displayName: 'Wake', execute: (runtime) => runtime.wake() },
             reset: { displayName: 'Reset to Start Pose', execute: (runtime) => runtime.resetPose() }
         },
+        runtimeControls: [{
+            type: 'button', action: 'reset', label: 'Drop again',
+            visibleWhen: { property: 'bodyType', equals: 'dynamic' }
+        }],
         replication: {
             version: 1,
             fields: { '*': 'authored-configuration' },
@@ -1351,6 +1368,7 @@ export function createCharacterControllerComponentDefinition() {
         displayName: 'Character Controller',
         description: 'Moves this object like a walking character.',
         keywords: ['walk', 'jump', 'player', 'character'],
+        essentials: ['radius', 'halfHeight', 'stepHeight', 'maxSlopeAngle'],
         category: 'Physics',
         targets: ['object'],
         allowMultiple: false,
@@ -1396,6 +1414,7 @@ export function createPhysicsJointComponentDefinition() {
         displayName: 'Physics Joint',
         description: 'Joins two physics objects, such as with a hinge or spring.',
         keywords: ['hinge', 'rope', 'spring', 'chain', 'connect'],
+        essentials: ['jointType', 'bodyA', 'bodyB', 'anchorA', 'anchorB', 'axis'],
         category: 'Physics',
         targets: ['object'],
         allowMultiple: true,

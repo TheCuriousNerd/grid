@@ -440,6 +440,40 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
     }
 });
 
+test('the OS file overlay lifts over a panel whose fields take files', (t) => {
+    const handlers = {};
+    const panel = { closest: (selector) => selector === '[data-grid-file-drop]' ? panel : null };
+    const world = { closest: () => null };
+    const classes = new Set();
+    const overlay = {
+        closest: () => null,
+        contains: (node) => node === overlay,
+        classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) }
+    };
+    let beneath = world;
+    const previous = globalThis.document;
+    globalThis.document = {
+        addEventListener: (type, handler) => { handlers[type] = handler; },
+        elementsFromPoint: () => [overlay, beneath]
+    };
+    t.after(() => { globalThis.document = previous; });
+    const manager = Object.assign(Object.create(FileManager.prototype), { dropZone: overlay });
+    manager._setupDragDrop();
+    const over = (target) => {
+        let prevented = false;
+        handlers.dragover({ target, clientX: 5, clientY: 5, dataTransfer: { types: ['Files'] },
+            preventDefault() { prevented = true; } });
+        assert.ok(prevented, 'the browser keeps offering the drop');
+        return classes.has('visible');
+    };
+    assert.equal(over(world), true);
+    beneath = panel;
+    assert.equal(over(overlay), false, 'the overlay gets out of the way of a panel under it');
+    assert.equal(over(panel), false, 'and stays away while the file is over the panel');
+    beneath = world;
+    assert.equal(over(world), true, 'back over the world it returns');
+});
+
 test('generated portable files can be stored without spawning a world entity', async (t) => {
     const storage = makeStorage();
     const hash = 'a'.repeat(64);

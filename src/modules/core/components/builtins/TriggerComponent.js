@@ -148,6 +148,8 @@ export function createTriggerComponentDefinition() {
         displayName: 'Trigger / Actions',
         description: 'Does something when this object is clicked, touched, or gets another event.',
         keywords: ['click', 'open', 'press', 'when', 'use', 'touch', 'door', 'button'],
+        essentials: ['event', 'activation', 'actions'],
+        startProperties: { activation: 'single-click' },
         category: 'Interaction',
         targets: ['object'],
         allowMultiple: true,
@@ -162,11 +164,11 @@ export function createTriggerComponentDefinition() {
                 type: 'enum',
                 label: 'When',
                 options: [
-                    { value: 'interact', label: 'Object is interacted with' },
-                    { value: 'message', label: 'Message received' },
-                    { value: 'enter', label: 'Local player enters a Trigger Volume' },
-                    { value: 'stay', label: 'Local player stays in a Trigger Volume' },
-                    { value: 'exit', label: 'Local player exits a Trigger Volume' }
+                    { value: 'interact', label: 'It is clicked or used' },
+                    { value: 'message', label: 'A message arrives' },
+                    { value: 'enter', label: 'You enter its Trigger Volume' },
+                    { value: 'stay', label: 'You stay in its Trigger Volume' },
+                    { value: 'exit', label: 'You leave its Trigger Volume' }
                 ]
             },
             activation: {
@@ -194,7 +196,7 @@ export function createTriggerComponentDefinition() {
             },
             actions: {
                 type: 'actions',
-                label: 'Actions',
+                label: 'Do this',
                 supportedActions: [...SUPPORTED_TRIGGER_ACTIONS]
             }
         },

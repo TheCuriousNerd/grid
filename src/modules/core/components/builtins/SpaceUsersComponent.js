@@ -146,6 +146,8 @@ export function createSpaceUsersComponentDefinition() {
         displayName: 'Users',
         description: 'Sets what people can do in this space, such as fly, build, or teleport.',
         keywords: ['people', 'permissions', 'fly', 'walk', 'rules', 'teleport', 'build'],
+        essentials: ['blockObjectSpawning', 'blockFilePlacement', 'blockObjectSelection', 'startingMode',
+            'enforceMode', 'fallResetEnabled', 'fallResetDistance', 'customMovementEnabled'],
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,

@@ -1078,8 +1078,13 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click an object, choose <strong>Properties</strong>, and open <strong>Components</strong>.
             Click the search field for common choices, or type what you want to happen, such as
             <em>bounce</em>, <em>glow</em>, or <em>door</em>, then press Enter or click a row to add it.
+            Drag a number sideways to change it, or click it to type; hold Shift for finer steps.
             Enable, reorder, configure, or remove components from their cards. Cards start collapsed each
-            time the editor opens; expand a card to change its settings.</p>
+            time the editor opens; expand a card to change its settings. The main settings come first and
+            the rest are under <strong>More settings</strong>. The <strong>⋮</strong> button has Copy,
+            Remove, and the component's technical details.</p>
+            <p>You can keep several Properties windows open to compare objects. Drag a card's dotted handle
+            into another object's window to copy that component, or onto an action to make it the target.</p>
             <ul>
                 <li><strong>Appearance, models &amp; media</strong> — Model, Model Animation, Light, Billboard,
                     Material / Surface, Text / Sign, Particle / Effects, Audio Source, and Media Screen. Billboard

@@ -1577,6 +1577,7 @@ export function createMeshRendererComponentDefinition() {
         type: 'mesh-renderer', version: 1, displayName: 'Mesh Renderer', category: 'Rendering',
         description: 'Controls shadows, layers, and draw order.',
         keywords: ['shadow', 'layer', 'order'],
+        essentials: ['visible', 'tint', 'overrideOpacity', 'opacity', 'castShadow', 'receiveShadow'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1673,6 +1674,7 @@ export function createDecalComponentDefinition() {
         type: 'decal', version: 1, displayName: 'Decal', category: 'Rendering',
         description: 'Projects a picture onto nearby surfaces.',
         keywords: ['sticker', 'poster', 'paint'],
+        essentials: ['width', 'height', 'depth', 'color', 'opacity'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1711,6 +1713,7 @@ export function createReflectionProbeComponentDefinition() {
         type: 'reflection-probe', version: 1, displayName: 'Reflection / Light Probe', category: 'Rendering',
         description: 'Captures the surroundings so shiny surfaces can reflect them.',
         keywords: ['mirror', 'shiny', 'reflection'],
+        essentials: ['mode', 'updateRate', 'resolution', 'intensity'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {

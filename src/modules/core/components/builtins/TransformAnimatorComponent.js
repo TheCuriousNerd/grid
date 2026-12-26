@@ -729,6 +729,8 @@ export function createTransformAnimatorComponentDefinition() {
         displayName: 'Transform Animator',
         description: 'Moves, turns, or resizes the object between two poses, for doors and lifts.',
         keywords: ['door', 'move', 'open', 'close', 'slide', 'turn', 'lift', 'elevator', 'hinge', 'swing', 'rotate', 'spin', 'animate'],
+        essentials: ['transformMode', 'positionX', 'positionY', 'positionZ', 'rotationX', 'rotationY',
+            'rotationZ', 'duration', 'loop', 'pingPong', 'autoplay'],
         category: 'Animation',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -810,7 +812,7 @@ export function createTransformAnimatorComponentDefinition() {
             play: action('Play animation', 'play'),
             pause: action('Pause animation', 'pause'),
             reverse: action('Reverse animation', 'reverse'),
-            toggle: action('Toggle between endpoints', 'toggle'),
+            toggle: action('Go there or back (open or close)', 'toggle'),
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
         },

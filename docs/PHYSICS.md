@@ -306,6 +306,9 @@ dynamic body to its persisted authored transform at rest. It is an
 owner-authored replicated command like Apply Impulse and Wake, and it is what
 Physics Lab reset buttons invoke.
 
+A Rigid Body added in the editor starts as `dynamic` with some bounce. One saved
+without a `bodyType`, or added from code without one, is `static`.
+
 An object may have multiple Physics Collider components but only one Rigid Body
 and one Character Controller. A rigid body consumes its object's collider
 components; without one it uses a unit-box fallback scaled with the object.

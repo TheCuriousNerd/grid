@@ -403,6 +403,36 @@ test('editing a property leaves the component editor where the user scrolled it'
         'a rebuild must not scroll the panel back while the user is mid-edit');
 });
 
+test('adding a component uses its start values, and Reset returns to them', async (t) => {
+    installMinimalDOM(t);
+    const registry = new ComponentRegistry();
+    registry.register(definition({ startProperties: { speed: 9, unknown: true } }), { owner: 'core.components' });
+    const motion = registry.get('test:motion');
+    assert.deepEqual(motion.startProperties, { speed: 9 });
+    let added = null;
+    const { grid } = gridWithComponents({
+        async addComponent(_target, _type, properties) { added = properties; return { id: 'new' }; }
+    });
+    const editor = new ComponentEditor(grid, { target: { kind: 'object', id: 'o' }, targetKind: 'object' });
+    let pending = null;
+    editor._mutate = (operation) => (pending = operation(null));
+    const quickAdd = editor._buildQuickAdd([motion], []);
+    quickAdd.querySelector('input').value = 'motion';
+    quickAdd.querySelector('input').dispatch('input');
+    quickAdd.querySelector('.ce-definition').click();
+    await pending;
+    assert.deepEqual(added, { speed: 9 });
+    assert.equal(new ComponentListWindow(grid, () => registry)._draftFor(motion).properties.speed, 9);
+
+    const field = (speed) => editor._buildField(
+        { id: 'c', type: motion.type, properties: { speed } }, motion, 'speed', motion.propertySchema.speed, []);
+    assert.equal(field(9).querySelector('.ce-field-reset'), null);
+    let reset = null;
+    editor._setProperty = (_component, _key, value) => { reset = value; };
+    field(2).querySelector('.ce-field-reset').click();
+    assert.equal(reset, 9);
+});
+
 test('component editors expose an immediate search-and-add field', async (t) => {
     installMinimalDOM(t);
     const motion = definition();
@@ -523,6 +553,88 @@ test('quick add opens on focus and is driven by the arrow keys and Enter', async
     search.dispatch('keydown', { key: 'Escape' });
     assert.equal(results.hidden, true);
     assert.equal(editor.addQuery, '');
+});
+
+test('a steady drag previews on the way and commits one undo entry', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let stored = [{ id: 'c1', type: 'test:motion', version: 1, enabled: true, properties: { speed: 0 } }];
+    const writes = [];
+    const undos = [];
+    const { grid } = gridWithComponents({
+        getComponents: () => structuredClone(stored),
+        async setComponentProperty(_target, _id, key, value) {
+            if (value === 13) throw new Error('refused');
+            writes.push(value);
+            stored = [{ ...stored[0], properties: { ...stored[0].properties, [key]: value } }];
+            return stored[0];
+        },
+        restoreComponentsSnapshot: async () => true
+    });
+    grid.modules.get('core.ui').api.registerUndo = (entry) => undos.push(entry);
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    let renders = 0;
+    editor.render = () => { renders++; };
+    const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+
+    for (let value = 1; value <= 13; value++) {
+        editor._previewProperty(stored[0], 'speed', value);
+        t.mock.timers.tick(25);
+        await settle();
+    }
+    assert.ok(writes.length >= 3, `previewed during the drag: ${writes}`);
+    assert.equal(renders, 0, 'a refused value part-way does not rebuild the panel under the pointer');
+    editor._previewProperty(stored[0], 'speed', 20, { final: true });
+    await settle();
+    assert.equal(writes.at(-1), 20);
+    assert.equal(undos.length, 1);
+    assert.equal(renders, 1);
+    assert.equal(editor._liveEdits.size, 0);
+
+    // Typing in the next axis of a vector while the last one commits.
+    editor._previewProperty(stored[0], 'speed', 21, { final: true });
+    editor._previewProperty(stored[0], 'speed', 22);
+    await settle();
+    assert.equal(renders, 1, 'the rebuild waits for the edit that is still being typed');
+    editor._previewProperty(stored[0], 'speed', 23, { final: true });
+    await settle();
+    assert.equal(renders, 2);
+    assert.equal(undos.length, 3);
+    assert.equal(stored[0].properties.speed, 23);
+});
+
+test('typing in the next axis while the last one is still saving keeps both', async () => {
+    let revision = 1;
+    let stored = [{ id: 'c1', type: 'test:motion', version: 1, enabled: true, properties: { speed: 0 } }];
+    const undos = [];
+    const { grid, notifications } = gridWithComponents({
+        getComponents: () => structuredClone(stored),
+        getComponentRevision: () => `r${revision}`,
+        async setComponentProperty(_target, _id, key, value, { expectedRevision } = {}) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            if (expectedRevision !== `r${revision}`) throw new Error('Component revision changed');
+            revision++;
+            stored = [{ ...stored[0], properties: { ...stored[0].properties, [key]: value } }];
+            return stored[0];
+        },
+        restoreComponentsSnapshot: async () => true
+    });
+    grid.modules.get('core.ui').api.registerUndo = (entry) => undos.push(entry);
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    editor.render = () => {};
+    editor._revision = 'r1';
+    editor._previewProperty(stored[0], 'speed', 5, { final: true });
+    editor._previewProperty(stored[0], 'speed', 6, { final: true });
+    await editor._savingEdit;
+    assert.equal(stored[0].properties.speed, 6);
+    assert.deepEqual(notifications, []);
+    assert.equal(undos.length, 2);
+    editor.destroy();
 });
 
 test('dropping a configured draft uses the normal paste boundary for a compatible target', async () => {

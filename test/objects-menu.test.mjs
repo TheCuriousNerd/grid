@@ -3865,6 +3865,102 @@ test('runtime control visibility can depend on persistent component properties',
     editor.destroy();
 });
 
+test('a card shows its main settings and keeps Copy, details and Remove in one menu', async (t) => {
+    const harness = createHarness(t);
+    const definition = {
+        type: 'lamp', version: 1, displayName: 'Lamp',
+        essentials: ['power', 'color'],
+        defaultProperties: { color: '#fff', bias: 0, layer: 1, power: 5 },
+        propertySchema: {
+            color: { type: 'string' }, bias: { type: 'number' },
+            layer: { type: 'number', group: 'Advanced' }, power: { type: 'number' }
+        }
+    };
+    const component = {
+        id: 'lamp-0123456789', type: 'lamp', version: 1, enabled: true, properties: { bias: 3 }
+    };
+    let valid = true;
+    let menu = null;
+    let profile = { status: 'ready', phases: ['update'], timing: {}, updateCount: 7 };
+    const removed = [];
+    harness.modulesById.set('core.components', { api: {
+        validateComponent: () => ({ valid, errors: valid ? [] : ['Bias is too large'] }),
+        getComponentStatus: () => ({ state: 'ready' }),
+        getComponentProfile: () => profile,
+        getComponents: () => [structuredClone(component)],
+        async removeComponent(_target, id) { removed.push(id); return true; }
+    } });
+    harness.modulesById.get('core.ui').api.showContextMenu = (_x, _y, items) => { menu = items; };
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'lamp-host' },
+        targetKind: 'object'
+    });
+    editor.expanded.add(component.id);
+    editor.render = () => {};
+    const build = () => editor._buildCard(component, definition, [component]);
+    const keys = (root) => root.querySelectorAll('.ce-field').map((field) => field.dataset.propertyKey);
+
+    let card = build();
+    const more = card.querySelector('.ce-more-settings');
+    assert.deepEqual(keys(card).slice(0, 2), ['power', 'color'], 'main settings lead, in their own order');
+    assert.deepEqual(keys(more), ['bias', 'layer']);
+    assert.equal(more.open, false);
+    assert.ok(more.querySelector('.ce-group-modified'), 'a changed setting inside is marked');
+    assert.equal(card.querySelector('.ce-details'), null);
+    assert.ok(!card.querySelectorAll('.ce-message').length, 'timings stay out of a healthy card');
+    assert.ok(card.querySelector('.ce-drag-handle'));
+
+    card.querySelector('.ce-more').dispatch('click');
+    assert.deepEqual(menu.filter((item) => item.label).map((item) => item.label),
+        ['Copy', 'Show details', 'Remove']);
+    menu[1].action();
+    card = build();
+    const details = card.querySelector('.ce-details').children.map((child) => child.textContent);
+    assert.ok(details.includes('lamp-0123456789'));
+    assert.ok(details.some((text) => text.includes('7 runs')));
+    card.querySelector('.ce-more').dispatch('click');
+    menu.find((item) => item.label === 'Hide details').action();
+
+    valid = false;
+    profile = { ...profile, status: 'disabled' };
+    card = build();
+    assert.equal(card.querySelector('.ce-more-settings').open, true, 'an error never hides behind the fold');
+    assert.ok(card.querySelectorAll('.ce-message').some((message) => message.textContent.includes('disabled')));
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    let answer = false;
+    let question = null;
+    harness.modulesById.get('core.ui').api.confirm = async (options) => { question = options; return answer; };
+    menu.at(-1).action();
+    await settle();
+    assert.equal(question.title, 'Remove Lamp?');
+    assert.deepEqual(removed, [], 'Remove asks first');
+    answer = true;
+    harness.modulesById.get('core.ui').api.confirm = async () => { component.properties.bias = 4; return true; };
+    menu.at(-1).action();
+    await settle();
+    assert.deepEqual(removed, [], 'a change made while the question was open is not thrown away');
+    const components = harness.modulesById.get('core.components');
+    harness.modulesById.get('core.ui').api.confirm = async () => {
+        harness.modulesById.set('core.components', { api: { ...components.api } });
+        return true;
+    };
+    menu.at(-1).action();
+    await settle();
+    assert.deepEqual(removed, [], 'an answer given before a reload does not carry over to the new module');
+    harness.modulesById.get('core.ui').api.confirm = async () => true;
+    menu.at(-1).action();
+    await settle();
+    assert.deepEqual(removed, [component.id]);
+
+    editor.readOnly = true;
+    card = build();
+    card.querySelector('.ce-more').dispatch('click');
+    assert.equal(menu.at(-1).disabled, true);
+    assert.equal(menu[0].disabled, false, 'a read-only card can still be copied');
+    editor.destroy();
+});
+
 test('mutating runtime buttons invoke component actions and respect read-only space inspectors', async (t) => {
     const harness = createHarness(t);
     const definition = createSpaceSpawnPointComponentDefinition();

@@ -237,6 +237,9 @@ export class AudioSourceComponentRuntime {
         const state = this.pendingReplicatedState;
         const generation = this.transportApplyGeneration;
         if (!state || this.destroyed) return false;
+        // Without a file there is nothing to line up. Loading anyway reports an
+        // error, and an edit that ends in an error is rolled back.
+        if (!this.context.getComponent()?.properties?.asset) return false;
         let media;
         try {
             media = await this._ensureMedia();
@@ -857,6 +860,13 @@ export class AudioSourceComponentRuntime {
             || before.spatial !== next.spatial;
         const wasPlaying = this.desiredPlaybackState === 'playing';
         const resumeTime = this._logicalPlaybackState().time;
+        if (!next.asset) {
+            // Nothing to play yet. Trying anyway would refuse the edit, so the
+            // file could never be cleared or the volume set before choosing one.
+            await this._disposeMedia();
+            this.context.setStatus('ready', 'Choose an audio asset');
+            return;
+        }
         if (requiresRebuild) {
             await this._disposeMedia();
             if (wasPlaying) await this.play({ seconds: resumeTime });
@@ -953,6 +963,7 @@ export function createAudioSourceComponentDefinition() {
         displayName: 'Audio Source',
         description: 'Plays a sound or music.',
         keywords: ['sound', 'music', 'audio', 'song', 'noise', 'speaker', 'radio', 'play'],
+        essentials: ['asset', 'volume', 'loop', 'autoplay', 'spatial', 'maxDistance'],
         category: 'Media',
         targets: ['object', 'space'],
         allowMultiple: true,
@@ -975,7 +986,7 @@ export function createAudioSourceComponentDefinition() {
             occludedGain: 0.35
         },
         propertySchema: {
-            asset: { type: 'asset', assetKind: 'audio', label: 'Audio asset' },
+            asset: { type: 'asset', assetKind: 'audio', label: 'Sound file' },
             volume: {
                 type: 'number', label: 'Volume', min: 0, max: 10, step: 0.05,
                 description: '1 is the authored level; higher values boost quiet sources.'

@@ -1435,6 +1435,8 @@ export function createSpaceGridComponentDefinition() {
         displayName: 'Grid & Floor',
         description: 'Changes the grid lines and floor of this space.',
         keywords: ['floor', 'ground', 'lines'],
+        essentials: ['floorEnabled', 'infinite', 'size', 'showGrid', 'gridLineColor', 'texture',
+            'showBackground', 'backgroundColor'],
         category: 'Environment',
         targets: ['space'],
         allowMultiple: false,

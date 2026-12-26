@@ -265,6 +265,7 @@ export function createModelNodeComponentDefinition() {
         displayName: 'Model Node',
         description: 'Shows one part of a 3D model on this object.',
         keywords: ['mesh', 'part'],
+        essentials: ['asset', 'nodePath', 'includeDescendants', 'showNode', 'replaceBaseVisual'],
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',

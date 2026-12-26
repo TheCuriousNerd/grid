@@ -12,6 +12,7 @@ import {
 import {
     MATERIAL_SURFACE_ORIGINAL,
     MaterialSurfaceComponentRuntime,
+    hueKeepingGlow,
     createMaterialSurfaceComponentDefinition
 } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
 import {
@@ -241,6 +242,48 @@ test('canvas text sizes the sign for all wrapped lines at the minimum font size'
     assert.ok(draws.length > 1);
 });
 
+test('a fitted sign grows with its text and keeps its lower edge still', t => {
+    const { document, OffscreenCanvas } = globalThis;
+    t.after(() => Object.assign(globalThis, { document, OffscreenCanvas }));
+    const draws = [];
+    globalThis.OffscreenCanvas = undefined;
+    globalThis.document = fakeCanvasDocument(draws, function (value) {
+        return { width: value.length * Number(this.font.match(/(\d+)px/)[1]) * 0.55 };
+    });
+    const definition = createTextSignComponentDefinition();
+    const start = { ...definition.defaultProperties, ...definition.startProperties };
+    const measure = (properties) => {
+        draws.length = 0;
+        const { context } = makeContext(makeComponent('text-sign', properties),
+            { id: 'fitted', mesh: new THREE.Group() });
+        const sign = new TextSignComponentRuntime(context);
+        sign.start();
+        t.after(() => sign.destroy());
+        const { x: width, y: height } = sign.root.scale;
+        return { width, height, bottom: sign.root.position.y - height / 2, text: draws.map((d) => d.value).join(' ') };
+    };
+    const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+
+    const word = measure({ ...start, text: 'Hi' });
+    const long = 'Welcome to my workshop, please ring the bell and wait for someone to come and open the door';
+    const sentence = measure({ ...start, text: long });
+    assert.equal(sentence.text, long, 'nothing is cut off');
+    assert.ok(sentence.width > word.width && sentence.height > word.height);
+    assert.ok(sentence.width < 4, 'a long line wraps instead of stretching across the room');
+    near(word.bottom, 0.75);
+    near(sentence.bottom, 0.75);
+    assert.ok(measure({ ...start, text: 'Hi', fontSize: 192 }).height > word.height);
+    for (const count of [20, 40, 80]) {
+        const list = Array.from({ length: count }, (_, index) => `Hello ${index}`);
+        assert.equal(measure({ ...start, text: list.join('\n') }).text, list.join(' '), `${count} lines all show`);
+    }
+
+    const saved = measure({ ...definition.defaultProperties, text: long });
+    assert.deepEqual([saved.width, saved.height], [1.5, 0.5], 'signs people already made keep their size');
+    const { autoSize: _, ...older } = definition.defaultProperties;
+    assert.equal(measure({ ...older, text: long }).width, 1.5);
+});
+
 test('text sign line wrapping preserves authored line breaks', () => {
     const context = { measureText: (value) => ({ width: String(value).length * 10 }) };
     assert.deepEqual(
@@ -387,6 +430,71 @@ test('material surface combines source and authored emissive intensity independe
     assert.equal(mesh.material, original);
     mesh.geometry.dispose();
     original.dispose();
+});
+
+test('a glow that keeps its color grows with strength without passing its ceiling', () => {
+    for (const hex of ['#00ff40', '#ff0000', '#0040ff', '#ff8000', '#ffffff']) {
+        const color = new THREE.Color(hex);
+        let last = 0;
+        for (const strength of [0.1, 0.5, 1, 4]) {
+            const glow = hueKeepingGlow(color, strength);
+            const peak = Math.max(color.r, color.g, color.b) * glow.strength;
+            assert.ok(peak > last, `${hex} gets brighter at ${strength}`);
+            assert.ok(peak <= 1.35, `${hex} stays under the ceiling at ${strength}`);
+            last = peak;
+        }
+    }
+    const green = new THREE.Color('#00ff40');
+    assert.ok(hueKeepingGlow(green, 100).strength <= 0.6, 'greens bleach soonest');
+    assert.deepEqual(hueKeepingGlow(new THREE.Color('#000000'), 4), { strength: 0, surface: 1 });
+});
+
+test('a glow leaves materials that cannot glow at their own color', async () => {
+    const definition = createMaterialSurfaceComponentDefinition();
+    const original = new THREE.MeshBasicMaterial({ color: '#8040c0' });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent('material-surface', {
+        ...definition.defaultProperties, ...definition.startProperties,
+        emissive: '#00ff40', emissiveIntensity: 100
+    });
+    const runtime = new MaterialSurfaceComponentRuntime(
+        makeContext(component, { id: 'unlit-host', mesh }).context);
+    await runtime.start();
+    assert.equal(mesh.material.color.getHexString(), '8040c0');
+    runtime.destroy();
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
+test('material surface glow can light nearby objects and cleans up its light', async () => {
+    const definition = createMaterialSurfaceComponentDefinition();
+    assert.equal(definition.defaultProperties.glowKeepsColor, false, 'saved glows look the same');
+    assert.equal(definition.startProperties.glowKeepsColor, true);
+    assert.equal(definition.defaultProperties.glowLight, false);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    const component = makeComponent('material-surface', {
+        ...definition.defaultProperties, emissive: '#00ff40', emissiveIntensity: 4
+    });
+    const lights = () => mesh.children.filter((child) => child.isPointLight);
+    const runtime = new MaterialSurfaceComponentRuntime(
+        makeContext(component, { id: 'glow-host', mesh }).context);
+    await runtime.start();
+    assert.equal(lights().length, 0);
+
+    component.properties.glowLight = true;
+    await runtime.update();
+    await runtime.update();
+    assert.equal(lights().length, 1, 'updates reuse one light');
+    assert.equal(lights()[0].color.getHexString(), '00ff40');
+
+    component.properties.emissive = '#000000';
+    await runtime.update();
+    assert.equal(lights().length, 0, 'black means no glow and no light');
+
+    component.properties.emissive = '#00ff40';
+    await runtime.update();
+    runtime.destroy();
+    assert.equal(lights().length, 0);
 });
 
 test('material surface color alpha multiplies tint opacity and emissive contribution', async () => {

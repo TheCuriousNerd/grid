@@ -334,6 +334,8 @@ export function createPortalSpawnComponentDefinition() {
         displayName: 'Portal / Spawn Point',
         description: 'Takes people somewhere else.',
         keywords: ['teleport', 'travel', 'warp', 'door'],
+        essentials: ['targetMode', 'targetObjectId', 'targetOwner', 'targetLayer', 'x', 'y', 'z',
+            'activateOnInteract', 'prompt'],
         category: 'Navigation',
         targets: ['object'],
         allowMultiple: true,

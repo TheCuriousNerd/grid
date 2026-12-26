@@ -398,6 +398,7 @@ export function createModelComponentDefinition() {
         displayName: 'Model',
         description: 'Shows a 3D model or Gaussian splat on this object.',
         keywords: ['mesh', 'glb', 'gltf', 'vrm', '3d'],
+        essentials: ['asset', 'scaleMode', 'fitSize', 'scaleMultiplier'],
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',

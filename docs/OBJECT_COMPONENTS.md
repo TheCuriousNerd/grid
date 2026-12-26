@@ -96,6 +96,10 @@ provide:
 - `type` and positive integer `version`
 - `displayName`, `description`, and `category`
 - optional `keywords`: everyday search words, most relevant first
+- optional `essentials`: the property keys shown first, in order; the rest wait
+  under **More settings**
+- optional `startProperties`: values a newly added component begins with, where
+  they differ from `defaultProperties`
 - `targets`: `object`, `space`, or both
 - `allowMultiple`
 - `defaultProperties`
@@ -1100,6 +1104,14 @@ Supported operations are:
   arguments
 - emit a named message/event
 
+The editor shows the list as one sentence, such as "When clicked, turn on or off
+Light on Lamp." The first menu of each action offers what the components on this
+object can do, by name; optional JSON arguments are under More. A new action
+starts with something useful that is already on the object, or a wait when there
+is nothing. Dropping a component from another object's Properties window on an
+action points it at that object. New triggers start with a single click
+(`activation: 'single-click'`); saved triggers keep their own setting.
+
 A typical radio trigger is:
 
 ```json
@@ -1550,6 +1562,11 @@ world size, and local offset. Each object may host multiple signs. An optional
 yaw billboard makes a sign face the local camera without mutating the object's
 authored rotation. Color alpha is combined with the sign's authored opacity.
 
+With `autoSize` on, the sign fits its text: lines wrap at about 22 letter
+heights, `fontSize` sets the height of the letters in the world, and `width` and
+`height` are ignored. The lower edge stays still and the sign grows upward. New
+signs start this way. Signs saved without `autoSize` keep their set size.
+
 ### Material / Surface
 
 `material-surface` non-destructively clones and restyles the object's base and
@@ -1569,17 +1586,28 @@ exactly, including any shader hook the source installed.
 Two switches make the component able to state a material rather than only adjust
 one, which is what an imported glTF material needs:
 
-- **Replace base color** uses the tint as an absolute color instead of
+- **Use exactly this color** uses the tint as an absolute color instead of
   multiplying the authored one. A multiplier cannot express a
   `baseColorFactor` over an arbitrary source material.
-- **Replace emissive** uses the emissive color as authored and keeps
-  **Emissive strength** in the material's own `emissiveIntensity` instead of
+- **Replace the model's own glow** uses the glow color as authored and keeps
+  **Glow strength** in the material's own `emissiveIntensity` instead of
   folding it into the color, so an authored emissive strength survives a round
   trip. The default additive path still normalizes intensity to 1 and combines
   both terms in rendered space.
 
 Version 3 adds those three properties. The v2 migration writes defaults that
 reproduce version 2's appearance exactly: no slot selectors, both switches off.
+
+Two optional glow settings are off when a saved record does not have them:
+
+- `glowKeepsColor` stops a strong glow from washing out to white under filmic
+  tone mapping. Strength approaches a ceiling set by the hue, and the lit
+  surface underneath fades as the glow gets stronger. New components start with
+  this on.
+- `glowLight` adds one point light in the glow color, because an emissive
+  surface does not light the objects around it. It is off for new components
+  too, since many real lights slow a space down. The light is removed when the
+  glow is black or has no strength, and when the component stops.
 
 Slot ids are measured relative to the object's own mesh. They were previously
 measured from the scene root, and because Grid's scene is flat every id began
@@ -1893,7 +1921,36 @@ Component List window searches the same words. Write `description` for someone
 who has not read the source: say what the object will do. `keywords` are never
 saved with a component, so they can change at any time.
 
-Each component card has **Copy**, and every object/space component editor has
+Drag any number field sideways to change it, or click it to type. Shift is ten
+times finer, Ctrl or Command snaps to the field's `step`, and Escape cancels.
+`enableNumberScrub` in `NumberScrub.js` only fires the field's own `input` and
+`change` events, so bounds, preview, saving, and undo stay with the field.
+Numbers, X/Y/Z values, sliders, and colors preview at most every 75 ms while
+they change and commit once, as a single undo step. A value refused part-way
+is skipped; only a refused final value shows an error. Text previews while
+typing only when its schema sets `livePreview: true`, because a half-typed
+address or name can start a download or break a reference. Focus stays in
+place through the rebuild after a commit, so Tab moves from X to Y to Z.
+
+A card shows its name, an **On** switch, and a **⋮** menu with **Copy**, **Show
+details** (type, version, ID, and timings), and **Remove**, which asks first
+and can be undone. When a definition lists `essentials`, the card opens with those
+settings and folds the rest into **More settings**. A dot marks changed values
+inside, and the section opens by itself when the component has an error. A
+definition without `essentials` shows every setting, as before. Scheduler
+timings appear on the card only when the component has been stopped or failed.
+
+`defaultProperties` fill gaps in saved records, so changing one changes objects
+people already made. To give new components a better start, set
+`startProperties` instead: the add field and the Component List pass them as
+ordinary saved values, and **Reset** returns to them. `addComponent` calls from
+code still begin at `defaultProperties`.
+
+A file field lists files from this space and this device, and can take a new
+one: **Add a file from this device**, or drop one on the field. The file is
+stored without also placing it in the world.
+
+The **⋮** menu of each card has **Copy**, and every object/space component editor has
 **Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
 the system clipboard when browser permission allows it. Paste accepts only an
 installed component type compatible with the target and current edit
@@ -1901,7 +1958,7 @@ permissions; it prepares referenced assets, enforces `allowMultiple`, creates
 fresh component/action IDs, remaps self-references, and preserves enabled state.
 
 Every editable field with a declared default has a local **Reset** control.
-Slider scrubbing applies a debounced live runtime preview and records one undo
+Slider scrubbing applies a throttled live runtime preview and records one undo
 entry when the scrub completes. Add, paste, remove, reorder, enable, and property
 changes also share the ordinary 100-entry world undo/redo history. Asset slots
 accept compatible drags from Inventory or local Grid storage, and object

@@ -346,6 +346,8 @@ export function createRenderLightComponentDefinition() {
         category: 'Rendering',
         description: 'Adds area, sky, and other lights with advanced controls. For a simple lamp, use Light.',
         keywords: ['area', 'bright', 'lamp'],
+        essentials: ['type', 'color', 'groundColor', 'intensity', 'range', 'angle', 'width', 'height',
+            'castShadow'],
         targets: ['object'],
         runtimeScope: 'visible',
         allowMultiple: true,
