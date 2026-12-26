@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { isStandaloneRuntime, standaloneModeUrl } from '../../../core/serverEndpoint.js';
 import { StorageManager } from './StorageManager.js';
+import { TrashManager } from './TrashManager.js';
 
 export function formatStorageBytes(bytes) {
     const numeric = Number(bytes);
@@ -168,6 +169,21 @@ export default {
         this.api.readUserSettings = this.api.readUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
 
+        this.trash = new TrashManager(grid, this.manager);
+        const trash = this.trash;
+        ctx?.use?.(() => trash.destroy());
+        this.api.trash = {
+            list: () => trash.list(),
+            isAvailable: () => trash.readable,
+            storeFile: (blob) => trash.storeFile(blob),
+            discard: (entries, remove) => trash.discard(entries, remove),
+            restore: (id) => trash.restore(id),
+            remove: (id) => trash.remove(id),
+            empty: (ids) => trash.empty(ids)
+        };
+        await trash.load();
+        grid.hooks?.register?.('files:gc-keep', (keep) => trash.collectHashes(keep));
+
         // Initialize user settings file (creates with defaults if missing)
         await this.manager.getUserSettings();
         console.log('core.storage: User settings initialized');
@@ -177,6 +193,7 @@ export default {
     // for onReady, when every module is present.
     onReady(grid) {
         registerStorageConsoleCommand(this, this.ctx);
+        this.trash?.start();
         const ui = (grid || this.grid).modules.get('core.ui');
         this.ctx?.use?.(ui?.api?.registerSettingsSection?.({
             id: 'core.storage:mode',

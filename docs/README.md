@@ -10,6 +10,7 @@ and [roadmap](../ROADMAP.md) before sharing a project or planning an integration
 
 - [Local profiles and data](./PROFILES.md) covers guests, vaults, backups, and migration.
 - [Private mobile access](./MOBILE_ACCESS.md) covers HTTPS on a LAN or tailnet.
+- [Grid Editor and Trash](./GRID_EDITOR.md) covers workspaces, folder access, and restoring deleted items.
 - [Standalone web build](./STANDALONE_WEB_BUILD.md) covers static hosting, offline use, and browser-local storage.
 - [PDF fonts](./PDF_FONTS.md) describes the shipped fonts, their source and offline limits.
 - [Public peer connections](./PUBLIC_PEERS.md) covers configured server-to-server connections over TLS.

@@ -40,7 +40,8 @@ async function compile() {
     ].map(f => "import '" + base + f + ".js';").join('\n');
     const [main, editor, ts, json] = await Promise.all([
         bundle(imports + "\nimport '" + base + "base/browser/ui/codicons/codicon/codicon.css';\n" +
-            "import * as api from '" + base + "editor/editor.api.js'; globalThis.gridMonaco = api;"),
+            "import * as api from '" + base + "editor/editor.api.js'; globalThis.gridMonaco = api;\n" +
+            "import * as typescript from '" + base + "languages/features/typescript/register.js'; globalThis.gridMonacoTypeScript = typescript;"),
         bundle("import '" + base + "editor/editor.worker.js';"),
         bundle("import '" + base + "languages/features/typescript/ts.worker.js';"),
         bundle("import '" + base + "languages/features/json/json.worker.js';")

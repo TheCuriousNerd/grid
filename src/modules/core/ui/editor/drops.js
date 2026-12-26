@@ -23,10 +23,14 @@ export function droppedFiles(transfer, isFile) {
         return read(OBJECTS).filter(isFile).map(entityId => ({ entityId }));
     }
     const items = Array.from(transfer.items || []).filter(item => item.kind === 'file');
+    // Folders open as workspaces. The handle has to be asked for before the
+    // drop event ends, even though it answers later.
+    const folders = items.filter(item => item.webkitGetAsEntry?.()?.isDirectory && item.getAsFileSystemHandle)
+        .map(item => ({ folder: item.getAsFileSystemHandle() }));
     const files = items.length
         ? items.filter(item => !item.webkitGetAsEntry?.()?.isDirectory).map(item => item.getAsFile())
         : Array.from(transfer.files || []);
-    return files.filter(Boolean).map(file => ({ file }));
+    return [...folders, ...files.filter(Boolean).map(file => ({ file }))];
 }
 
 export function bindEditorDrops(win, root, frame, signal, isFile, openFiles, showError) {
@@ -66,7 +70,7 @@ export function bindEditorDrops(win, root, frame, signal, isFile, openFiles, sho
             win.activate();
             void openFiles(files);
         } catch {
-            showError(new Error('Drop individual files to open them in tabs.'));
+            showError(new Error('Drop files to open them in tabs. This browser cannot open dropped folders.'));
         }
     }
     // The Monaco document has a separate event path. Capture there before

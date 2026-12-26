@@ -2175,7 +2175,7 @@ export class SpaceMap {
                     deleteBtn.dataset.armed = '1';
                     deleteBtn.textContent = 'Confirm?';
                     deleteBtn.setAttribute('aria-label', `Confirm deleting ${save.name}`);
-                    announce(`Press again to permanently delete ${save.name}.`);
+                    announce(`Press again to move ${save.name} to Trash.`);
                     deleteBtn._armTimer = setTimeout(() => {
                         delete deleteBtn.dataset.armed;
                         deleteBtn.textContent = 'Delete';

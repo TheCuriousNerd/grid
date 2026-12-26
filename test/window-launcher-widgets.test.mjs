@@ -323,10 +323,10 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
 test('every listed window gets a circular launcher, and they ship on', (t) => {
     const h = harness(t);
 
-    assert.equal(WINDOW_LAUNCHERS.length, 14);
+    assert.equal(WINDOW_LAUNCHERS.length, 15);
     assert.deepEqual(
         WINDOW_LAUNCHERS.map((launcher) => launcher.label),
-        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser', 'Grid Editor', 'Broadcast',
+        ['Cyberdeck', 'Objects', 'Inventory', 'Trash', 'Network', 'Space Map', 'Web Browser', 'Grid Editor', 'Broadcast',
             'Help', 'Party', 'Friends', 'Console', 'Pointer Tools', 'Screen Share']
     );
 
