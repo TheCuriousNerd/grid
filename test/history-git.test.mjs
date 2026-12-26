@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
+
+import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
+import { PREFAB_HISTORY_FILE_PREFIX } from '../src/modules/core/inventory/PrefabHistory.js';
+import { isZipFile } from '../src/modules/core/spaces/HistoryGit.js';
+import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/spaces/LayerHistory.js';
+import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
+import worldV1 from './fixtures/history/world-v1.mjs';
+
+const hasGit = spawnSync('git', ['--version']).status === 0;
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const clone = (value) => structuredClone(value);
+
+async function realCrypto() {
+    const crypto = new CryptoManager();
+    crypto.keyPair = await globalThis.crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']
+    );
+    const raw = await globalThis.crypto.subtle.exportKey('raw', crypto.keyPair.publicKey);
+    crypto.publicKeyHex = Buffer.from(raw).toString('hex');
+    const signed = await crypto.sign('probe');
+    return { crypto, key: signed.signer };
+}
+
+async function createStore({ documents = new Map(), blobs = new Map(), identity, definitions = [], options } = {}) {
+    const { crypto, key } = identity || await realCrypto();
+    const writes = [];
+    const storage = {
+        async readFileResult(name) {
+            return { ok: true, content: documents.has(name) ? clone(documents.get(name)) : null };
+        },
+        async saveFile(name, content) {
+            writes.push(name);
+            documents.set(name, clone(content));
+            return { success: true };
+        },
+        async saveBlob(hash, blob) {
+            const bytes = Buffer.from(typeof blob === 'string' ? blob : await blob.arrayBuffer());
+            assert.equal(sha256(bytes), hash, 'only true bytes may be stored under a hash');
+            blobs.set(hash, bytes);
+            return true;
+        },
+        loadBlob: async (hash) => (blobs.has(hash) ? new Blob([blobs.get(hash)]) : null),
+        hasBlob: async (hash) => blobs.has(hash)
+    };
+    const modules = {
+        'core.storage': { api: storage },
+        'core.crypto': { api: crypto },
+        'core.users': { api: { getCurrentUser: () => ({ publicKey: key }) } },
+        'core.components': { api: { listDefinitions: () => definitions } }
+    };
+    const store = new LayerHistoryStore({ modules: { get: (id) => modules[id] || null } }, options);
+    await store.load();
+    return { store, documents, blobs, writes, key, identity: { crypto, key } };
+}
+
+let clock = 1766700000123;
+const cube = (id, data = {}) => ({
+    id: `${id}-0c1b1e2a-4000`, type: 'core:cube', data: { name: id, position: { x: 0.1 + 0.2, y: -0, z: 1e-7 }, ...data }
+});
+async function commit(harness, message, entities, extra = {}) {
+    return await harness.store.commit({
+        layerId: 0,
+        layerInfo: { name: 'Garden', spaceId: 'g' },
+        authorPublicKey: harness.key,
+        message,
+        committedAt: clock += 61234,
+        snapshot: {
+            components: [{ id: 'light', type: 'space:lighting', version: 2, properties: { sun: 0.3 } }],
+            entities
+        },
+        ...extra
+    });
+}
+
+function unpack(bytes) {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-git-'));
+    for (const [name, content] of Object.entries(unzipSync(bytes))) {
+        fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+        fs.writeFileSync(path.join(folder, name), content);
+    }
+    return { folder, repo: path.join(folder, fs.readdirSync(folder)[0]) };
+}
+
+function zipFolder(root, { withGit = true } = {}) {
+    const files = {};
+    const walk = (folder) => {
+        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+            const full = path.join(folder, entry.name);
+            if (entry.isDirectory()) {
+                if (withGit || entry.name !== '.git') walk(full);
+            } else files[`backup/${path.relative(root, full).split(path.sep).join('/')}`] = new Uint8Array(fs.readFileSync(full));
+        }
+    };
+    walk(root);
+    return zipSync(files);
+}
+
+const git = (cwd, ...args) => execFileSync('git', [
+    '-c', 'user.name=Pat Example', '-c', 'user.email=pat@example.invalid', '-c', 'commit.gpgsign=false',
+    '-c', 'protocol.file.allow=always', ...args
+], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+}).trim();
+
+const PNG = Buffer.concat([Buffer.from([0x89]), Buffer.from('PNG\r\n\x1a\n\r\nnot really a picture')]);
+
+// Two branches, a merge, a deletion, unusual text, an attached file, and one
+// file whose bytes are gone.
+async function sampleHistory() {
+    const harness = await createStore();
+    const picture = sha256(PNG);
+    harness.blobs.set(picture, PNG);
+    const lamp = cube('lamp', { future: { keep: [3, 1, 2] } });
+    const door = cube('door', { name: 'Tür “ünï” 🚪' });
+    const photo = cube('photo', { hash: picture });
+    const lost = cube('lost', { hash: 'f'.repeat(64) });
+    await commit(harness, 'First version', [lamp, door, photo, lost]);
+    await harness.store.createBranch(0, 'idea');
+    await commit(harness, '  Without the door\r\n\r\nand a longer note ', [lamp, photo, lost]);
+    const ours = harness.store.getLayerRefs(0).head;
+    await harness.store.setHead(0, { commit: harness.store.getLayerRefs(0).branches.idea, branch: 'idea' });
+    const theirs = await commit(harness, '', [cube('lamp', { color: '#00ff00' }), door, photo, lost]);
+    await harness.store.setHead(0, { commit: ours, branch: 'main' });
+    const tree = await harness.store.readTree((await harness.store.readCommit(theirs.hash)).tree);
+    const { [door.id]: gone, ...entities } = tree.entities;
+    await harness.store.commitMerge({
+        layerId: 0, ourHead: ours, theirHead: theirs.hash,
+        merged: { layerInfo: tree.layerInfo, components: tree.components, entities },
+        authorPublicKey: harness.key, message: 'Merged idea', committedAt: clock += 1000
+    });
+    return { ...harness, picture };
+}
+
+test('an exported history is a clean repository Git accepts, and it reads back identically', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const refs = harness.store.getLayerRefs(0);
+    const { bytes, summary } = await harness.store.exportRepository(0, { label: 'My Garden' });
+    assert.deepEqual(
+        [summary.versions, summary.branches, summary.objects, summary.deletedObjects, summary.assets],
+        [4, ['main', 'idea'], 3, 1, 1]
+    );
+    assert.deepEqual(summary.missingAssets, ['f'.repeat(64)], 'a file with no bytes is reported');
+
+    const { folder, repo } = unpack(bytes);
+    try {
+        assert.equal(path.basename(repo), 'My-Garden');
+        assert.equal(git(repo, 'fsck', '--strict', '--full'), '');
+        assert.equal(git(repo, 'status', '--porcelain'), '', 'a fresh copy has no pending changes');
+        assert.equal(git(repo, 'branch', '--show-current'), 'main');
+        assert.equal(git(repo, 'log', '-1', '--format=%P').split(' ').length, 2, 'the merge kept both sides');
+        assert.ok(fs.readFileSync(path.join(repo, `assets/${harness.picture}.png`)).equals(PNG));
+
+        // Through a real clone, which repacks with deltas.
+        const copy = path.join(folder, 'copy');
+        git(folder, 'clone', '-q', '--no-local', repo, copy);
+        git(copy, 'gc', '-q', '--aggressive', '--prune=now');
+        const fresh = await createStore();
+        const result = await fresh.store.importRepository(zipFolder(copy));
+        assert.deepEqual([result.edited, result.unsigned, result.skipped.length], [0, 0, 0]);
+        assert.equal(result.head, refs.head);
+        assert.deepEqual(
+            Object.fromEntries(result.branches.map(({ branch, hash }) => [branch, hash])), refs.branches
+        );
+        const mine = await harness.store.materialize(refs.head);
+        assert.deepEqual((await fresh.store.materialize(refs.head)).snapshot, mine.snapshot);
+        assert.equal((await fresh.store.readCommit(refs.branches.idea)).message, '');
+        assert.ok(fresh.blobs.get(harness.picture).equals(PNG));
+        assert.deepEqual(result.missingAssets, ['f'.repeat(64)]);
+        for (const hash of result.commits) assert.ok(fresh.store.retainedHashes().has(hash));
+        assert.ok(fresh.store.retainedHashes().has(harness.picture));
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+});
+
+test('a later export continues the earlier one', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const first = unpack((await harness.store.exportRepository(0)).bytes);
+    await commit(harness, 'One more', [cube('lamp')]);
+    const second = unpack((await harness.store.exportRepository(0)).bytes);
+    try {
+        const tip = git(first.repo, 'rev-parse', 'main');
+        git(second.repo, 'merge-base', '--is-ancestor', tip, 'main');
+        git(first.repo, 'pull', '-q', '--ff-only', second.repo, 'main');
+        assert.equal(git(first.repo, 'rev-parse', 'main'), git(second.repo, 'rev-parse', 'main'));
+    } finally {
+        fs.rmSync(first.folder, { recursive: true });
+        fs.rmSync(second.folder, { recursive: true });
+    }
+});
+
+test('versions edited or merged in Git arrive as new, unsigned versions', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const original = harness.store.getLayerRefs(0).head;
+    const { folder, repo } = unpack((await harness.store.exportRepository(0)).bytes);
+    try {
+        const file = (name) => git(repo, 'ls-files', 'objects').split('\n').find((entry) => entry.includes(name));
+        const edit = (name, change) => {
+            const full = path.join(repo, file(name));
+            const value = JSON.parse(fs.readFileSync(full, 'utf8'));
+            change(value);
+            fs.writeFileSync(full, `${JSON.stringify(value, null, 2)}\n`);
+            git(repo, 'commit', '-qam', `Edit ${name}`);
+        };
+        git(repo, 'checkout', '-qb', 'other');
+        edit('lamp', (value) => { value.data.color = '#0000ff'; });
+        git(repo, 'checkout', '-q', 'main');
+        edit('photo', (value) => { value.data.name = 'Picture'; });
+        git(repo, 'merge', '-q', 'other', '-m', 'Combine');
+        // A broken step that was put right afterwards.
+        fs.writeFileSync(path.join(repo, file('lamp')), '<<<<<<< oops');
+        git(repo, 'commit', '-qam', 'Broken');
+        git(repo, 'revert', '--no-edit', 'HEAD');
+
+        const result = await harness.store.importRepository(zipFolder(repo));
+        assert.equal(result.skipped.length, 1);
+        assert.equal(result.edited, 4);
+        const { snapshot, commit: tip } = await harness.store.materialize(result.head);
+        const named = Object.fromEntries(snapshot.entities.map((entity) => [entity.id.split('-')[0], entity.data]));
+        assert.equal(named.lamp.color, '#0000ff');
+        assert.equal(named.photo.name, 'Picture');
+        assert.equal((tip ?? await harness.store.readCommit(result.head)).authorPublicKey, null);
+        assert.equal((await harness.store.readCommit(result.head)).source.author, 'Pat Example');
+        assert.equal(harness.store.getCommitSignature(result.head) ?? null, null);
+        assert.equal(await harness.store.findMergeBase(original, result.head), original,
+            'edits continue from the version they were made on');
+
+        // GitHub's "Download ZIP" has the files and no history.
+        const latest = await (await createStore()).store.importRepository(zipFolder(repo, { withGit: false }));
+        assert.equal(latest.historyIncluded, false);
+        assert.equal(latest.commits.length, 1);
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+});
+
+test('a forged signature or a changed file is never presented as the original', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const { folder, repo } = unpack((await harness.store.exportRepository(0)).bytes);
+    try {
+        const message = git(repo, 'log', '-1', '--format=%B').replace(/Grid-Signature: ..../, 'Grid-Signature: 0000');
+        git(repo, 'commit', '-q', '--amend', '--cleanup=verbatim', '-m', message);
+        const asset = path.join(repo, `assets/${harness.picture}.png`);
+        fs.writeFileSync(asset, 'swapped');
+        git(repo, 'commit', '-qam', 'Swap the picture');
+        const fresh = await createStore();
+        const result = await fresh.store.importRepository(zipFolder(repo));
+        assert.equal(fresh.store.getCommitSignature(harness.store.getLayerRefs(0).head) ?? null, null);
+        assert.ok(result.unsigned >= 1);
+        assert.ok(result.missingAssets.includes(harness.picture));
+        assert.ok(!fresh.blobs.has(harness.picture));
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+});
+
+test('Prefab history makes the same round trip and is kept apart from worlds', async () => {
+    const options = { filePrefix: PREFAB_HISTORY_FILE_PREFIX, keyKind: 'id' };
+    const harness = await createStore({ options });
+    const record = (revision) => ({ id: 'prefab-1', type: 'prefab:definition', data: { name: 'Chair', revision } });
+    for (const revision of [1, 2]) {
+        await harness.store.commit({
+            layerId: 'prefab-1', layerInfo: { name: 'Chair' }, authorPublicKey: harness.key, worldRevision: revision,
+            committedAt: clock += 1000, snapshot: { components: [], entities: [record(revision)] }
+        });
+    }
+    const { bytes } = await harness.store.exportRepository('prefab-1', { label: 'Chair' });
+    assert.ok(Object.keys(unzipSync(bytes)).includes('Chair/prefab.json'));
+    const fresh = await createStore({ options });
+    const result = await fresh.store.importRepository(bytes);
+    assert.deepEqual([result.head, result.unsigned], [harness.store.getLayerRefs('prefab-1').head, 0]);
+    assert.equal((await fresh.store.readCommit(result.head)).kind, 'prefab');
+    await assert.rejects((await createStore()).store.importRepository(bytes), /Import it from the Inventory/);
+});
+
+test('files that are not a Grid backup are refused without storing anything', async () => {
+    const harness = await createStore();
+    for (const files of [{ 'a.txt': new Uint8Array(3) }, { 'x/grid.json': new TextEncoder().encode('{"format":"other"}') }]) {
+        await assert.rejects(harness.store.importRepository(zipSync(files)), /Grid backup/);
+    }
+    await assert.rejects(harness.store.importRepository(new Uint8Array(50)), /not a zip/);
+    assert.equal(harness.blobs.size, 0);
+    assert.equal(await isZipFile(new Blob([zipSync({ a: new Uint8Array(1) })])), true);
+    assert.equal(await isZipFile(new Blob(['{"manifest":1}'])), false);
+});
+
+// --- the stored format -----------------------------------------------------
+
+test('a long object list is split, stays independent of edit order, and reads back whole', async () => {
+    const entities = {};
+    for (let index = 0; index < 1000; index++) entities[`object-${index}`] = sha256(String(index));
+    const tree = { version: 1, layerInfo: null, components: [], entities };
+    const { root, groups } = await encodeTree(tree);
+    assert.ok(groups.length > 8 && groups.length < 200);
+    const parts = new Map(groups.map((group) => [group.hash, group.value]));
+    assert.deepEqual((await expandTree(root.value, async (hash) => parts.get(hash))).tree, tree);
+    const reversed = Object.fromEntries(Object.entries(entities).reverse());
+    assert.equal((await encodeTree({ ...tree, entities: reversed })).root.hash, root.hash);
+    const edited = await encodeTree({ ...tree, entities: { ...entities, 'object-5': sha256('new') } });
+    assert.equal(edited.groups.filter(({ hash }) => !parts.has(hash)).length, 1, 'one edit rewrites one group');
+    parts.delete(groups[0].hash);
+    assert.equal((await expandTree(root.value, async (hash) => parts.get(hash))).tree, null,
+        'a missing group is never read as an absence of objects');
+});
+
+test('each commit writes a bounded index, and every reachable hash stays listed', async () => {
+    const harness = await createStore();
+    const entities = Array.from({ length: 40 }, (_, index) => cube(`c${index}`));
+    for (let index = 0; index < 300; index++) {
+        entities[index % 40] = cube(`c${index % 40}`, { step: index });
+        await commit(harness, `v${index}`, entities);
+    }
+    const index = harness.documents.get(harness.store.filename());
+    assert.ok(JSON.stringify(index).length < 1000, 'the index itself does not grow with history');
+    assert.ok(index.segments.length < 20);
+    const listed = new Set([...harness.documents.values()].flatMap((document) => (document.retain || []).map(({ hash }) => hash)));
+    assert.deepEqual([...harness.store.retainedHashes()].filter((hash) => !listed.has(hash)), []);
+
+    const reopened = await createStore(harness);
+    assert.deepEqual(reopened.store.retainedHashes(), harness.store.retainedHashes());
+    const head = reopened.store.getLayerRefs(0).head;
+    assert.ok(reopened.store.getCommitSignature(head));
+    assert.ok(await reopened.store.verifyCommitSignature(head, reopened.store.getCommitSignature(head), harness.key));
+    await reopened.store.dropLayer(0);
+    const left = [...harness.documents.values()].flatMap((document) => document.retain || []);
+    assert.deepEqual(left, [], 'dropped history leaves nothing listed');
+});
+
+test('an unreadable index segment stops writing instead of losing what it lists', async () => {
+    const harness = await createStore();
+    await commit(harness, 'one', [cube('a')]);
+    harness.documents.delete(harness.store.index.segmentFilename(0));
+    const reopened = await createStore(harness);
+    assert.equal(reopened.store.unreadable, true);
+    await assert.rejects(commit(reopened, 'two', [cube('b')]), /could not be read/);
+});
+
+test('an index from a newer Grid can be viewed but is never written over', async () => {
+    const harness = await createStore();
+    const first = await commit(harness, 'one', [cube('a')]);
+    const name = harness.store.filename();
+    harness.documents.set(name, { ...harness.documents.get(name), version: 2, needs: ['folders'], folders: { a: 1 } });
+    const before = clone(harness.documents.get(name));
+    const reopened = await createStore(harness);
+    assert.deepEqual(reopened.store.newerFormat, ['index 2', 'folders']);
+    assert.equal((await reopened.store.listCommits(0))[0].message, 'one');
+    assert.equal((await reopened.store.materialize(first.hash)).snapshot.entities.length, 1);
+    await assert.rejects(commit(reopened, 'two', [cube('b')]), /newer version of Grid/);
+    await assert.rejects(reopened.store.createBranch(0, 'x'), /newer version of Grid/);
+    assert.deepEqual(harness.documents.get(name), before);
+});
+
+test('unknown optional fields in the index survive being written by this build', async () => {
+    const harness = await createStore();
+    await commit(harness, 'one', [cube('a')]);
+    const name = harness.store.filename();
+    const document = harness.documents.get(name);
+    document.theme = 'later';
+    document.layers[0].pinned = true;
+    const reopened = await createStore(harness);
+    await commit(reopened, 'two', [cube('b')]);
+    assert.equal(harness.documents.get(name).theme, 'later');
+    assert.equal(harness.documents.get(name).layers[0].pinned, true);
+});
+
+test('versions this build cannot fully read say so, and newer components stay view only', async () => {
+    const harness = await createStore({ definitions: [{ type: 'grid:timer', version: 2 }] });
+    const timer = (version) => cube('t', { components: [{ id: 'c', type: 'grid:timer', version }] });
+    const old = await commit(harness, 'fine', [timer(2)]);
+    const newer = await commit(harness, 'newer timer', [timer(3), cube('plain')]);
+    assert.equal((await harness.store.inspectAccess(old.hash)).level, 'full');
+    assert.deepEqual(await harness.store.inspectAccess(newer.hash),
+        { level: 'view', missing: ['grid:timer'], objects: [timer(3).id] });
+
+    const put = async (value) => {
+        const { hash, text } = await encodeHistoryObject(value);
+        harness.blobs.set(hash, Buffer.from(text));
+        return hash;
+    };
+    const { hash: ignored, ...base } = await harness.store.readCommit(newer.hash);
+    const tree = await put({ version: 1, needs: ['regions'], regions: [] });
+    const later = await put({ ...base, tree, parents: [newer.hash], message: 'From the future' });
+    await harness.store.setHead(0, { commit: later, branch: 'main' });
+    const [top] = await harness.store.listCommits(0);
+    assert.deepEqual([top.message, top.access, top.missing], ['From the future', 'timeline', ['regions']]);
+    assert.equal((await harness.store.inspectAccess(later)).level, 'timeline');
+    assert.equal(await harness.store.materialize(later), null, 'never an empty world');
+    assert.ok(harness.store.retainedHashes().has(newer.hash));
+    await assert.rejects(harness.store.exportRepository(0), /needs a newer Grid/);
+});
+
+test('checkpoints sit beside the versions, are thinned, and are kept on request', async () => {
+    const harness = await createStore();
+    const first = await commit(harness, 'one', [cube('a')]);
+    assert.equal((await commit(harness, 'same', [cube('a')], { checkpoint: true })).committed, false);
+    const kept = await commit(harness, 'keep me', [cube('a', { n: -1 })], { checkpoint: true });
+    await harness.store.keepCheckpoint(0, kept.hash);
+    for (let n = 0; n < 35; n++) await commit(harness, `auto ${n}`, [cube('a', { n })], { checkpoint: true });
+    const refs = harness.store.getLayerRefs(0);
+    assert.equal(refs.head, first.hash, 'a checkpoint moves nothing');
+    assert.ok(refs.checkpoints.length <= 31);
+    assert.ok(refs.checkpoints.some(({ commit: hash, automatic }) => hash === kept.hash && !automatic));
+    assert.ok(harness.store.retainedHashes().has(kept.hash));
+    assert.equal((await harness.store.listCommits(0)).length, 1);
+    assert.equal((await harness.store.listCheckpoints(0))[0].message, 'auto 34');
+});
+
+// --- samples ----------------------------------------------------------------
+// Files as each released format wrote them. Never regenerate one: if it stops
+// opening, or its Git commit changes, people's existing backups break.
+
+test('the version 1 sample still opens, verifies, and gives the same Git commit', async () => {
+    const sample = structuredClone(worldV1);
+    const harness = await createStore({
+        documents: new Map(Object.entries(sample.documents)),
+        identity: { crypto: new CryptoManager(), key: sample.author },
+        blobs: new Map(Object.entries(sample.blobs).map(([hash, text]) => [hash, Buffer.from(text, 'base64')]))
+    });
+    assert.equal(harness.store.unreadable, false);
+    const { head } = harness.store.getLayerRefs(0);
+    const signature = harness.store.getCommitSignature(head);
+    assert.ok(await harness.store.verifyCommitSignature(head, signature, sample.author));
+    const { snapshot } = await harness.store.materialize(head);
+    assert.equal(snapshot.entities.length, sample.objects);
+    assert.deepEqual([...await harness.store._collectReachable()].sort(), [...harness.store.retainedHashes()].sort());
+    const files = unzipSync((await harness.store.exportRepository(0, { label: 'sample' })).bytes);
+    assert.equal(new TextDecoder().decode(files['sample/.git/refs/heads/main']).trim(), sample.gitCommit);
+});

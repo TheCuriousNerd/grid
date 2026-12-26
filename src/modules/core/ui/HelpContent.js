@@ -886,6 +886,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Spaces & Layers',
         blurb: 'Navigate layers, save worlds, and configure space-wide components.',
         keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
+            'history', 'version', 'backup', 'back up', 'git', 'github', 'checkpoint', 'branch',
             'snapshot', 'load', 'restore', 'access', 'permission', 'private', 'public', 'friends',
             'viewer', 'editor', 'admin', 'lighting', 'skybox', 'ambient audio', 'space component',
             'grid', 'floor', 'background', 'timer', 'state machine'],
@@ -918,6 +919,18 @@ const BUILT_IN_HELP_PAGES = [
             as the starting point for the active layer. Preview images are embedded in exported save files and
             automatically cropped and compressed to a small fixed budget.</p>
             <h3>Visiting</h3>
+            <h3>Version history and backups</h3>
+            <p>Open <strong>Space Map → Layers → History</strong> to record versions of a layer, see what
+            changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save a world or
+            replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
+            <p><strong>Branches &amp; sharing → Back up…</strong> saves the layer with all its versions as a zipped
+            Git repository. Unzip it and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub.
+            It includes objects you have since deleted, so use a private repository unless you mean to share
+            them. To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
+            Prefabs have <strong>Back Up…</strong> in their right-click menu, and
+            <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab.</p>
+            <p>Versions made with a newer Grid are listed with a warning. If only some parts are newer, you can
+            still open the version as a new layer.</p>
             <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,
             revokes your rule, removes you as a friend, or blocks you while you are visiting, you return to
             the Plaza immediately.</p>
