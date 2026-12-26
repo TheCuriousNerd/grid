@@ -8670,3 +8670,36 @@ test('UI Reset All covers every preference the page shows', async (t) => {
     assert.deepEqual(harness.writes.map(({ key }) => key).sort(), shown.sort());
     pane._dispose();
 });
+
+
+test('A reopened avatar limits pane keeps what the closing one is still saving', async (t) => {
+    const harness = settingsHarness(t);
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    const field = (pane, name) => pane.querySelectorAll('input').find((input) => input.getAttribute('aria-label') === name);
+    const first = createAvatarLimitSettings(harness.grid);
+    await first._ready;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    const size = field(first, 'Other people’s avatars: File size (MiB)');
+    size.value = '20';
+    size.dispatch('input');
+    first._dispose();
+    await flush();
+
+    const second = createAvatarLimitSettings(harness.grid);
+    await second._ready;
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '32', 'opened before the save landed');
+    const edge = field(second, 'Other people’s avatars: Maximum texture edge (px)');
+    edge.value = '1024';
+    edge.dispatch('input');
+    edge.dispatch('change');
+    storage.setUserSetting = save;
+    finish();
+    await flush();
+    const { remote } = (await storage.getUserSettings())[AVATAR_LIMITS_SETTING];
+    assert.equal(remote.bytes, 20 * 1024 * 1024);
+    assert.equal(remote.textureDimension, 1024);
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '20', 'and the open pane catches up');
+    second._dispose();
+});
