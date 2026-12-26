@@ -11,7 +11,7 @@ import * as THREE from 'three';
 
 export const CUSTOM_SHADER_BLOCKED_MESSAGE =
     'This shader asset is blocked by your local settings. Enable Custom shaders in '
-    + 'Cyberdeck (C) > Settings > General > Visual Effects to run this authored GLSL.';
+    + 'Cyberdeck (C) > Settings > Graphics > Visual Effects to run this authored GLSL.';
 
 /** A shader asset only needs consent once it actually carries authored GLSL. */
 export function assetHasAuthoredSource(asset) {
