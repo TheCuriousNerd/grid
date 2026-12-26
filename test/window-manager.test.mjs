@@ -4097,6 +4097,21 @@ test('Graphics preview budgets save when each field is left', async (t) => {
     h.view._dispose();
 });
 
+test('An edit made while preview defaults are being restored is kept', async (t) => {
+    const h = policyPaneHarness(t, createGraphicsResourcePane, { ...PREVIEW_POLICY, imagePreviewMaxDimension: 4096 });
+    await h.settle();
+    const [modelLimit, , , imageDimension] = h.all('file-data-input');
+    h.type(modelLimit, '77');
+    h.all('file-data-btn')[0].dispatch('click');
+    h.type(imageDimension, '512');
+    await h.settle();
+    assert.equal(modelLimit.value, '50', 'what was typed before the request is replaced');
+    assert.equal(imageDimension.value, '512');
+    h.view._dispose();
+    await h.settle();
+    assert.equal(h.policy().imagePreviewMaxDimension, 512, 'and leaving the tab still saves it');
+});
+
 test('Leaving the Graphics tab saves a value still being typed', async (t) => {
     const h = policyPaneHarness(t, createGraphicsResourcePane, PREVIEW_POLICY);
     await h.settle();

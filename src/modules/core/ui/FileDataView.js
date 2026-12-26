@@ -390,17 +390,24 @@ function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Sa
         busy: () => edited.size > 0 || pending > 0,
         idle: () => tail,
         /** Store several values at once, replacing anything being typed. */
-        write: (patch) => enqueue(async () => {
-            const api = policyApi();
-            const current = await api.getDownloadCachePolicy() || {};
-            await api.setDownloadCachePolicy({ ...current, ...patch }, { enforceCap: false });
-            for (const field of fields) {
-                if (!(field.key in patch)) continue;
-                edited.delete(field);
-                field.show(patch[field.key]);
-            }
-            say(savedMessage);
-        }),
+        write: (patch) => {
+            const replaced = fields.filter((field) => field.key in patch);
+            // Only what was typed before the request is replaced. An edit made
+            // while this write is still running is newer and stays.
+            for (const field of replaced) edited.delete(field);
+            return enqueue(async () => {
+                try {
+                    const api = policyApi();
+                    const current = await api.getDownloadCachePolicy() || {};
+                    await api.setDownloadCachePolicy({ ...current, ...patch }, { enforceCap: false });
+                    for (const field of replaced) show(field, patch[field.key]);
+                    say(savedMessage);
+                } catch (error) {
+                    for (const field of replaced) await restoreSaved(field);
+                    throw error;
+                }
+            });
+        },
         dispose: () => {
             if (disposed) return;
             disposed = true;
