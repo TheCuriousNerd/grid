@@ -274,6 +274,10 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             return () => ipcRenderer.removeListener('grid:window-preferences-changed', handler);
         }
     }),
+    folders: Object.freeze({
+        status: () => ipcRenderer.invoke('grid:folder-access', { action: 'status' }),
+        setAsk: ask => ipcRenderer.invoke('grid:folder-access', { action: 'set-ask', ask })
+    }),
     broadcastOutput: (options = {}) => ipcRenderer.invoke('grid:broadcast-output', options),
     sandboxProcess: Object.freeze({
         start: moduleId => ipcRenderer.invoke('grid:sandbox-process-start', { moduleId }),

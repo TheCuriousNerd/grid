@@ -44,6 +44,7 @@ const BUILT_IN = [
     [general, 'Object Deletion', 'Confirm deleting multiple objects', 'ask before delete warning group'],
     [general, 'Startup Space', 'Start in the Plaza', 'home launch default world'],
     [ui, 'Desktop window', 'Hide menu bar', 'file edit view windows'],
+    [ui, 'Grid Editor', 'Ask before opening folders', 'workspace permission reconnect files editor'],
     [ui, 'Buttons', 'Folder button groups on desktop', 'launcher circles'],
     [ui, 'Buttons', 'Auto-hide buttons', 'launcher circles edge'],
     [ui, 'Windows', 'Edge-to-edge maximized windows', 'full screen gap'],
@@ -116,6 +117,7 @@ export function listSettings(grid) {
     const desktop = globalThis.window?.gridDesktop;
     const entries = BUILT_IN
         .filter(([place, , label]) => (label !== 'Hide menu bar' || desktop?.windows?.canHideMenuBar)
+            && (label !== 'Ask before opening folders' || desktop?.folders)
             && (place !== permissions || desktop?.systemPermissions)
             && (!['Local discovery', 'Automatic update checks'].includes(label) || !isStandaloneRuntime())
             && (label !== 'Automatic update checks'

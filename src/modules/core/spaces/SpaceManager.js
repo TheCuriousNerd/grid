@@ -2,6 +2,7 @@
 import { normalizeAvatarRoleLevels } from '../../../../shared/avatar-role-levels.js';
 import { TransformPreview, normalizeTransformPreview } from './TransformPreview.js';
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import { restoredName } from '../storage/restoredName.js';
 import { normalizeStrokeData } from '../entities/default/StrokeEntity.js';
 import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
 import {
@@ -1916,17 +1917,113 @@ export class SpaceManager {
             const index = this.worldSaves.findIndex((save) => save.id === saveId);
             if (index < 0) return false;
 
-            const [removed] = this.worldSaves.splice(index, 1);
+            // Every change to the saves waits for this queue, so what is
+            // copied into Trash is exactly what is removed.
+            const remove = async () => {
+                const [removed] = this.worldSaves.splice(index, 1);
+                try {
+                    await this._persistWorldSaves();
+                } catch (e) {
+                    this.worldSaves.splice(index, 0, removed);
+                    throw e;
+                }
+                return true;
+            };
+            const save = this.worldSaves[index];
+            const trash = this.grid.modules.get('core.storage')?.api?.trash;
+            const deleted = trash
+                ? await trash.discard({
+                    module: 'core.spaces',
+                    kind: 'world-save',
+                    name: save.name,
+                    from: 'World Library',
+                    icon: 'grid:save',
+                    payload: { save }
+                }, remove)
+                : await remove();
+            if (deleted) this.grid.modules.emit('world-save:deleted', { id: saveId });
+            return deleted;
+        });
+    }
+
+    // Trash hands back what this module put there.
+    async restoreTrashItem(item, payload) {
+        if (item.kind === 'world-save') return await this._restoreTrashedSave(payload?.save);
+        if (item.kind === 'layer') return await this._restoreTrashedLayer(payload);
+        return null;
+    }
+
+    _restoreTrashedSave(stored) {
+        if (!this._acceptingWorldSaveOperations || !this._isStoredWorldSave(stored)) {
+            return Promise.resolve(null);
+        }
+        return this._queueWorldSaveMutation(async () => {
+            const save = this._cloneJSON(stored);
+            if (this.worldSaves.some((entry) => entry.id === save.id)) save.id = crypto.randomUUID();
+            const named = (name) => this.worldSaves.some((entry) => entry.name === name);
+            if (named(save.name)) save.name = restoredName(save.name, named);
+            this.worldSaves.push(save);
             try {
                 await this._persistWorldSaves();
-            } catch (e) {
-                this.worldSaves.splice(index, 0, removed);
-                throw e;
+            } catch (error) {
+                this.worldSaves = this.worldSaves.filter((entry) => entry !== save);
+                throw error;
             }
-
-            this.grid.modules.emit('world-save:deleted', { id: saveId });
-            return true;
+            this.grid.modules.emit('world-save:created', { id: save.id });
+            return { message: `Restored “${save.name}” to the World Library` };
         });
+    }
+
+    // A layer's number is part of its objects' identity, so a deleted layer
+    // keeps its number for as long as it could still come back.
+    _trashedLayerIds() {
+        return new Set((this.grid.modules.get('core.storage')?.api?.trash?.list?.() || [])
+            .filter((item) => item.module === 'core.spaces' && item.kind === 'layer')
+            .map((item) => item.ref));
+    }
+
+    async _restoreTrashedLayer({ layer, permissions: access } = {}) {
+        if (!layer?.layerInfo || !Array.isArray(layer.entities)) return null;
+        const owner = layer.layerInfo.owner || null;
+        const user = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        if (owner && owner !== user) return null;
+
+        let layerId = Number(layer.layerInfo.id);
+        let record = this._cloneJSON(layer);
+        const taken = (id) => this.layers.has(id) || this.layerInfo.has(id);
+        const original = Number.isSafeInteger(layerId) && layerId >= 0 && !taken(layerId);
+        if (!original) {
+            const reserved = this._trashedLayerIds();
+            for (layerId = 0; taken(layerId) || reserved.has(layerId);) layerId++;
+            record = this._remapWorldSnapshotIds(record);
+        }
+        record.layerInfo = { ...record.layerInfo, id: layerId };
+        const named = (name) => [...this.layerInfo.values()].some((info) => info.name === name);
+        if (named(record.layerInfo.name)) record.layerInfo.name = restoredName(record.layerInfo.name, named);
+
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        if (access) permissions?.setLayerPermissions?.(layerId, access);
+        this.persistedState = {
+            version: 1,
+            savedAt: Date.now(),
+            activeLayer: this.activeLayer,
+            ...this.persistedState,
+            layers: { ...this.persistedState?.layers, [layerId]: record }
+        };
+        this.layerInfo.set(layerId, record.layerInfo);
+        this._reconcileLayerOrder();
+        this._markPersistedStateMutation();
+        try {
+            await this._persistState();
+        } catch (error) {
+            this.layerInfo.delete(layerId);
+            delete this.persistedState.layers[layerId];
+            this._reconcileLayerOrder();
+            this._markPersistedStateMutation();
+            throw error;
+        }
+        this.grid.modules.emit('layer:created', { layerId, name: record.layerInfo.name, owner });
+        return { message: `Restored the layer “${record.layerInfo.name}”` };
     }
 
     restoreWorldSave(saveId) {
@@ -2019,7 +2116,8 @@ export class SpaceManager {
         // Find next available layer ID. layerInfo also counts: a layer can
         // exist (metadata, persisted snapshot) without being loaded.
         let layerId = 0;
-        while (this.layers.has(layerId) || this.layerInfo.has(layerId)) {
+        const reserved = this._trashedLayerIds();
+        while (this.layers.has(layerId) || this.layerInfo.has(layerId) || reserved.has(layerId)) {
             layerId++;
         }
 
@@ -2109,16 +2207,76 @@ export class SpaceManager {
             return false;
         }
 
-        this.backgroundLoadedLayers.delete(layerId);
-        this.overlayLayers.delete(layerId);
-        this._sessionBackgroundLayers.delete(layerId);
-        await this.unloadLayer(layerId, { clearPersisted: true });
-        this.layerInfo.delete(layerId);
-        this.layerOrder = this.layerOrder.filter((id) => id !== layerId);
+        const remove = async () => {
+            this.backgroundLoadedLayers.delete(layerId);
+            this.overlayLayers.delete(layerId);
+            this._sessionBackgroundLayers.delete(layerId);
+            await this.unloadLayer(layerId, { clearPersisted: true });
+            this.layerInfo.delete(layerId);
+            this.layerOrder = this.layerOrder.filter((id) => id !== layerId);
+        };
+        const deleted = () => {
+            this.grid.modules.emit('layer:deleted', { layerId });
+            this._schedulePersist();
+            return true;
+        };
+        const trash = this.grid.modules.get('core.storage')?.api?.trash;
+        if (!trash || layerId < 0 || !this.layerInfo.has(layerId)) {
+            await remove();
+            return deleted();
+        }
 
-        this.grid.modules.emit('layer:deleted', { layerId });
-        this._schedulePersist();
-        return true;
+        // A layer still running in the background keeps changing, so stop it
+        // first: what is copied is then what is deleted.
+        const running = this.layerEntities.has(layerId);
+        const overlaid = this.overlayLayers.has(layerId);
+        if (running) {
+            this._stagePersistedLayerSnapshot(layerId);
+            this.backgroundLoadedLayers.delete(layerId);
+            this._sessionBackgroundLayers.delete(layerId);
+            await this.unloadLayer(layerId);
+        }
+        const layer = this._cloneJSON(this._snapshotLayer(layerId));
+        let gone = false;
+        const discarded = trash.discard({
+            module: 'core.spaces',
+            kind: 'layer',
+            name: layer.layerInfo?.name || `Layer ${layerId}`,
+            from: 'Layers',
+            ref: layerId,
+            icon: 'grid:layers',
+            payload: {
+                layer,
+                permissions: this._cloneJSON(permissions?.api?.getLayerPermissions?.(layerId) || null)
+            }
+        }, async () => {
+            if (layerId === this.activeLayer
+                || JSON.stringify(this._cloneJSON(this._snapshotLayer(layerId))) !== JSON.stringify(layer)) {
+                return false;
+            }
+            const info = this._cloneJSON(this.layerInfo.get(layerId));
+            const order = [...this.layerOrder];
+            await remove();
+            try {
+                await this._persistState();
+            } catch (error) {
+                this.layerInfo.set(layerId, info);
+                this.layerOrder = order;
+                if (this.persistedState?.layers) this.persistedState.layers[layerId] = layer;
+                this._reconcileLayerOrder();
+                this._schedulePersist();
+                throw error;
+            }
+            return deleted();
+        });
+        try {
+            return gone = await discarded;
+        } finally {
+            if (!gone && running && layerId !== this.activeLayer) {
+                if (overlaid) this.overlayLayers.add(layerId);
+                await this.loadLayerRuntime(layerId);
+            }
+        }
     }
 
     /**

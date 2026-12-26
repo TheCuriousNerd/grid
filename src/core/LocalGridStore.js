@@ -322,7 +322,11 @@ export class LocalGridStore {
             && await this.driver.get('blobs', hash) === undefined;
         await this.driver.put('blobs', hash, blob);
         await this._mergeBlobMeta(hash, blob.size, meta);
-        this._blobHandles.set(hash, blob);
+        // Keep the stored copy, never the caller's Blob: a File from a folder
+        // stops working once its original is deleted or changed.
+        const stored = await this.driver.get('blobs', hash);
+        if (!stored) throw new Error('The browser did not keep the file');
+        this._blobHandles.set(hash, stored);
         return created;
     }
 

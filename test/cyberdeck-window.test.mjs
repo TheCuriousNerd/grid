@@ -8927,3 +8927,23 @@ test('A reopened avatar limits pane keeps what the closing one is still saving',
     assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '20', 'and the open pane catches up');
     second._dispose();
 });
+
+
+test('Settings search lists desktop-only controls only where they exist', async (t) => {
+    const { listSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const harness = settingsHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const names = ['Hide menu bar', 'Ask before opening folders', 'Screen Recording'];
+    const found = () => names.filter((name) => listSettings(harness.grid).some(({ label }) => label === name));
+    globalThis.window = {};
+    assert.deepEqual(found(), []);
+    globalThis.window = { gridDesktop: {
+        windows: { canHideMenuBar: true, getMenuBarHidden: async () => false },
+        folders: { status: async () => ({ ask: true }) }, systemPermissions: {}
+    } };
+    assert.deepEqual(found(), names);
+});

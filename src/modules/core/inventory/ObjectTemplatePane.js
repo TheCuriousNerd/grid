@@ -659,8 +659,8 @@ export class ObjectTemplatePane {
 
     async _delete(template) {
         if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
-            title: 'Delete Prefab?', message: `Delete the Prefab “${template.name}”?`,
-            confirmLabel: 'Delete Prefab', signal: this._confirmationLifetime.signal
+            title: 'Delete Prefab?', message: `Move the Prefab “${template.name}” to Trash?`,
+            confirmLabel: 'Move to Trash', signal: this._confirmationLifetime.signal
         }) || this._confirmationLifetime.signal.aborted) return;
         try {
             await this.manager.remove(template.id);

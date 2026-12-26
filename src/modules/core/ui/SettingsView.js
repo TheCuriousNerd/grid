@@ -632,6 +632,36 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             }
             if (controller.signal.aborted) return;
         }
+        const folders = globalThis.window?.gridDesktop?.folders;
+        if (folders) {
+            const section = makeSection('Grid Editor');
+            const row = settingRow('Ask before opening folders',
+                'Ask once for each folder after Grid restarts. If you turn this off, installed modules could change files in folders you have opened without you being asked.');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.className = 'cyb-settings-toggle';
+            box.setAttribute('aria-label', 'Ask before opening folders');
+            box.checked = box.disabled = true;
+            row.append(box);
+            section.appendChild(row);
+            // Turning it off is confirmed by the desktop app itself, so the
+            // answer that comes back is what counts, not the click.
+            const apply = async (request) => {
+                box.disabled = true;
+                try {
+                    const state = await request;
+                    if (!controller.signal.aborted) box.checked = state.ask;
+                } catch {
+                    if (controller.signal.aborted) return;
+                    box.checked = true;
+                    notify?.('Could not read or save the folder setting');
+                }
+                box.disabled = false;
+            };
+            box.addEventListener('change', () => void apply(folders.setAsk(box.checked)));
+            await apply(folders.status());
+            if (controller.signal.aborted) return;
+        }
         const buttons = makeSection('Buttons');
         toggleRow(buttons, 'desktopFolderButtonGroups', 'Folder button groups on desktop',
             'Expand groups into a folder and a list containing every action. Mobile always uses this layout.',
