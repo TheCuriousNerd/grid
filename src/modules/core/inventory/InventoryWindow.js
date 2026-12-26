@@ -514,7 +514,7 @@ export class InventoryWindow {
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; color:#aaa; flex-wrap:wrap; }
             .ginv-crumb { cursor:pointer; padding:1px 5px; border-radius:4px; white-space:nowrap;
                 max-width:110px; overflow:hidden; text-overflow:ellipsis; }
-            .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover { background:rgba(99,102,241,0.3); color:#fff; }
+            .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover, .ginv-crumb.ginv-file-hover { background:rgba(99,102,241,0.3); color:#fff; }
             .ginv-count { margin-left:auto; color:#666; font-size:11px; white-space:nowrap; }
             .ginv-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
                 scrollbar-width:thin; scrollbar-color:#555 transparent; align-content:start;
@@ -536,7 +536,8 @@ export class InventoryWindow {
             .ginv-list.ginv-grid > .ginv-tile-slot > .ginv-tile { box-sizing:border-box;
                 flex:0 1 auto; min-width:72px; max-width:100%; }
             .ginv-list.ginv-rows > .ginv-tile-slot { display:contents; }
-            .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover {
+            .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover,
+            .ginv-list.ginv-file-hover, .ginv-local-list.ginv-file-hover {
                 outline:2px dashed #6366f1; outline-offset:-3px;
                 background:rgba(99,102,241,0.08); }
             .ginv-tile { display:flex; align-items:center; border-radius:6px; cursor:pointer;
@@ -546,7 +547,7 @@ export class InventoryWindow {
             .ginv-rows .ginv-tile { gap:8px; padding:4px 8px; }
             .ginv-tile:hover { background:rgba(99,102,241,0.15); }
             .ginv-tile.ginv-selected { background:rgba(99,102,241,0.28); border-color:#6366f1; }
-            .ginv-tile.ginv-drop-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
+            .ginv-tile.ginv-drop-hover, .ginv-tile.ginv-file-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
             .ginv-preview { display:flex; align-items:center; justify-content:center;
                 width:64px; height:46px; flex:0 0 auto; border-radius:5px;
                 background:rgba(15,23,42,0.5); overflow:hidden; }
@@ -2014,11 +2015,14 @@ export class InventoryWindow {
         };
     }
 
+    // A class of its own: the lists and tiles drop `ginv-drop-hover` on every
+    // dragleave, including the ones that bubble up as the pointer crosses
+    // their own contents, which left the highlight off over an empty folder.
     _setComputerDropHover(element) {
         if (this._computerDropHover === element) return;
-        this._computerDropHover?.classList?.remove('ginv-drop-hover');
+        this._computerDropHover?.classList?.remove('ginv-file-hover');
         this._computerDropHover = element;
-        element?.classList?.add('ginv-drop-hover');
+        element?.classList?.add('ginv-file-hover');
     }
 
     async _pickComputerFiles(root) {

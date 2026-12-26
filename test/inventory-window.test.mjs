@@ -1978,3 +1978,15 @@ test('VRM file menus import through the live Cyberdeck API and leave other file 
     h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, { ...local, available: false });
     assert.equal(h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').disabled, true);
 });
+
+test('the computer-file highlight survives crossing the list contents', (t) => {
+    const harness = createHarness(t);
+    const list = harness.root._invList;
+    harness.window._setComputerDropHover(list);
+    // Leaving the empty message bubbles a dragleave through the list, which
+    // clears the highlight that Grid's own item drags use.
+    list.dispatch('dragleave');
+    assert.equal(list.classList.contains('ginv-file-hover'), true);
+    harness.window._setComputerDropHover(null);
+    assert.equal(list.classList.contains('ginv-file-hover'), false);
+});
