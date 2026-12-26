@@ -38,6 +38,7 @@ import { listSceneObjects, sceneObjectLabel, listComponentHosts, referenceHostVa
 import { describeSourceModelType, is3DModelType } from '../files/FileTypeSupport.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
+import { enableNumberScrub } from './NumberScrub.js';
 
 const ACTION_TYPES = [
     ['wait', 'Wait'],
@@ -492,6 +493,20 @@ export function formatMediaTime(value, { unknown = '--:--' } = {}) {
  * cross that boundary; optional runtime controls receive cloned, transient
  * inspector state (for example playback time) that is never persisted.
  */
+function numberReader(control, schema, type) {
+    return (final) => {
+        if (control.value === '') return undefined;
+        const raw = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
+        if (!Number.isFinite(raw)) return undefined;
+        let bounded = raw;
+        if (Number.isFinite(schema.min)) bounded = Math.max(schema.min, bounded);
+        if (Number.isFinite(schema.max)) bounded = Math.min(schema.max, bounded);
+        // "1" on the way to "12" may be below the minimum: preview only values
+        // that are already allowed, and settle on the nearest one at the end.
+        return final || bounded === raw ? bounded : undefined;
+    };
+}
+
 export class ComponentEditor {
     constructor(grid, {
         target,
@@ -537,6 +552,7 @@ export class ComponentEditor {
         this._statusTimer = null;
         this._draggedComponentId = null;
         this._liveEdits = new Map();
+        this._savingEdit = null;
         this._suppressComponentRender = 0;
         this._deferredExternalRender = false;
         this._focusedComponentId = null;
@@ -883,28 +899,63 @@ export class ComponentEditor {
         // back once the new cards are in place. Without it a rebuild can drop
         // the reader at the top of a long component list mid-edit.
         const restoreScroll = captureScrollOffsets(this.root);
-        const restoreSearch = this._captureSearchFocus();
+        const restoreFocus = this._captureFocus();
         try {
             this._renderContent();
         } finally {
-            restoreSearch();
+            restoreFocus();
             restoreScroll();
         }
     }
 
-    /** Keep someone typing in the add field through an outside refresh. */
-    _captureSearchFocus() {
+    /**
+     * Keep the keyboard where it was through a rebuild. Without this, Tab
+     * commits one field and the rebuild drops focus before the next is typed.
+     */
+    _captureFocus() {
         const active = typeof document === 'undefined' ? null : document.activeElement;
-        if (!active?.classList?.contains?.('ce-quick-search') || !this.root?.contains?.(active)) {
-            return () => {};
-        }
+        if (!active || !this.root?.contains?.(active)) return () => {};
+        const isSearch = active.classList?.contains?.('ce-quick-search');
+        const key = active.closest?.('.ce-field')?.dataset?.propertyKey;
+        const componentId = active.closest?.('.ce-card')?.dataset?.componentId;
+        if (!isSearch && (!key || !componentId)) return () => {};
+        const controls = 'input, select, textarea';
+        const fieldOf = () => {
+            const card = [...(this.root?.querySelectorAll?.('.ce-card') || [])]
+                .find((candidate) => candidate.dataset.componentId === componentId);
+            return [...(card?.querySelectorAll?.('.ce-field') || [])]
+                .find((candidate) => candidate.dataset.propertyKey === key);
+        };
+        const find = () => isSearch
+            ? [this.root?.querySelector?.('.ce-quick-search')]
+            : [...(fieldOf()?.querySelectorAll?.(controls) || [])];
+        const index = find().indexOf(active);
         const { selectionStart, selectionEnd } = active;
         return () => {
-            const search = this.root?.querySelector?.('.ce-quick-search');
-            if (!search || search.disabled) return;
-            focusWithoutScrolling(search);
-            search.setSelectionRange?.(selectionStart, selectionEnd);
+            const control = find()[index];
+            if (!control || control.disabled) return;
+            focusWithoutScrolling(control);
+            // Number fields expose no caret position; Tab selects them whole.
+            if (typeof selectionStart === 'number') control.setSelectionRange?.(selectionStart, selectionEnd);
+            else if (control.type === 'number') control.select?.();
         };
+    }
+
+    /**
+     * Tab fires `change` on the old field before it focuses the next one. Let
+     * that finish, or the rebuild removes the field focus was heading for.
+     * In between, the browser reports the body as focused, so there is nothing
+     * to test for: always give it one turn.
+     */
+    async _focusSettled() {
+        if (typeof document === 'undefined' || !document.activeElement) return;
+        await new Promise((resolve) => setTimeout(resolve));
+    }
+
+    /** Rebuild now, or when the edit still in progress elsewhere commits. */
+    _renderAfterEdit() {
+        this._deferredExternalRender = this._liveEdits.size > 0;
+        if (!this._deferredExternalRender) this.render();
     }
 
     _renderContent() {
@@ -1750,6 +1801,30 @@ export class ComponentEditor {
         for (const leaf of unnamed) leaf.setAttribute('aria-labelledby', label.id);
     }
 
+    /**
+     * Preview a typed or dragged value as it changes and commit it once. Every
+     * preview belongs to one live edit, so the whole gesture is one undo step.
+     * `read(final)` returns undefined while the text is not a usable value.
+     */
+    _bindLiveControl(control, component, key, read) {
+        let latest;
+        const commit = () => {
+            const next = read(true) ?? latest;
+            latest = undefined;
+            if (next !== undefined) this._previewProperty(component, key, next, { final: true });
+        };
+        control.addEventListener('input', () => {
+            const next = read(false);
+            if (next === undefined) return;
+            latest = next;
+            this._previewProperty(component, key, next);
+        });
+        control.addEventListener('change', commit);
+        // Typing a value back to what it was fires no change event, but the
+        // live edit it opened still has to close.
+        control.addEventListener('blur', () => { if (latest !== undefined) commit(); });
+    }
+
     _buildField(component, definition, key, schema, components) {
         // A property row can contain several controls (for example a colour
         // picker plus alpha slider/number input). Making the whole row a
@@ -1760,6 +1835,7 @@ export class ComponentEditor {
         // each actual control own its interaction target.
         const field = document.createElement('div');
         field.className = 'ce-field';
+        field.dataset.propertyKey = key;
         field.setAttribute('role', 'group');
         const heading = document.createElement('span');
         heading.className = 'ce-field-heading';
@@ -1907,10 +1983,8 @@ export class ComponentEditor {
             if (schema.step !== undefined) control.step = String(schema.step);
             else if (type === 'integer') control.step = '1';
             control.disabled = this.readOnly;
-            control.addEventListener('change', () => {
-                const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
-                if (Number.isFinite(next)) this._setProperty(component, key, next);
-            });
+            this._bindLiveControl(control, component, key, numberReader(control, schema, type));
+            enableNumberScrub(control, { integer: type === 'integer' });
         } else if (type === 'enum') {
             control = document.createElement('select');
             control.className = 'ce-select';
@@ -1950,8 +2024,8 @@ export class ComponentEditor {
             });
         } else if (type === 'vector2' || type === 'vector3') {
             control = this._buildVectorControl(value, schema, type === 'vector3' ? 3 : 2, (nextValue) => {
-                this._setProperty(component, key, nextValue);
-            });
+                this._previewProperty(component, key, nextValue, { final: true });
+            }, (nextValue) => this._previewProperty(component, key, nextValue));
         } else if (type === 'curve') {
             control = this._buildCurveControl(value, schema, (nextValue) => {
                 this._previewProperty(component, key, nextValue, { final: true });
@@ -1999,7 +2073,13 @@ export class ComponentEditor {
             if (schema.maxLength) control.maxLength = schema.maxLength;
             control.disabled = this.readOnly;
             control.addEventListener('keydown', (event) => event.stopPropagation());
-            control.addEventListener('change', () => this._setProperty(component, key, control.value));
+            // Most text is a name, address, or source that means nothing until
+            // it is finished, so previewing each keystroke is opt-in.
+            if (schema.livePreview === true) {
+                this._bindLiveControl(control, component, key, () => control.value);
+            } else {
+                control.addEventListener('change', () => this._setProperty(component, key, control.value));
+            }
         }
         this._associateFieldLabel(label, control);
         field.appendChild(control);
@@ -2630,7 +2710,7 @@ export class ComponentEditor {
                 const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
                 if (Number.isFinite(next)) emit(next);
             });
-            return control;
+            return enableNumberScrub(control, { integer: type === 'integer' });
         }
         if (type === 'vector2' || type === 'vector3') {
             const control = this._buildVectorControl(
@@ -3377,8 +3457,10 @@ export class ComponentEditor {
             if (next === null) return;
             range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), next)));
             number.value = String(next);
+            previewed = false;
             onChange(next);
         };
+        let previewed = false;
         range.addEventListener('input', () => {
             number.value = range.value;
             const next = normalize(range.value);
@@ -3389,9 +3471,16 @@ export class ComponentEditor {
             const next = normalize(number.value);
             if (next !== null) {
                 range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), next)));
+                if (onInput && number.value !== '' && next === Number(number.value)) {
+                    previewed = true;
+                    onInput(next);
+                }
             }
         });
         number.addEventListener('change', () => emit(number.value));
+        // Typing back to the starting value fires no change event.
+        number.addEventListener('blur', () => { if (previewed) emit(number.value); });
+        enableNumberScrub(number, { integer: schema.type === 'integer' });
         container.append(range, number);
         return container;
     }
@@ -3533,7 +3622,7 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildVectorControl(value, schema, axisCount, onChange) {
+    _buildVectorControl(value, schema, axisCount, onChange, onInput = null) {
         const axes = axisCount === 3 ? ['x', 'y', 'z'] : ['x', 'y'];
         const normalized = axisCount === 3
             ? normalizeVector3(value, normalizeVector3(schema.default))
@@ -3554,7 +3643,20 @@ export class ComponentEditor {
                 next[entry.axis] = bound(entry.axis, entry.input.value);
                 entry.input.value = String(next[entry.axis]);
             }
+            pending = false;
             onChange(next);
+        };
+        let pending = false;
+        const preview = () => {
+            if (!onInput) return;
+            const next = {};
+            for (const entry of inputs) {
+                next[entry.axis] = Number(entry.input.value === '' ? NaN : entry.input.value);
+                // Half-typed or out-of-range values wait for the commit.
+                if (bound(entry.axis, entry.input.value) !== next[entry.axis]) return;
+            }
+            pending = true;
+            onInput(next);
         };
         for (const axis of axes) {
             const wrapper = document.createElement('span');
@@ -3570,7 +3672,10 @@ export class ComponentEditor {
             input.disabled = this.readOnly;
             input.setAttribute('aria-label', `${schema.label || 'Vector'} ${axis.toUpperCase()}`);
             input.addEventListener('keydown', (event) => event.stopPropagation());
+            input.addEventListener('input', preview);
             input.addEventListener('change', commit);
+            input.addEventListener('blur', () => { if (pending) commit(); });
+            enableNumberScrub(input);
             wrapper.append(text, input);
             container.appendChild(wrapper);
             inputs.push({ axis, input });
@@ -4445,7 +4550,7 @@ export class ComponentEditor {
         const timer = setTimeout(() => {
             this._timers.delete(timer);
             this._statusTimer = null;
-            if (this.root?.isConnected && !this._destroyed) this.render();
+            if (this.root?.isConnected && !this._destroyed) this._renderAfterEdit();
         }, 400);
         this._statusTimer = timer;
         this._timers.add(timer);
@@ -4484,28 +4589,46 @@ export class ComponentEditor {
         if (this.readOnly || this._destroyed) return;
         const sessionKey = `${component.id}:${key}`;
         let session = this._liveEdits.get(sessionKey);
-        if (!session) {
-            session = {
+        // Tabbing on and typing while the last edit is still being saved starts
+        // a new edit, which waits for it: until then its revision would be out
+        // of date and every write would be refused.
+        if (!session || session.closing) {
+            const previous = this._savingEdit;
+            const next = {
                 before: this._components(),
                 beforeRevision: this._revision,
                 expectedRevision: this._revision,
                 latest: value,
                 timer: null,
-                promise: Promise.resolve()
+                promise: Promise.resolve(),
+                ready: previous?.then(() => {
+                    next.before = this._components();
+                    next.beforeRevision = this._api()?.getComponentRevision?.(this.target) || this._revision;
+                    next.expectedRevision = next.beforeRevision;
+                })
             };
+            session = next;
             this._liveEdits.set(sessionKey, session);
         }
         session.latest = value;
+        // A running timer picks up the latest value when it fires. Restarting
+        // it on every event would hold the preview back until the hand stops.
+        if (session.timer && !final) return;
         if (session.timer) {
             clearTimeout(session.timer);
             this._timers.delete(session.timer);
             session.timer = null;
         }
+        const close = () => {
+            if (this._liveEdits.get(sessionKey) === session) this._liveEdits.delete(sessionKey);
+        };
         const apply = async (finish) => {
+            await session.ready;
+            if (this._destroyed) return;
             const nextValue = session.latest;
             this._suppressComponentRender++;
             try {
-                session.promise = session.promise.then(() => this._api().setComponentProperty(
+                session.promise = session.promise.catch(() => {}).then(() => this._api().setComponentProperty(
                     this.target,
                     component.id,
                     key,
@@ -4527,12 +4650,20 @@ export class ComponentEditor {
                             afterRevision: session.expectedRevision
                         }
                     );
-                    this._liveEdits.delete(sessionKey);
-                    this._deferredExternalRender = false;
-                    this.render();
+                    await this._focusSettled();
+                    close();
+                    this._renderAfterEdit();
                 }
             } catch (error) {
-                this._liveEdits.delete(sessionKey);
+                // A value can be refused part-way through a drag, such as a
+                // near distance passing the far one. Only the final value is
+                // worth an error, and rebuilding now would end the gesture.
+                if (!finish) return;
+                this._registerComponentUndo(session.before, this._components(), `edit ${humanize(key)}`, {
+                    beforeRevision: session.beforeRevision,
+                    afterRevision: this._revision
+                });
+                close();
                 this.mutationError = error?.message || 'The component change could not be applied.';
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
                 this.render();
@@ -4541,7 +4672,13 @@ export class ComponentEditor {
             }
         };
         if (final) {
-            void apply(true);
+            session.closing = true;
+            session.finished = apply(true).catch((error) => {
+                console.error('[ComponentEditor] Component edit failed:', error);
+            }).finally(() => {
+                if (this._savingEdit === session.finished) this._savingEdit = null;
+            });
+            this._savingEdit = session.finished;
             return;
         }
         const timer = setTimeout(() => {
@@ -5496,6 +5633,7 @@ export class ComponentEditor {
                 const value = Number(seconds.value);
                 if (Number.isFinite(value)) replaceAction({ seconds: value });
             });
+            enableNumberScrub(seconds);
             addRow('Seconds', seconds);
             card.appendChild(grid);
             return card;
@@ -5814,6 +5952,7 @@ export class ComponentEditor {
                 const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
                 if (Number.isFinite(next)) onChange(next);
             });
+            enableNumberScrub(control, { integer: type === 'integer' });
         } else if (type === 'enum') {
             control = document.createElement('select');
             control.className = 'ce-select';
@@ -5867,9 +6006,9 @@ export class ComponentEditor {
         } finally {
             this._mutationExpectedRevision = null;
             this._suppressComponentRender--;
-            this._deferredExternalRender = false;
         }
-        this.render();
+        await this._focusSettled();
+        this._renderAfterEdit();
         if (focusComponentId) {
             for (const handle of this.root?.querySelectorAll?.('.ce-drag-handle') || []) {
                 if (handle.parentNode?.parentNode?.dataset?.componentId !== focusComponentId) continue;

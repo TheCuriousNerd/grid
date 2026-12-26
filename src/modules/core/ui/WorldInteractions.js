@@ -93,11 +93,18 @@ import {
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
 import { createClipboardPasteWindow } from './ClipboardPasteWindow.js';
+import { enableNumberScrub } from './NumberScrub.js';
 import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
+// Change per pixel when dragging a Position, Rotation, or Scale number.
+const TRANSFORM_SCRUB = Object.freeze({
+    position: { speed: 0.02 },
+    rotation: { speed: 0.5, quantum: 1 },
+    scale: { speed: 0.01, min: 0.01 }
+});
 const DISPLAY_LABEL_MAX_LENGTH = 128;
 const DELETE_SELECTION_ACTION = 'deleteSelection';
 const PRESENTATION_MOTION_KEYS = new Set([
@@ -6569,7 +6576,7 @@ export class WorldInteractions {
                     isEditing: () => previewing || !!pendingBefore
                 });
             }
-            return input;
+            return enableNumberScrub(input, TRANSFORM_SCRUB[transformField?.group]);
         };
 
         const displayLabel = document.createElement('input');

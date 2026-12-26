@@ -320,7 +320,7 @@ export function createTextSignComponentDefinition() {
         },
         propertySchema: {
             text: {
-                type: 'string', label: 'Text', multiline: true, rows: 4,
+                type: 'string', label: 'Text', multiline: true, rows: 4, livePreview: true,
                 placeholder: 'Welcome\nAdd another line'
             },
             fontSize: { type: 'number', label: 'Font size', min: MIN_FONT_SIZE, max: MAX_FONT_SIZE, step: 1 },

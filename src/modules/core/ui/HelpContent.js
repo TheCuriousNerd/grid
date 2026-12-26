@@ -1078,6 +1078,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click an object, choose <strong>Properties</strong>, and open <strong>Components</strong>.
             Click the search field for common choices, or type what you want to happen, such as
             <em>bounce</em>, <em>glow</em>, or <em>door</em>, then press Enter or click a row to add it.
+            Drag a number sideways to change it, or click it to type; hold Shift for finer steps.
             Enable, reorder, configure, or remove components from their cards. Cards start collapsed each
             time the editor opens; expand a card to change its settings.</p>
             <ul>

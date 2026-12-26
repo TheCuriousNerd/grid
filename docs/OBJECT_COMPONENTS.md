@@ -1893,6 +1893,17 @@ Component List window searches the same words. Write `description` for someone
 who has not read the source: say what the object will do. `keywords` are never
 saved with a component, so they can change at any time.
 
+Drag any number field sideways to change it, or click it to type. Shift is ten
+times finer, Ctrl or Command snaps to the field's `step`, and Escape cancels.
+`enableNumberScrub` in `NumberScrub.js` only fires the field's own `input` and
+`change` events, so bounds, preview, saving, and undo stay with the field.
+Numbers, X/Y/Z values, sliders, and colors preview at most every 75 ms while
+they change and commit once, as a single undo step. A value refused part-way
+is skipped; only a refused final value shows an error. Text previews while
+typing only when its schema sets `livePreview: true`, because a half-typed
+address or name can start a download or break a reference. Focus stays in
+place through the rebuild after a commit, so Tab moves from X to Y to Z.
+
 Each component card has **Copy**, and every object/space component editor has
 **Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
 the system clipboard when browser permission allows it. Paste accepts only an
