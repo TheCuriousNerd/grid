@@ -449,6 +449,23 @@ test('a glow that keeps its color grows with strength without passing its ceilin
     assert.deepEqual(hueKeepingGlow(new THREE.Color('#000000'), 4), { strength: 0, surface: 1 });
 });
 
+test('a glow leaves materials that cannot glow at their own color', async () => {
+    const definition = createMaterialSurfaceComponentDefinition();
+    const original = new THREE.MeshBasicMaterial({ color: '#8040c0' });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent('material-surface', {
+        ...definition.defaultProperties, ...definition.startProperties,
+        emissive: '#00ff40', emissiveIntensity: 100
+    });
+    const runtime = new MaterialSurfaceComponentRuntime(
+        makeContext(component, { id: 'unlit-host', mesh }).context);
+    await runtime.start();
+    assert.equal(mesh.material.color.getHexString(), '8040c0');
+    runtime.destroy();
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
 test('material surface glow can light nearby objects and cleans up its light', async () => {
     const definition = createMaterialSurfaceComponentDefinition();
     assert.equal(definition.defaultProperties.glowKeepsColor, false, 'saved glows look the same');

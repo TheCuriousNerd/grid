@@ -45,6 +45,13 @@ export function scrubSpeed(start, { min = null, max = null, step = 0.1 } = {}) {
     return range > 0 ? Math.min(free, range / RANGE_PIXELS) : free;
 }
 
+/** Decimal places needed to write a step exactly: 2 for 0.25, 1 for 0.5. */
+function decimalsOf(unit) {
+    let places = 0;
+    while (places < 8 && Math.abs(unit - Number(unit.toFixed(places))) > unit * 1e-9) places++;
+    return places;
+}
+
 /** The value after dragging `pixels` from `start`. */
 export function scrubValue(start, pixels, {
     min = null, max = null, step = 0.1, integer = false, speed = null,
@@ -56,10 +63,11 @@ export function scrubValue(start, pixels, {
     const tidy = quantum ?? (step >= 1 && !fine ? step : Math.min(step, 10 ** Math.round(Math.log10(perPixel))));
     const unit = integer ? Math.max(1, Math.round(step)) : snap || !(tidy > 0) ? step : tidy;
     let next = Math.round((start + pixels * perPixel) / unit) * unit;
+    // Drop float noise first, so a bound finer than the step is kept exactly.
+    next = Number(next.toFixed(decimalsOf(unit)));
     if (min !== null) next = Math.max(min, next);
     if (max !== null) next = Math.min(max, next);
-    const decimals = Math.min(8, Math.max(0, Math.ceil(-Math.log10(unit) - 1e-9)) + (snap ? 2 : 0));
-    return Number(next.toFixed(decimals));
+    return next;
 }
 
 /**

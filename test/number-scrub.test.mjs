@@ -171,6 +171,13 @@ test('Shift is finer, Ctrl snaps, and changing modifiers never jumps', () => {
     assert.equal(scrubValue(0, 3, { step: 15, speed: 0.5, quantum: 1 }), 2);
 });
 
+test('rounding keeps the precision of the step and never leaves the bounds', () => {
+    assert.equal(scrubValue(100.25, 0, { min: 0, max: 10000, step: 0.25 }), 100.25);
+    assert.equal(scrubValue(0, 1, { step: 0.125, snap: true, speed: 0.125 }), 0.125);
+    assert.equal(scrubValue(0.001, -50, { min: 0.001, max: 1, step: 0.05 }), 0.001);
+    assert.equal(scrubValue(0.9, 500, { min: 0, max: 0.999, step: 0.05 }), 0.999);
+});
+
 test('speed suits the size of the value and never leaves float noise', () => {
     assert.equal(scrubValue(0, 300, { min: 0, max: 1, step: 0.05 }), 1, '300 px covers a 0 to 1 range');
     assert.equal(scrubValue(1, 100, { min: 0.0001, max: 1e6, step: 0.1 }), 3);

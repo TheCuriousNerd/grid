@@ -492,7 +492,8 @@ export class FileManager {
                 }
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
-                this._showDropZone(e);
+                if (this._overFileDropPanel(e)) this._hideDropZone();
+                else this._showDropZone(e);
             },
             dragleave: (e) => {
                 // Only hide if leaving the window
@@ -691,6 +692,18 @@ export class FileManager {
             }).catch(() => {});
         }
         this.pendingDirectorySpawns.clear();
+    }
+
+    /**
+     * Whether a file is being dragged over a panel whose own fields take files.
+     * The overlay covers the window once shown, so look underneath it.
+     */
+    _overFileDropPanel(e) {
+        const beneath = this.dropZone?.contains(e.target)
+            ? document.elementsFromPoint(e.clientX, e.clientY)
+                .find((element) => !this.dropZone.contains(element))
+            : e.target;
+        return !!beneath?.closest?.('[data-grid-file-drop]');
     }
 
     _showDropZone(e) {

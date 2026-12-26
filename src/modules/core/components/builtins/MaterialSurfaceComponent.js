@@ -867,7 +867,8 @@ export class MaterialSurfaceComponentRuntime {
                 // an arbitrary source.
                 if (properties.overrideBaseColor === true) override.color.copy(this._tint);
                 else override.color.copy(original.color).multiply(this._tint);
-                if (glow.surface < 1) override.color.multiplyScalar(glow.surface);
+                // Unlit materials have no emission to replace what this hides.
+                if (glow.surface < 1 && original.emissive) override.color.multiplyScalar(glow.surface);
             }
             if (override.emissive && original.emissive && properties.overrideEmissive === true) {
                 // An absolute emissive keeps colour and strength separate, so

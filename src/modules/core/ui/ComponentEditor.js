@@ -796,6 +796,7 @@ export class ComponentEditor {
         ComponentEditor.injectStyles();
         this.root = document.createElement('div');
         this.root.className = 'component-editor';
+        this.root.setAttribute('data-grid-file-drop', '');
         if (!this._onComponentChanged) {
             this._onComponentChanged = ({ target } = {}) => {
                 if (target?.kind === this.target?.kind && String(target.id) === String(this.target?.id)) {
@@ -6421,6 +6422,7 @@ export class ComponentDraftEditor extends ComponentEditor {
         ComponentEditor.injectStyles();
         this.root = document.createElement('div');
         this.root.className = 'component-editor component-draft-editor';
+        this.root.setAttribute('data-grid-file-drop', '');
         this.render();
         return this.root;
     }
