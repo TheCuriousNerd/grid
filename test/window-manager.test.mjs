@@ -4185,6 +4185,63 @@ test('Storage rules save on leaving a field and ask only before lowering the cac
     assert.equal(h.policy().remoteCacheCapBytes, 2 * GIB);
 });
 
+test('A cache cap answer counts only for the cleanup age and file service it described', async (t) => {
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(label, value) {
+        const option = globalThis.document.createElement('option');
+        option.textContent = label;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    let liveGrid;
+    const h = policyPaneHarness(t, (grid, notify) => {
+        liveGrid = grid;
+        return createDataManagerView(grid, { initialTab: 'storage-rules', notify });
+    }, {
+        ...PREVIEW_POLICY, autoDownload: 'always', autoDownloadMaxBytes: 25 * MIB, remoteCacheCapBytes: 5 * GIB,
+        cleanupAfterDays: 30, referenceLargeLocalFiles: false, localReferenceThresholdBytes: GIB
+    });
+    await h.settle();
+    const [, , cap, age] = h.all('file-data-input');
+    const answers = [];
+    const question = () => { h.state.answer = new Promise((resolve) => answers.push(resolve)); };
+
+    question();
+    h.type(cap, '3');
+    h.leave(cap);
+    await h.settle();
+    assert.match(h.questions[0].message, /not used for 30 days/);
+    h.type(age, '1');
+    h.leave(age);
+    question();
+    answers[0](true);
+    await h.settle();
+    assert.equal(h.policy().remoteCacheCapBytes, 5 * GIB, 'the old answer deletes nothing');
+    assert.equal(h.saved.some(({ options }) => options.enforceCap), false);
+    assert.equal(h.questions.length, 2);
+    assert.match(h.questions[1].message, /not used for 1 days?/, 'the new question states the new age');
+    answers[1](true);
+    await h.settle();
+    assert.deepEqual(h.saved.at(-1), { changed: { remoteCacheCapBytes: 3 * GIB }, options: { enforceCap: true } });
+
+    // core.files replaced while the question is open: nothing is enforced on it.
+    question();
+    h.type(cap, '2');
+    h.leave(cap);
+    await h.settle();
+    const get = liveGrid.modules.get;
+    const files = { api: { ...get('core.files').api } };
+    liveGrid.modules.get = (id) => id === 'core.files' ? files : get(id);
+    answers[2](true);
+    await h.settle();
+    assert.equal(h.policy().remoteCacheCapBytes, 3 * GIB);
+    assert.equal(cap.value, '3');
+});
+
 test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview', (t) => {
     const { document, grid } = createHarness(t);
     grid.ctx = { setTimeout: () => 0 };
