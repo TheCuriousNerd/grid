@@ -43,8 +43,8 @@ and Chrome or Edge. Other browsers keep Open Folder disabled.
 ### Permission in the desktop app
 
 `registerFolderAccess` asks once per folder until Grid quits, with a native
-dialog. It refuses the home folder as a whole, system folders and Grid's own
-data. All other permissions are granted as they were without the handler.
+dialog. It refuses a whole drive on Windows, the home folder as a whole, system
+folders and Grid's own data. All other permissions are granted as they were without the handler.
 **Cyberdeck → Settings → UI → General → Grid Editor** can stop the question. Turning it off
 needs a second native confirmation, so code in the page cannot do it alone.
 Chromium remembers a refusal until the page reloads.
@@ -60,9 +60,12 @@ layers, drafts, workspaces and folder files for 30 days. It is separate from the
 computer's Trash.
 
 - `discard(entry, remove)` stores and checks a full copy before calling `remove`.
-  `remove` must throw or return `false` only if the original is still there.
+  `remove` must throw or return `false` only if the original is still there, and
+  may only succeed once its own save has. It must also compare the live item with
+  the copy, because the item can change while it is copied.
 - `restore(id)` calls `restoreTrashItem(item, payload)` on the owning module's
-  API. A name in use gets “(restored)”.
+  API. A name in use gets “(restored)”. Another Grid window cannot restore the
+  same item at the same time.
 - File contents named by Trash count as used, so they are not cleaned up. If
   Trash cannot be read, cleanup stops.
 - Trash is local to the profile and is never offered to other people.

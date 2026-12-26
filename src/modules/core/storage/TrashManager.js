@@ -59,6 +59,9 @@ export class TrashManager {
         this._queue = Promise.resolve();
         this._timer = null;
         this._restoring = new Set();
+        // Restored by their owner, but still listed because Trash could not be
+        // saved afterwards. Trying again must not restore them a second time.
+        this._restored = new Map();
     }
 
     async load() {
@@ -197,6 +200,23 @@ export class TrashManager {
         if (this._restoring.has(id)) throw new Error('This item is already being restored');
         this._restoring.add(id);
         try {
+            const locks = globalThis.navigator?.locks;
+            if (!locks?.request) return await this._restore(id);
+            // Per item, not the lock around the document: an owner may wait for
+            // an answer, and the rest of Trash has to keep working meanwhile.
+            const name = `grid-trash:${this.storage.namespace || 'grid'}:${id}`;
+            return await locks.request(name, { ifAvailable: true }, async (lock) => {
+                if (!lock) throw new Error('This item is being restored in another Grid window');
+                return await this._restore(id);
+            });
+        } finally {
+            this._restoring.delete(id);
+        }
+    }
+
+    async _restore(id) {
+        let outcome = this._restored.get(id);
+        if (!outcome) {
             await this._run(() => this._read());
             const item = this.items.find((entry) => entry.id === id);
             if (!usable(item)) throw new Error('This item is no longer in Trash');
@@ -211,11 +231,16 @@ export class TrashManager {
             // throw leaves the item here to try again.
             const result = await owner.restoreTrashItem(structuredClone(item), payload);
             if (!result) throw new Error('This item could not be restored');
-            await this.remove(id);
-            return { name: item.name, message: typeof result.message === 'string' ? result.message : null };
-        } finally {
-            this._restoring.delete(id);
+            outcome = { name: item.name, message: typeof result.message === 'string' ? result.message : null };
+            this._restored.set(id, outcome);
         }
+        try {
+            await this.remove(id);
+        } catch (error) {
+            throw new Error(`It was restored, but it is still listed in Trash: ${error.message}`);
+        }
+        this._restored.delete(id);
+        return outcome;
     }
 
     async remove(id) {

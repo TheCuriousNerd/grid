@@ -1493,8 +1493,19 @@ export class ObjectTemplateManager {
         const trash = this.grid.modules.get('core.storage')?.api?.trash;
         const remove = async () => {
             if (this._removablePrefab(id) !== prefab) return false;
-            this.templates.splice(this.templates.indexOf(prefab), 1);
-            await this._changed();
+            const { templates } = this;
+            const index = templates.indexOf(prefab);
+            templates.splice(index, 1);
+            try {
+                await this._changed({ throwOnFailure: !!trash });
+            } catch (error) {
+                // Another profile's library may have been loaded meanwhile.
+                if (this.templates === templates) {
+                    templates.splice(index, 0, prefab);
+                    await this._changed();
+                }
+                throw error;
+            }
             return true;
         };
         if (!trash) return await remove();

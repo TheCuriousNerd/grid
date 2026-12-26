@@ -99,3 +99,13 @@ test('an unreadable preference keeps asking', async (t) => {
     const { set } = setup(t, { saved: '{broken' });
     assert.deepEqual(await set({ action: 'status' }), { ask: true });
 });
+
+test('a whole Windows drive is refused, a folder on it is not', () => {
+    const windows = { home: 'C:\\Users\\me', dataDir: 'C:\\Users\\me\\AppData\\Roaming\\grid\\grid_data', platform: 'win32', env: {} };
+    for (const folder of ['C:\\', 'D:\\', '\\\\server\\share\\', 'C:\\Users', 'c:\\windows\\System32']) {
+        assert.ok(folderRefusal(folder, windows), folder);
+    }
+    for (const folder of ['D:\\project', 'C:\\Users\\me\\project', '\\\\server\\share\\project']) {
+        assert.equal(folderRefusal(folder, windows), null, folder);
+    }
+});

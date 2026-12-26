@@ -14,6 +14,9 @@ import { restoredName } from '../../storage/restoredName.js';
 const NO_VIEW = { changed() {}, reloaded() {}, removed() {}, message() {} };
 const KEEP_MS = 400;
 
+export const changedMeanwhile = (name) =>
+    new Error(`“${name}” changed while it was moving to Trash. Try again.`);
+
 class EditorSession {
     constructor(record, store) {
         this.record = record;
@@ -108,17 +111,19 @@ export class GridSession extends EditorSession {
     }
 
     async discard(file) {
+        const { name, text } = file;
         const removed = await this.trash().discard({
             module: 'core.ui',
             kind: 'draft',
-            name: file.name,
+            name,
             from: `Grid Editor / ${this.record.name}`,
             ref: this.id,
             icon: 'grid:file',
-            payload: { workspace: this.id, name: file.name, text: file.text }
+            payload: { workspace: this.id, name, text }
         }, async () => {
             const index = this.files.indexOf(file);
             if (index < 0) return false;
+            if (file.name !== name || file.text !== text) throw changedMeanwhile(name);
             this.files.splice(index, 1);
             this.closeTab(file);
             if (this.keep()) return true;
@@ -450,6 +455,10 @@ export class FolderSession extends EditorSession {
         }
         const drafts = [...this.files.values()].filter((file) => isInside(file.path, path) && this.isDirty(file))
             .map(({ path: at, text }) => ({ path: at, text }));
+        // What Trash has of each open file. Newer text is not in the copy.
+        const copied = new Map([...this.files.values()].map((file) => [file, file.text]));
+        const newer = (file) => !file.kind && !file.pending && file.text !== copied.get(file)
+            && (copied.has(file) || this.isDirty(file));
         let left = [];
         const removed = await trash.discard({
             module: 'core.ui',
@@ -461,11 +470,18 @@ export class FolderSession extends EditorSession {
             icon: directory ? 'grid:folder' : 'grid:file',
             payload: { workspace: this.id, folder: this.record.name, path, entries: saved, drafts }
         }, async () => {
+            if ([...this.files.values()].some((file) => isInside(file.path, path) && newer(file))) {
+                throw changedMeanwhile(baseName(path));
+            }
             left = await this.folder.remove(entries);
             return true;
         });
         for (const file of new Set([...this.files.values(), ...this.tabs])) {
             if (!isInside(file.path, path) || left.includes(file.path)) continue;
+            if (newer(file)) {
+                file.deleted = true;
+                continue;
+            }
             this.files.delete(file.path);
             Object.assign(file, { savedText: file.text, deleted: false });
             this.closeTab(file);
@@ -505,7 +521,9 @@ export class FolderSession extends EditorSession {
             if (!file.kind) file.text = draft.text;
             this.view.reloaded(file);
         }
-        await this.keep();
+        if (!await this.keep() && drafts.length) {
+            throw new Error(`“${root}” is back in the folder, but its unsaved text could not be kept. A full copy is still in Trash`);
+        }
         this.view.changed();
         return root;
     }

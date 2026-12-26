@@ -163,7 +163,7 @@ export class WorkspaceTabs {
         host.ui?.showContextMenu?.(x, y, [
             { header: record.name },
             { label: 'Rename', icon: 'grid:rename', action: () => this.rename(record.id) },
-            host.main
+            host === editor.main
                 ? { label: 'Move to New Window', icon: 'grid:window', action: () => editor.detach(record.id) }
                 : { label: 'Move to Main Window', icon: 'grid:window', action: () => editor.moveToMain(record.id) },
             ...(record.kind === 'grid' && canOpenFolders()

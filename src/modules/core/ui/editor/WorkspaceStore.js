@@ -160,11 +160,35 @@ export class WorkspaceStore {
 
     remove(id) {
         if (id === DRAFTS_ID) return;
+        const { records } = this;
         this._removed.add(id);
+        this.records = records.filter((record) => record.id !== id);
+        // The list first: text without an entry is only wasted space, but an
+        // entry without its text is a lost workspace.
+        try {
+            this.save();
+        } catch (error) {
+            this._removed.delete(id);
+            this.records = records;
+            throw error;
+        }
+        this._dropText(id);
+    }
+
+    // Text that cannot be cleared is only wasted space.
+    _dropText(id) {
         this._sizes.delete(id);
-        this.records = this.records.filter((record) => record.id !== id);
-        this.storage.remove(textKey(id));
-        this.save();
+        try {
+            this.storage.remove(textKey(id));
+        } catch (error) {
+            console.warn('[Grid Editor] Could not clear a removed workspace:', error);
+        }
+    }
+
+    // Take back a workspace that never reached the saved list.
+    undoAdd(record) {
+        this.records = this.records.filter((entry) => entry !== record);
+        this._dropText(record.id);
     }
 
     text(id) {

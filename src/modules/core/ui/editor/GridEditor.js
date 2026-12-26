@@ -2,7 +2,7 @@
 import { restoreDrafts } from './workspace.js';
 import { DRAFTS_ID, FolderDatabase, WorkspaceStore } from './WorkspaceStore.js';
 import { FolderFiles, checkName, encodeText } from './FolderFiles.js';
-import { FolderSession, GridSession } from './EditorSession.js';
+import { FolderSession, GridSession, changedMeanwhile } from './EditorSession.js';
 import { EditorWindow } from './EditorWindow.js';
 import { largePreview, readDocument } from './previews.js';
 import { restoredName } from '../../storage/restoredName.js';
@@ -279,18 +279,21 @@ export class GridEditor {
     }
 
     // Closing never asks and never loses anything: it only leaves the strip.
-    close(id) {
+    async close(id) {
         const record = this.store.get(id);
         const win = this.placed.get(id) ?? this.main;
         const order = win ? this.recordsFor(win) : [];
         const at = order.indexOf(record);
         const session = this.sessions.get(id);
+        const failed = () => this.ui?.showNotification?.(
+            'This workspace could not be saved, so it stays open. Save or download its files first.', 7000);
+        let kept = true;
         if (session) {
             record.unsaved = session.unsaved;
-            const kept = session.keep();
+            kept = session.keep();
             this.carried = this.carried && { ...this.carried, grids: { ...this.carried.grids, [id]: undefined } };
             if (kept === false) {
-                this.ui?.showNotification?.('This workspace could not be saved, so it stays open. Download its files first.', 7000);
+                failed();
                 return;
             }
         }
@@ -301,12 +304,22 @@ export class GridEditor {
         const next = order[at + 1] ?? order[at - 1] ?? null;
         if (win?.activeId === id) win.show(next?.id ?? null);
         if (session) win?.release(session);
-        session?.destroy();
-        this.sessions.delete(id);
         if (this.main) this.store.active = this.main.activeId;
         this.store.save();
-        if (win && win !== this.main && !this.recordsFor(win).length) win.win.close();
         this.renderAll();
+        // Out of sight at once, so nothing more is typed into it, but its
+        // session lives until its text is stored. A folder's takes a moment.
+        const stored = kept === true || await kept;
+        const reopened = record.open || this._destroyed || this.sessions.get(id) !== session;
+        if (!stored && !this._destroyed) {
+            if (!record.open) this.reopen(id, this.windows.has(win) ? win : this.main);
+            failed();
+            return;
+        }
+        if (reopened) return;
+        session?.destroy();
+        this.sessions.delete(id);
+        if (win && win !== this.main && this.windows.has(win) && !this.recordsFor(win).length) win.win.close();
         this.ui?.showNotification?.(`Closed “${record.name}”. Its files and unsaved text are kept.`, 6000, {
             label: 'Undo', onClick: () => this.reopen(id, this.windows.has(win) ? win : null, { fromClick: true })
         });
@@ -400,21 +413,24 @@ export class GridEditor {
         const record = this.store.get(id);
         if (!record || record.kind !== 'grid' || id === DRAFTS_ID) return;
         const session = this.session(id);
-        session.keep();
+        if (!session.keep()) throw new Error('This workspace could not be saved, so it was not deleted.');
+        const { name } = record;
         const { files, tabs, active } = this.store.text(id);
         await this.trash().discard({
-            module: 'core.ui', kind: 'workspace', name: record.name, from: 'Grid Editor', ref: id, icon: 'grid:folder',
-            payload: { name: record.name, state: { files, tabs, active } }
+            module: 'core.ui', kind: 'workspace', name, from: 'Grid Editor', ref: id, icon: 'grid:folder',
+            payload: { name, state: { files, tabs, active } }
         }, async () => {
-            if (session.failed || JSON.stringify(this.store.text(id)) !== JSON.stringify({ files, tabs, active })) return false;
+            // Text typed during the copy may still be waiting to be kept.
+            if (!session.keep() || record.name !== name
+                || JSON.stringify(this.store.text(id).files) !== JSON.stringify(files)) throw changedMeanwhile(name);
             const win = record.open ? this.placed.get(id) ?? this.main : null;
+            this.store.remove(id);
             record.open = false;
             if (win?.activeId === id) win.show(this.recordsFor(win)[0]?.id ?? null);
             win?.release(session);
             session.destroy();
             this.sessions.delete(id);
             this.placed.delete(id);
-            this.store.remove(id);
         });
         this.renderAll();
     }
@@ -488,11 +504,11 @@ export class GridEditor {
             record.open = false;
             try {
                 this.store.saveText(record.id, payload.state);
+                this.store.save();
             } catch (error) {
-                this.store.remove(record.id);
+                this.store.undoAdd(record);
                 throw error;
             }
-            this.store.save();
             this.reopen(record.id, this.main);
             return { message: `Restored the workspace “${record.name}”` };
         }
@@ -511,8 +527,12 @@ export class GridEditor {
         const session = record ? this.session(record.id) : new FolderSession(
             { id: folder.id, kind: 'folder', name: folder.name, unsaved: 0 },
             this.store, { trash: this.trash, folder: new FolderFiles(folder.handle), state: folder.state });
-        const path = await session.restore(payload, loadBlob);
-        if (!record) session.destroy();
+        let path;
+        try {
+            path = await session.restore(payload, loadBlob);
+        } finally {
+            if (!record) session.destroy();
+        }
         return { message: `Restored “${path}” to the folder “${folder.name}”` };
     }
 

@@ -162,6 +162,58 @@ test('two Grid windows on one profile do not lose each other’s items', async (
     assert.deepEqual(h.trash.list().map((item) => item.name).sort(), ['one', 'three', 'two']);
 });
 
+test('two Grid windows cannot restore one item twice', async (t) => {
+    // Web Locks as two windows of one browser see them.
+    const held = new Set();
+    const locks = { request: async (name, options, work = options) => {
+        while (held.has(name)) {
+            if (options.ifAvailable) return await work(null);
+            await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        held.add(name);
+        try { return await work({ name }); } finally { held.delete(name); }
+    } };
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks } });
+    t.after(() => before ? Object.defineProperty(globalThis, 'navigator', before) : delete globalThis.navigator);
+
+    const h = harness();
+    const other = new TrashManager(h.grid, h.storage);
+    await h.trash.load();
+    await h.trash.discard(entry(), async () => {});
+    await other.load();
+    let made = 0;
+    h.modules.set('test.owner', { api: { restoreTrashItem: async () => {
+        // A window waiting for an answer must not hold up the rest of Trash.
+        await other.discard(entry('meanwhile'), async () => {});
+        made++;
+        return {};
+    } } });
+    const [{ id }] = h.trash.list();
+    const results = await Promise.allSettled([h.trash.restore(id), other.restore(id)]);
+    assert.deepEqual(results.map((result) => result.status).sort(), ['fulfilled', 'rejected']);
+    await assert.rejects(other.restore(id), /no longer in Trash/);
+    assert.equal(made, 1);
+});
+
+test('an item that came back is not restored again when only its Trash entry could not be removed', async () => {
+    const h = harness();
+    await h.trash.load();
+    await h.trash.discard(entry(), async () => {});
+    const [{ id }] = h.trash.list();
+    let made = 0;
+    h.modules.set('test.owner', { api: { restoreTrashItem: async () => {
+        made++;
+        h.storage.failSave = true;
+        return { message: 'back' };
+    } } });
+    await assert.rejects(h.trash.restore(id), /was restored/);
+    h.storage.failSave = false;
+    assert.equal((await h.trash.restore(id)).message, 'back');
+    assert.equal(made, 1);
+    assert.deepEqual(h.trash.list(), []);
+});
+
 test('restored names stay unique and keep a file’s extension', () => {
     const taken = new Set(['a (restored).txt']);
     assert.equal(restoredName('a.txt', (name) => taken.has(name), { keepExtension: true }), 'a (restored 2).txt');
@@ -208,6 +260,22 @@ test('an Inventory restore that cannot be saved is undone and stays in Trash', a
     assert.equal(h.trash.list().length, 1);
 });
 
+test('an Inventory delete that cannot be saved leaves everything in place', async () => {
+    const h = harness();
+    await h.trash.load();
+    const manager = new InventoryManager(h.grid);
+    manager.loaded = true;
+    const file = (cid) => ({ cid, name: `${cid}.txt`, hash: HASH });
+    manager.items = [{ cid: 'f', name: 'Folder', isDirectory: true, children: [file('a'), file('b')] }, file('c'), file('d')];
+    const before = structuredClone(manager.items);
+    h.storage.failSave = manager._storeFilename();
+    await assert.rejects(manager.trashRecords([
+        { cid: 'a', path: ['f'] }, { cid: 'c', path: [] }, { cid: 'd', path: [] }
+    ]), /could not be saved/);
+    assert.deepEqual(manager.items, before);
+    assert.deepEqual(h.trash.list(), []);
+});
+
 test('an Inventory item edited during the copy is not deleted', async () => {
     const h = harness();
     await h.trash.load();
@@ -236,6 +304,11 @@ test('a deleted Prefab keeps its identity when it is restored', async () => {
     await h.trash.restore(h.trash.list()[0].id);
     assert.deepEqual(manager.templates, before);
     assert.equal(await manager.remove('missing'), false);
+
+    h.storage.failSave = manager._storeFilename();
+    await assert.rejects(manager.remove('lamp'));
+    assert.deepEqual(manager.templates, before, 'a failed delete keeps the Prefab');
+    assert.deepEqual(h.trash.list(), []);
 });
 
 function spaces(h) {
@@ -296,6 +369,37 @@ test('a deleted layer keeps its number, objects and access until Trash lets it g
     assert.deepEqual(manager.persistedState.layers[1], layer);
     assert.deepEqual(access.get(1), { mode: 'whitelist', allowed: ['me', 'friend'] });
     assert.ok(h.files.get('space_state.json').layers[1], 'saved before Trash forgets it');
+});
+
+test('a layer is only gone once that is saved', async () => {
+    const h = harness();
+    await h.trash.load();
+    const { manager } = spaces(h);
+    const layer = { spaceId: null, layerInfo: { id: 1, name: 'Workshop', owner: 'me' }, components: [],
+        entities: [{ id: 'e', type: 'core:cube', data: { hash: HASH } }] };
+    manager.layerInfo.set(1, structuredClone(layer.layerInfo));
+    manager.layerOrder = [1, 0];
+    manager.persistedState = { version: 1, layers: { 1: structuredClone(layer) } };
+
+    // It was running in the background, so it runs again when it stays.
+    manager.layerEntities.set(1, new Set());
+    manager.overlayLayers.add(1);
+    manager._stagePersistedLayerSnapshot = () => {};
+    const started = [];
+    manager.loadLayerRuntime = async (id) => { started.push([id, manager.overlayLayers.has(id)]); return true; };
+
+    h.storage.failSave = 'space_state.json';
+    await assert.rejects(manager.deleteLayer(1));
+    assert.deepEqual(started, [[1, true]]);
+    assert.deepEqual(manager.layerInfo.get(1), layer.layerInfo);
+    assert.deepEqual(manager.persistedState.layers[1], layer);
+    assert.deepEqual(manager.layerOrder, [1, 0]);
+    assert.deepEqual(h.trash.list(), []);
+    assert.equal(h.events.some(([name]) => name === 'layer:deleted'), false);
+
+    h.storage.failSave = false;
+    assert.equal(await manager.deleteLayer(1), true);
+    assert.equal(h.files.get('space_state.json').layers[1], undefined, 'saved before the delete is reported');
 });
 
 test('another person’s layer can never be restored into yours', async () => {

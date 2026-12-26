@@ -5,6 +5,8 @@ import { FolderFiles, checkName, decodeText, encodeText } from '../src/modules/c
 import { FolderSession, GridSession } from '../src/modules/core/ui/editor/EditorSession.js';
 import { DRAFTS_ID, LIST_KEY, WorkspaceStore } from '../src/modules/core/ui/editor/WorkspaceStore.js';
 import { DRAFT_KEY } from '../src/modules/core/ui/editor/workspace.js';
+import { GridEditor } from '../src/modules/core/ui/editor/GridEditor.js';
+import { WorkspaceTabs } from '../src/modules/core/ui/editor/WorkspaceTabs.js';
 import { rankFiles } from '../src/modules/core/ui/editor/findFile.js';
 
 const failure = (name) => Object.assign(new Error(name), { name });
@@ -364,4 +366,154 @@ test('a second window’s workspaces are kept, and removed ones stay removed', (
     two.remove(made.id);
     two.save();
     assert.deepEqual(storage.get(LIST_KEY).list.map((record) => record.name), ['Drafts', 'made in two']);
+});
+
+// The editor with stand-in windows: which workspaces exist and what is kept.
+async function editorWith({ db = database(), storage = memory() } = {}) {
+    const trash = fakeTrash();
+    const notices = [];
+    const editor = new GridEditor({ modules: { get: (id) => ({
+        'core.storage': { api: { trash, loadBlob: trash.loadBlob } },
+        'core.ui': { api: { showNotification: (text) => notices.push(text) } }
+    })[id] } });
+    editor.store = new WorkspaceStore(storage, db);
+    editor.store.load();
+    await editor.store.loadFolders();
+    editor._ready = Promise.resolve();
+    const window = () => {
+        const win = { activeId: null, session: null, render() {}, release() {}, message() {}, connect: async () => true,
+            win: { activate() {}, close() {} }, show(id) { win.activeId = id; win.session = id ? editor.session(id) : null; } };
+        editor.windows.add(win);
+        return win;
+    };
+    editor.main = window();
+    return { editor, trash, notices, storage, db, window };
+}
+
+test('text typed while something moves to Trash is never thrown away', async () => {
+    const { handle, session, trash } = await openFolder((folder) => folder.put('d/a.js', 'one'));
+    const file = await session.openPath('d/a.js');
+    session.edit(file, 'two');
+    const { discard } = trash;
+    trash.discard = async (entry, remove) => { session.edit(file, 'three'); return await discard(entry, remove); };
+    await assert.rejects(session.discard('d', true), /changed/);
+    assert.deepEqual([handle.text('d/a.js'), file.text, session.tabs.length, trash.items.length], ['one', 'three', 1, 0]);
+
+    const { editor, trash: other } = await editorWith();
+    const record = editor.store.add('grid', 'Notes');
+    const notes = editor.session(record.id);
+    const draft = notes.add('a.js', 'one');
+    const keep = other.discard;
+    other.discard = async (entry, remove) => { notes.edit(draft, `${draft.text}!`); return await keep(entry, remove); };
+    await assert.rejects(notes.discard(draft), /changed/);
+    assert.deepEqual([notes.files.length, draft.text], [1, 'one!']);
+    await assert.rejects(editor.discardWorkspace(record.id), /changed/);
+    assert.equal(editor.store.text(record.id).files[0].text, 'one!!');
+    assert.equal(other.items.length, 0);
+});
+
+test('text typed while the files are being removed stays open', async () => {
+    const { handle, session } = await openFolder((folder) => { folder.put('d/a.js', 'one'); folder.put('d/b.js', 'b'); });
+    const file = await session.openPath('d/a.js');
+    const { remove } = session.folder;
+    session.folder.remove = async function (entries) {
+        const left = await remove.call(this, entries);
+        session.edit(file, 'typed late');
+        return left;
+    };
+    await session.discard('d', true);
+    assert.equal(handle.text('d/a.js'), null);
+    assert.deepEqual([file.text, file.deleted, session.unsaved], ['typed late', true, 1]);
+});
+
+test('unsaved text that cannot be kept stays in Trash', async () => {
+    const { session, trash, db } = await openFolder((folder) => folder.put('a.js', 'one'));
+    session.edit(await session.openPath('a.js'), 'unsaved');
+    await session.discard('a.js', false);
+    db.put = async () => { throw failure('QuotaExceededError'); };
+    await assert.rejects(session.restore(trash.items[0].payload, trash.loadBlob), /still in Trash/);
+});
+
+test('closing a folder waits until its unsaved text is kept', async () => {
+    const db = database();
+    const { editor, notices } = await editorWith({ db });
+    const handle = new FakeFolder('project');
+    handle.put('a.js', 'one');
+    await editor.addFolder(handle, editor.main);
+    const { id } = editor.store.records.at(-1);
+    const session = editor.session(id);
+    await session.connect();
+    session.edit(await session.openPath('a.js'), 'unsaved');
+
+    const { put } = db;
+    db.put = async () => { throw failure('QuotaExceededError'); };
+    await editor.close(id);
+    assert.equal(editor.store.get(id).open, true);
+    assert.equal(editor.sessions.get(id), session);
+    assert.equal(session.files.get('a.js').text, 'unsaved');
+    assert.equal(session.destroyed, false);
+    assert.match(notices.at(-1), /stays open/);
+    assert.equal(notices.some((text) => /are kept/.test(text)), false);
+
+    db.put = put;
+    await editor.close(id);
+    assert.equal(editor.store.get(id).open, false);
+    assert.equal(editor.sessions.has(id), false);
+    assert.equal(db.saved.get(id).state.drafts[0].text, 'unsaved');
+    assert.match(notices.at(-1), /are kept/);
+});
+
+test('a folder reopened while it is closing keeps its session', async () => {
+    const { editor } = await editorWith();
+    await editor.addFolder(new FakeFolder('project'), editor.main);
+    const { id } = editor.store.records.at(-1);
+    const session = editor.session(id);
+    const closing = editor.close(id);
+    editor.reopen(id, editor.main);
+    await closing;
+    assert.equal(editor.session(id), session);
+    assert.equal(session.destroyed, false);
+});
+
+test('a workspace that cannot be taken off the list keeps its text', async () => {
+    const { editor, storage, trash } = await editorWith();
+    const record = editor.store.add('grid', 'Notes');
+    editor.session(record.id).add('a.js', 'precious');
+    editor.session(record.id).keep();
+    editor.store.save();
+    const { set } = storage;
+    storage.set = (key, value) => { if (key === LIST_KEY) throw failure('QuotaExceededError'); set(key, value); };
+    await assert.rejects(editor.discardWorkspace(record.id));
+    assert.equal(editor.store.get(record.id)?.open, true);
+    assert.equal(editor.store.text(record.id).files[0].text, 'precious');
+    assert.equal(trash.items.length, 0);
+    storage.set = set;
+    const { remove } = storage;
+    storage.remove = () => { throw failure('QuotaExceededError'); };
+    await editor.discardWorkspace(record.id);
+    storage.remove = remove;
+    assert.equal(editor.store.get(record.id), null);
+    assert.equal(storage.get(LIST_KEY).list.some((entry) => entry.id === record.id), false);
+    assert.equal(trash.items.length, 1, 'text left behind does not undo the delete');
+
+    const listed = editor.store.records.length;
+    storage.set = (key, value) => { if (key === LIST_KEY) throw failure('QuotaExceededError'); set(key, value); };
+    await assert.rejects(editor.restoreTrashItem(trash.items[0], trash.items[0].payload));
+    assert.equal(editor.store.records.length, listed, 'a failed restore leaves nothing half made');
+    storage.set = set;
+    await editor.restoreTrashItem(trash.items[0], trash.items[0].payload);
+    assert.equal(editor.store.text(editor.store.records.at(-1).id).files[0].text, 'precious');
+});
+
+test('a workspace can be moved to a new window from the main one, and back', async () => {
+    const { editor, window } = await editorWith();
+    const menu = (host) => {
+        let items;
+        host.ui = { showContextMenu: (x, y, entries) => { items = entries; } };
+        WorkspaceTabs.prototype._tabMenu.call({ host, editor, _removeItem: () => ({}) }, 0, 0, editor.store.get(DRAFTS_ID));
+        return items.map((item) => item.label);
+    };
+    assert.ok(menu(editor.main).includes('Move to New Window'));
+    assert.ok(!menu(editor.main).includes('Move to Main Window'));
+    assert.ok(menu(window()).includes('Move to Main Window'));
 });

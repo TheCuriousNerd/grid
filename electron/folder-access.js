@@ -2,9 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const inside = (child, parent) => {
-    const relative = path.relative(parent, child);
-    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+const inside = (child, parent, paths = path) => {
+    const relative = paths.relative(parent, child);
+    return relative === '' || (!relative.startsWith('..') && !paths.isAbsolute(relative));
 };
 
 /**
@@ -12,15 +12,17 @@ const inside = (child, parent) => {
  * system folder, and any folder that would include the whole home folder.
  */
 export function folderRefusal(folder, { home, dataDir, platform = process.platform, env = process.env }) {
-    if (typeof folder !== 'string' || !path.isAbsolute(folder)) return 'Grid could not tell which folder this is.';
-    if (inside(folder, dataDir) || inside(dataDir, folder)) return 'This folder holds Grid’s own data.';
-    if (inside(home, folder)) return 'Choose a folder inside your home folder, not all of it.';
+    const paths = platform === 'win32' ? path.win32 : path.posix;
+    if (typeof folder !== 'string' || !paths.isAbsolute(folder)) return 'Grid could not tell which folder this is.';
+    if (paths.parse(folder).root === folder) return 'Choose a folder on this drive, not all of it.';
+    if (inside(folder, dataDir, paths) || inside(dataDir, folder, paths)) return 'This folder holds Grid’s own data.';
+    if (inside(home, folder, paths)) return 'Choose a folder inside your home folder, not all of it.';
     const system = platform === 'win32'
         ? [env.SystemRoot || 'C:\\Windows', env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramData].filter(Boolean)
         : platform === 'darwin'
             ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/etc', '/private/etc', path.join(home, 'Library')]
             : ['/usr', '/bin', '/sbin', '/etc', '/boot', '/dev', '/proc', '/sys', '/lib', '/lib64'];
-    return system.some((entry) => inside(folder, entry)) ? 'This is a system folder.' : null;
+    return system.some((entry) => inside(folder, entry, paths)) ? 'This is a system folder.' : null;
 }
 
 /**

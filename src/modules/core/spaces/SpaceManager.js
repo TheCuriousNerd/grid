@@ -2214,24 +2214,31 @@ export class SpaceManager {
             await this.unloadLayer(layerId, { clearPersisted: true });
             this.layerInfo.delete(layerId);
             this.layerOrder = this.layerOrder.filter((id) => id !== layerId);
-
+        };
+        const deleted = () => {
             this.grid.modules.emit('layer:deleted', { layerId });
             this._schedulePersist();
             return true;
         };
         const trash = this.grid.modules.get('core.storage')?.api?.trash;
-        if (!trash || layerId < 0 || !this.layerInfo.has(layerId)) return await remove();
+        if (!trash || layerId < 0 || !this.layerInfo.has(layerId)) {
+            await remove();
+            return deleted();
+        }
 
         // A layer still running in the background keeps changing, so stop it
         // first: what is copied is then what is deleted.
-        if (this.layerEntities.has(layerId)) {
+        const running = this.layerEntities.has(layerId);
+        const overlaid = this.overlayLayers.has(layerId);
+        if (running) {
             this._stagePersistedLayerSnapshot(layerId);
             this.backgroundLoadedLayers.delete(layerId);
             this._sessionBackgroundLayers.delete(layerId);
             await this.unloadLayer(layerId);
         }
         const layer = this._cloneJSON(this._snapshotLayer(layerId));
-        return await trash.discard({
+        let gone = false;
+        const discarded = trash.discard({
             module: 'core.spaces',
             kind: 'layer',
             name: layer.layerInfo?.name || `Layer ${layerId}`,
@@ -2247,8 +2254,29 @@ export class SpaceManager {
                 || JSON.stringify(this._cloneJSON(this._snapshotLayer(layerId))) !== JSON.stringify(layer)) {
                 return false;
             }
-            return await remove();
+            const info = this._cloneJSON(this.layerInfo.get(layerId));
+            const order = [...this.layerOrder];
+            await remove();
+            try {
+                await this._persistState();
+            } catch (error) {
+                this.layerInfo.set(layerId, info);
+                this.layerOrder = order;
+                if (this.persistedState?.layers) this.persistedState.layers[layerId] = layer;
+                this._reconcileLayerOrder();
+                this._schedulePersist();
+                throw error;
+            }
+            return deleted();
         });
+        try {
+            return gone = await discarded;
+        } finally {
+            if (!gone && running && layerId !== this.activeLayer) {
+                if (overlaid) this.overlayLayers.add(layerId);
+                await this.loadLayerRuntime(layerId);
+            }
+        }
     }
 
     /**

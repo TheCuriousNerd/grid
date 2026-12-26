@@ -546,9 +546,28 @@ export class InventoryManager {
                     throw new Error('Inventory changed while this was moving to Trash. Try again.');
                 }
             }
-            return await this.removeRecords(chosen.map(({ record }) => record)) > 0;
+            await this._removeSaved(chosen.map(({ record }) => record));
+            return true;
         });
         return chosen.length;
+    }
+
+    // One save for all of them, and everything back in place if it fails.
+    async _removeSaved(records) {
+        const removed = [];
+        for (const { cid, path } of records) {
+            const { children } = this.resolveFolder(path);
+            removed.push({ children, cid });
+        }
+        for (const entry of removed) {
+            entry.index = entry.children.findIndex((child) => child.cid === entry.cid);
+            [entry.meta] = entry.children.splice(entry.index, 1);
+        }
+        if (await this._changed()) return;
+        for (const { children, index, meta } of removed.reverse()) children.splice(index, 0, meta);
+        // A later save may already have been written without them.
+        await this._changed();
+        throw new Error('Inventory could not be saved, so nothing was deleted');
     }
 
     async restoreTrashItem(item, payload) {
