@@ -706,7 +706,8 @@ export function createNavigationMeshComponentDefinition() {
         type: 'navigation-mesh',
         version: 1,
         displayName: 'Navigation Mesh',
-        description: 'Builds content-addressed navigation data from explicit walkable/collider objects.',
+        description: 'Works out where objects can walk in this space.',
+        keywords: ['walk', 'path', 'floor', 'npc'],
         category: 'Navigation',
         targets: ['space'],
         allowMultiple: true,
@@ -766,7 +767,8 @@ export function createNavigationObstacleComponentDefinition() {
     return {
         type: 'navigation-obstacle', version: 1,
         displayName: 'Navigation Obstacle',
-        description: 'Invalidates cached paths through a bounded dynamic box or sphere.',
+        description: 'Makes moving objects find a way around this one.',
+        keywords: ['avoid', 'block', 'path'],
         category: 'Navigation', targets: ['object'], allowMultiple: true,
         defaultProperties: {
             navigationMesh: null, enabled: true, shape: 'box',
@@ -796,7 +798,8 @@ export function createNavigationAgentComponentDefinition() {
     return {
         type: 'navigation-agent', version: 1,
         displayName: 'Navigation Agent',
-        description: 'Moves an authoritative object along bounded paths with acceleration and avoidance.',
+        description: 'Walks the object along a path, around obstacles.',
+        keywords: ['walk', 'path', 'npc', 'move', 'follow'],
         category: 'Navigation', targets: ['object'], allowMultiple: false,
         defaultProperties: {
             navigationMesh: null, enabled: true, destinationMode: 'none', targetObject: null,
@@ -861,7 +864,8 @@ export function createPerceptionComponentDefinition() {
     return {
         type: 'ai-perception', version: 1,
         displayName: 'AI Perception',
-        description: 'Provides bounded distance, view-cone, occlusion, trigger, and message inputs.',
+        description: 'Lets this object see and hear nearby people and things.',
+        keywords: ['see', 'hear', 'sense', 'detect', 'notice', 'vision'],
         category: 'AI', targets: ['object'], allowMultiple: true,
         defaultProperties: {
             enabled: true, range: 15, minDistance: 0, fieldOfViewDegrees: 120,
@@ -899,7 +903,8 @@ export function createBehaviorTreeComponentDefinition() {
     return {
         type: 'behavior-tree', version: 1,
         displayName: 'Behavior Tree / State Graph',
-        description: 'Runs a bounded inspectable AI asset through Grid’s safe query/command capability ABI.',
+        description: 'Lets an AI plan decide what to do next.',
+        keywords: ['ai', 'npc', 'brain', 'enemy', 'decide'],
         category: 'AI', targets: ['object', 'space'], allowMultiple: true,
         defaultProperties: {
             asset: {

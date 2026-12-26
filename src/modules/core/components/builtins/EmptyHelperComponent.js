@@ -96,7 +96,8 @@ export class EmptyHelperComponentRuntime {
 export function createEmptyHelperComponentDefinition() {
     return {
         type: 'empty-helper', version: 1, displayName: 'Empty Helper', category: 'Structure',
-        description: 'A selectable empty can mark a pivot, attachment, light, effect or trigger without adding visible model geometry.',
+        description: 'Marks an invisible point for pivots, attachments, and effects.',
+        keywords: ['pivot', 'point', 'marker', 'empty', 'hinge'],
         targets: ['object'], runtimeScope: 'visible', allowMultiple: false,
         defaultProperties: { style: 'axes', size: 0.2, color: '#67d8ef', showGizmo: true },
         propertySchema: {

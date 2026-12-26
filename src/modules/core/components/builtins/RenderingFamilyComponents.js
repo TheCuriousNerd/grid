@@ -1575,7 +1575,8 @@ const POST_PROCESS_PASS_ITEM = Object.freeze({
 export function createMeshRendererComponentDefinition() {
     return {
         type: 'mesh-renderer', version: 1, displayName: 'Mesh Renderer', category: 'Rendering',
-        description: 'Controls stable material slots, render layers, shadows, ordering, and bounded presentation without replacing shared renderer state.',
+        description: 'Controls shadows, layers, and draw order.',
+        keywords: ['shadow', 'layer', 'order'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1621,7 +1622,8 @@ export function createMeshRendererComponentDefinition() {
 export function createLODGroupComponentDefinition() {
     return {
         type: 'lod-group', version: 1, displayName: 'LOD Group', category: 'Rendering',
-        description: 'Selects an authored child representation from stable distance or screen-size thresholds.',
+        description: 'Swaps in simpler models at a distance to keep the space fast.',
+        keywords: ['performance', 'distance', 'detail'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: { levels: [] },
@@ -1669,7 +1671,8 @@ export function createLODGroupComponentDefinition() {
 export function createDecalComponentDefinition() {
     return {
         type: 'decal', version: 1, displayName: 'Decal', category: 'Rendering',
-        description: 'Adds a bounded projected-surface proxy owned and budgeted by this component.',
+        description: 'Projects a picture onto nearby surfaces.',
+        keywords: ['sticker', 'poster', 'paint'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1706,7 +1709,8 @@ export function createDecalComponentDefinition() {
 export function createReflectionProbeComponentDefinition() {
     return {
         type: 'reflection-probe', version: 1, displayName: 'Reflection / Light Probe', category: 'Rendering',
-        description: 'Captures a bounded local cubemap on demand or at a throttled rate; capture data is transient.',
+        description: 'Captures the surroundings so shiny surfaces can reflect them.',
+        keywords: ['mirror', 'shiny', 'reflection'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1751,7 +1755,8 @@ export function createReflectionProbeComponentDefinition() {
 export function createRenderVisibilityComponentDefinition() {
     return {
         type: 'render-visibility', version: 1, displayName: 'Render Layer / Visibility', category: 'Rendering',
-        description: 'Applies render layers, distance visibility, and frustum policy at a bounded update rate.',
+        description: 'Hides or shows this object by layer and distance.',
+        keywords: ['hide', 'show', 'visible', 'distance'],
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
@@ -1788,7 +1793,8 @@ export function createRenderVisibilityComponentDefinition() {
 export function createPostProcessStackComponentDefinition() {
     return {
         type: 'post-process-stack', version: 1, displayName: 'Post-process Stack', category: 'Environment',
-        description: 'Declares ordered, enableable renderer-owned passes with isolated failures and bounded inputs.',
+        description: 'Adds screen effects such as bloom to this space.',
+        keywords: ['bloom', 'glow', 'blur', 'effects', 'filter'],
         targets: ['space'], allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
             enabled: true,
@@ -1866,7 +1872,8 @@ export function createPostProcessStackComponentDefinition() {
 export function createVFXGraphComponentDefinition() {
     return {
         type: 'vfx-graph', version: 1, displayName: 'VFX Graph', category: 'Effects',
-        description: 'Runs a reusable bounded multi-emitter/module VFX asset with CPU fallback, events, sub-emitters, collision, LOD, and renderer budgets.',
+        description: 'Plays a layered particle effect from a reusable file.',
+        keywords: ['explosion', 'particles', 'smoke', 'fire'],
         targets: ['object'], runtimeScope: 'visible', allowMultiple: true,
         replication: createSharedPlaybackReplication({
             commands: ['start', 'stop', 'restart', 'burst'],

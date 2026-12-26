@@ -59,6 +59,16 @@ function validateDefinition(definition) {
     return targets;
 }
 
+/** Everyday search words, most relevant first. They never affect saved data. */
+function normalizeKeywords(keywords) {
+    if (!Array.isArray(keywords)) return [];
+    const cleaned = keywords
+        .filter((keyword) => typeof keyword === 'string')
+        .map((keyword) => keyword.trim().toLocaleLowerCase())
+        .filter(Boolean);
+    return [...new Set(cleaned)].slice(0, 40);
+}
+
 /**
  * Owner-aware registry for serializable GRID component definitions.
  *
@@ -125,6 +135,7 @@ export class ComponentRegistry {
             ...definition,
             type,
             targets,
+            keywords: normalizeKeywords(definition.keywords),
             runtimeScope: ['active', 'visible', 'background'].includes(definition.runtimeScope)
                 ? definition.runtimeScope
                 : 'active',

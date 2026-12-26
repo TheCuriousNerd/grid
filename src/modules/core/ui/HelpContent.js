@@ -1076,7 +1076,9 @@ const BUILT_IN_HELP_PAGES = [
             and are copied when the object is duplicated.</p>
             <h3>Object components</h3>
             <p>Right-click an object, choose <strong>Properties</strong>, and open <strong>Components</strong>.
-            Add, enable, reorder, configure, or remove components from the editor. Cards start collapsed each
+            Click the search field for common choices, or type what you want to happen, such as
+            <em>bounce</em>, <em>glow</em>, or <em>door</em>, then press Enter or click a row to add it.
+            Enable, reorder, configure, or remove components from their cards. Cards start collapsed each
             time the editor opens; expand a card to change its settings.</p>
             <ul>
                 <li><strong>Appearance, models &amp; media</strong> — Model, Model Animation, Light, Billboard,
