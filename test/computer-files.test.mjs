@@ -279,6 +279,20 @@ test('unloading core.files mid-import gives the bytes back', async () => {
     assert.deepEqual(run.inventory.items, []);
 });
 
+test('unloading after a reload still cancels the import', async () => {
+    const run = makeFolderImport();
+    const pending = run.start();
+    run.files.destroy({ reloading: true });
+    const replacement = new FileManager(run.grid);
+    replacement._directoryStores = run.files._directoryStores;
+    replacement._runBlobGC = run.files._runBlobGC;
+    run.modules['core.files'].manager = replacement;
+    replacement.destroy();
+    await assert.rejects(pending);
+    assert.equal(run.rollbacks.length, 1);
+    assert.deepEqual(run.inventory.items, []);
+});
+
 test('a retired Inventory never writes into its replacement', async () => {
     let saves = 0;
     const run = makeFolderImport({ saveFile: async () => { saves++; return true; } });

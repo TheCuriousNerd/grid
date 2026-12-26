@@ -528,6 +528,7 @@ export class FileManager {
             }
         } else {
             this._lifecycleAbort.abort();
+            for (const work of this._directoryStores || []) work.controller?.abort();
             this._disposeLocalIngests();
             this.localIngests.clear();
             this._disposePendingDirectorySpawns();
@@ -870,7 +871,10 @@ export class FileManager {
         if (this._destroyed || !entry?.isDirectory || typeof commit !== 'function') return null;
         const owner = this.grid.modules.get('core.users')?.api
             ?.getCurrentUser?.()?.publicKey || null;
-        const work = { completedByPath: new Map(), rollbackCandidates: [] };
+        // Its own controller, carried in the shared set: after a reload the
+        // replacement manager is the one that has to cancel this.
+        const controller = new AbortController();
+        const work = { controller, completedByPath: new Map(), rollbackCandidates: [] };
         const stats = {
             files: 0, stored: 0, skipped: 0, referenceSkipped: 0,
             totalBytes: 0, completedBytes: 0
@@ -879,7 +883,7 @@ export class FileManager {
         let committed = false;
         try {
             const children = await this._ingestDirectoryEntry(entry, stats, {
-                signal: this._lifecycleAbort.signal,
+                signal: controller.signal,
                 spaceKey: this._getCurrentSpaceKey(),
                 owner,
                 shareSpace: this._getTransferSpaceBinding(),
@@ -891,7 +895,7 @@ export class FileManager {
             // A core.files reload retires this manager but not the import: the
             // bytes are shared and the replacement protects them (it adopts
             // _directoryStores). Only a real unload aborts.
-            if (this._lifecycleAbort.signal.aborted) return null;
+            if (controller.signal.aborted) return null;
             committed = await commit({ name: entry.name, children }) !== false;
             if (!committed) return null;
             this._emit('storage-changed', {
