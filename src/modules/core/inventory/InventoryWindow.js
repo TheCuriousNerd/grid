@@ -1,5 +1,12 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import {
+    canReferenceComputerFile,
+    findFileDropTarget,
+    isComputerFileDrag,
+    pickComputerFiles,
+    snapshotDroppedFiles
+} from '../files/ComputerFiles.js';
 import { describeMissingRemoval } from '../files/MissingFilesWindow.js';
 import {
     LIST_MARQUEE_CSS,
@@ -92,6 +99,10 @@ export function canOpenLocalFileInSpace(file) {
  * - Items crossing the Inventory boundary copy by default. Hold Alt to move
  *   instead; the Settings toggle can reverse those gestures.
  *   Dropping on a folder tile or crumb moves items within the inventory.
+ * - Files dragged in from the computer are stored, never placed: on the
+ *   Inventory tab they land in the folder under the pointer (or the one being
+ *   viewed), on Local Files only their bytes are kept. Add Files does the same
+ *   through the system picker.
  * - World entities drag IN via the normal entity drag: WorldInteractions
  *   dispatches 'grid:entity-drop' on the list element (marked with
  *   data-grid-entity-drop) when a carried entity is released over it.
@@ -162,6 +173,12 @@ export class InventoryWindow {
         ]) {
             this.grid.modules.on(event, refreshLocalSpaceState);
         }
+        // A drop of many files finishes storing one file at a time; settle
+        // briefly so the catalog is read once per burst, not once per file.
+        this.grid.modules.on('files:storage-changed', () => {
+            clearTimeout(this._storageRefreshTimer);
+            this._storageRefreshTimer = setTimeout(refreshLocalSpaceState, 150);
+        });
 
         // Drag-out: document-level so drops land anywhere on the 3D canvas.
         this._onDocDragOver = (e) => {
@@ -186,6 +203,32 @@ export class InventoryWindow {
         };
         document.addEventListener('dragover', this._onDocDragOver);
         document.addEventListener('drop', this._onDocDrop);
+
+        // Computer files are taken in the capture phase so the world's own
+        // drop handler never sees a file aimed at this window.
+        this._onComputerDragOver = (e) => {
+            const target = this._computerDropTarget(e);
+            this._setComputerDropHover(target?.hover || null);
+            if (!target) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'copy';
+        };
+        this._onComputerDrop = (e) => {
+            const target = this._computerDropTarget(e);
+            this._setComputerDropHover(null);
+            if (!target) return;
+            e.preventDefault();
+            e.stopPropagation();
+            // Snapshot now: the entries are unreadable after this dispatch.
+            void this._addComputerFiles(target.root, snapshotDroppedFiles(e), target.path);
+        };
+        this._onComputerDragLeave = (e) => {
+            if (e.relatedTarget === null) this._setComputerDropHover(null);
+        };
+        document.addEventListener('dragover', this._onComputerDragOver, true);
+        document.addEventListener('drop', this._onComputerDrop, true);
+        document.addEventListener('dragleave', this._onComputerDragLeave, true);
     }
 
     destroy() {
@@ -209,6 +252,11 @@ export class InventoryWindow {
         this._disposeLocalPropertiesKind = null;
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
+        document.removeEventListener('dragover', this._onComputerDragOver, true);
+        document.removeEventListener('drop', this._onComputerDrop, true);
+        document.removeEventListener('dragleave', this._onComputerDragLeave, true);
+        this._setComputerDropHover(null);
+        clearTimeout(this._storageRefreshTimer);
         document.getElementById('grid-inventory-styles')?.remove();
     }
 
@@ -332,7 +380,8 @@ export class InventoryWindow {
             canOpenInSpace: (file) => canOpenLocalFileInSpace(file),
             openInSpace: (file) => this._openLocalFileInSpace(file),
             openExternal: (file) => this._openLocalFileExternal(file),
-            saveToDisk: (file) => this.manager.saveToDisk(file)
+            saveToDisk: (file) => this.manager.saveToDisk(file),
+            placeInWorld: (file) => this._placeLocalFile(file)
         });
         return inspector.buildOptions(params);
     }
@@ -515,6 +564,7 @@ export class InventoryWindow {
                highlight across labels; an inline rename still needs it. */
             .ginv-rename { background:#1c1c28; color:#fff; border:1px solid #6366f1; border-radius:3px;
                 font:inherit; width:100%; padding:1px 3px; text-align:inherit; user-select:text; }
+            .ginv-empty-add { display:block; margin:12px auto 0; padding:6px 14px; }
             .ginv-local-summary { color:#777; font-size:11px; padding:5px 10px;
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
             .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
@@ -586,6 +636,7 @@ export class InventoryWindow {
         const root = document.createElement('div');
         root.className = 'ginv-root';
         root.dataset.gridInventoryWindow = '1';
+        root.dataset.gridFileDrop = 'window';
         // records: cid -> { meta, path } for everything currently rendered
         // (browsing: all in state.path; searching: matches across subfolders).
         root._invState = {
@@ -928,7 +979,7 @@ export class InventoryWindow {
             root._localState.view = root._localState.view === 'grid' ? 'list' : 'grid';
             this._renderLocalFiles(root);
         });
-        toolbar.append(sort, direction, view, search, refresh);
+        toolbar.append(sort, direction, view, search, refresh, this._makeAddFilesButton(root));
         pane.appendChild(toolbar);
 
         const summary = document.createElement('div');
@@ -1079,6 +1130,12 @@ export class InventoryWindow {
                     icon: 'grid:grid',
                     disabled: !selected,
                     action: () => this._applyLocalSelection(root, [])
+                },
+                { separator: true },
+                {
+                    label: 'Add Files…',
+                    icon: 'grid:plus',
+                    action: () => this._pickComputerFiles(root)
                 }
             ]);
     }
@@ -1143,7 +1200,7 @@ export class InventoryWindow {
         newFolderBtn.title = 'New folder';
         newFolderBtn.addEventListener('click', () => this._createFolder(root));
 
-        bar.append(sortSel, dirBtn, viewBtn, search, newFolderBtn);
+        bar.append(sortSel, dirBtn, viewBtn, search, newFolderBtn, this._makeAddFilesButton(root));
         root._invToolbar = { sortSel, dirBtn, viewBtn, search };
         return bar;
     }
@@ -1263,9 +1320,10 @@ export class InventoryWindow {
         } else if (state.error && !state.loaded) {
             this._appendLocalMessage(list, state.error);
         } else if (!rows.length) {
-            this._appendLocalMessage(list, query
+            const message = this._appendLocalMessage(list, query
                 ? `No local files match “${state.query.trim()}”`
                 : 'No files are stored locally yet');
+            if (!query) this._appendEmptyAddFiles(message, root);
         } else {
             for (const file of rows) {
                 const slot = document.createElement('div');
@@ -1308,6 +1366,7 @@ export class InventoryWindow {
         message.className = 'ginv-empty';
         message.textContent = text;
         list.appendChild(message);
+        return message;
     }
 
     _makeLocalFileRow(file, root = null) {
@@ -1441,6 +1500,15 @@ export class InventoryWindow {
         return true;
     }
 
+    async _placeLocalFile(file) {
+        const entity = await this.manager.placeLocalFileInWorld(file);
+        if (entity) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Placed a copy of ${file.name || 'local file'} in the world`, 2500);
+        }
+        return entity;
+    }
+
     _openLocalFileExternal(file) {
         if (file.available === false) return false;
         return this.manager.openItem(file);
@@ -1456,12 +1524,18 @@ export class InventoryWindow {
         const actions = [{ header: file.referenced ? 'Referenced local file' : 'Stored local file' }];
         if (canOpenLocalFileInSpace(file)) {
             actions.push({
-                label: 'Open in Space',
+                label: 'Open',
                 icon: is3DModelType(file.mimeType, file.name) ? 'grid:model' : 'grid:image',
                 disabled: unavailable,
                 action: () => this._openLocalFileInSpace(file)
             });
         }
+        actions.push({
+            label: 'Place in World',
+            icon: 'grid:world',
+            disabled: unavailable,
+            action: () => this._placeLocalFile(file)
+        });
         if (this.grid.modules.get('core.ui')?.api?.openGridEditor) actions.push({
             label: 'Open in Grid Editor', icon: 'grid:code', disabled: unavailable,
             action: () => this.grid.modules.get('core.ui')?.api?.openGridEditor?.({ localFile: file })
@@ -1514,7 +1588,7 @@ export class InventoryWindow {
                     + (missing ? ` · ${missing} missing` : '')
             },
             {
-                label: `Place ${available.length} in Space`,
+                label: `Place ${available.length} in World`,
                 icon: 'grid:world',
                 disabled: !available.length,
                 action: async () => {
@@ -1527,7 +1601,7 @@ export class InventoryWindow {
                 }
             },
             {
-                label: `Open ${placeable.length} in Space`,
+                label: `Open ${placeable.length}`,
                 icon: 'grid:image',
                 disabled: !placeable.length,
                 action: () => {
@@ -1643,6 +1717,7 @@ export class InventoryWindow {
                 : state.path.length
                     ? 'This folder is empty'
                     : 'Inventory is empty — drag files, folders, or module chips in';
+            if (!searching) this._appendEmptyAddFiles(empty, root);
             list.appendChild(empty);
             return;
         }
@@ -1692,6 +1767,7 @@ export class InventoryWindow {
             }
             if (!isLast) {
                 this._makeInternalDropTarget(el, root, () => crumbPath);
+                el._invDropPath = crumbPath;
             } else {
                 el.style.color = '#ddd';
             }
@@ -1822,6 +1898,7 @@ export class InventoryWindow {
 
         if (meta.isDirectory) {
             this._makeInternalDropTarget(tile, root, () => [...itemPath, meta.cid]);
+            tile._invDropPath = [...itemPath, meta.cid];
         }
         return tile;
     }
@@ -1915,6 +1992,121 @@ export class InventoryWindow {
         if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
         if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
         return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+    }
+
+    // --- Files from the computer ---
+
+    // Where a computer file dragged to this point would go, or null when the
+    // pointer is not over an Inventory window.
+    _computerDropTarget(e) {
+        if (!isComputerFileDrag(e)) return null;
+        const root = findFileDropTarget(e.target);
+        if (!root?._invState) return null;
+        const tab = root._invState.activeTab;
+        if (tab === 'local') return { root, hover: root._localList, path: null };
+        // Prefabs cannot hold loose files, so that tab stores them in
+        // Inventory like the main one rather than refusing or placing them.
+        const folder = tab === 'inventory' ? e.target.closest?.('.ginv-tile, .ginv-crumb') : null;
+        return {
+            root,
+            hover: folder?._invDropPath ? folder : root._invList,
+            path: folder?._invDropPath || root._invState.path
+        };
+    }
+
+    _setComputerDropHover(element) {
+        if (this._computerDropHover === element) return;
+        this._computerDropHover?.classList?.remove('ginv-drop-hover');
+        this._computerDropHover = element;
+        element?.classList?.add('ginv-drop-hover');
+    }
+
+    async _pickComputerFiles(root) {
+        const local = root._invState.activeTab === 'local';
+        const path = local ? null : [...root._invState.path];
+        const files = await pickComputerFiles();
+        if (!files.length || this._destroyed) return;
+        await this._addComputerFiles(root, {
+            files: files.map((file) => ({
+                file,
+                referenceEligible: canReferenceComputerFile(file)
+            })),
+            directories: []
+        }, path);
+    }
+
+    // Store files from the computer without touching the world. `path` is an
+    // Inventory folder, or null to keep only the bytes (Local Files).
+    async _addComputerFiles(root, { files, directories }, path) {
+        const total = files.length + directories.length;
+        if (!total) return;
+        const notify = (text, ms) => this.grid.modules.get('core.ui')?.api
+            ?.showNotification?.(text, ms);
+        const toInventory = path !== null;
+        const place = toInventory ? 'Inventory' : 'Local Files';
+        const plural = (count) => `${count} item${count === 1 ? '' : 's'}`;
+        if (toInventory && root._invState.activeTab !== 'inventory') {
+            this._setTab(root, 'inventory');
+        }
+        notify(`Adding ${plural(total)} to ${place}…`, 2000);
+
+        const filesApi = this.grid.modules.get('core.files')?.api;
+        const manager = this.manager;
+        let added = 0;
+        let addedName = '';
+        let skipped = 0;
+        const attempt = async (name, run) => {
+            try {
+                const result = await run();
+                if (!result) return;
+                added++;
+                addedName = name;
+                skipped += result.stats?.skipped || 0;
+            } catch (error) {
+                console.warn(`[Inventory] Could not add ${name}:`, error?.message || error);
+            }
+        };
+        for (const { file, referenceEligible = true, referencePath, referenceCaptureKey } of files) {
+            const options = { referenceEligible, referencePath, referenceCaptureKey };
+            await attempt(file.name, () => toInventory
+                ? manager.addFile(file, path, options)
+                : filesApi?.storeFile?.(file, options));
+        }
+        for (const { entry } of directories) {
+            await attempt(entry.name, () => toInventory
+                ? manager.addDirectory(entry, path)
+                : filesApi?.storeDirectory?.(entry, () => true));
+        }
+
+        const failed = total - added;
+        if (!added) {
+            notify(`Could not add ${total === 1 ? 'that item' : 'those items'} to ${place}`, 4000);
+            return;
+        }
+        notify(`Added ${added === 1 ? addedName : plural(added)} to ${place}`
+            + (failed ? ` · ${failed} could not be added` : '')
+            + (skipped ? ` · ${skipped} file${skipped === 1 ? '' : 's'} skipped` : ''),
+        failed || skipped ? 5000 : 2500);
+    }
+
+    _makeAddFilesButton(root) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ginv-btn ginv-add-files';
+        setGridIcon(button, 'plus', { size: 17 });
+        button.title = 'Add files from this device';
+        button.setAttribute('aria-label', 'Add files');
+        button.addEventListener('click', () => void this._pickComputerFiles(root));
+        return button;
+    }
+
+    _appendEmptyAddFiles(empty, root) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ginv-btn ginv-empty-add';
+        button.textContent = 'Add Files…';
+        button.addEventListener('click', () => void this._pickComputerFiles(root));
+        empty.appendChild(button);
     }
 
     // --- Drag & drop ---
@@ -2274,6 +2466,7 @@ export class InventoryWindow {
                 action: () => this._applyTileSelection(root, [])
             },
             { separator: true },
+            { label: 'Add Files…', icon: 'grid:plus', action: () => this._pickComputerFiles(root) },
             { label: 'New Folder', icon: 'grid:folderAdd', action: () => this._createFolder(root) },
             {
                 label: 'Sort By',

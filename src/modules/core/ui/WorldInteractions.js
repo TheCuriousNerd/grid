@@ -92,6 +92,8 @@ import {
     readClipboardPayload,
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
+import { canReferenceComputerFile, pickComputerFiles } from '../files/ComputerFiles.js';
+import { planBatchPlacement } from '../entities/BatchPlacement.js';
 import { createClipboardPasteWindow } from './ClipboardPasteWindow.js';
 import { enableNumberScrub } from './NumberScrub.js';
 import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
@@ -2978,6 +2980,12 @@ export class WorldInteractions {
                 action: () => this._spawnFolder(point, screenX, screenY)
             },
             {
+                label: 'Add Files…',
+                icon: 'grid:plus',
+                disabled: !canSpawn,
+                action: () => this._addComputerFiles(point)
+            },
+            {
                 label: 'Paste From Clipboard',
                 icon: 'grid:clipboard',
                 disabled: !canSpawn,
@@ -3036,7 +3044,11 @@ export class WorldInteractions {
         return this._pasteClipboardPayload(payload, this._clipboardHotkeyPosition());
     }
 
-    async _pasteClipboardPayload(payload, point, { signal, canContinue = null } = {}) {
+    async _pasteClipboardPayload(payload, point, {
+        signal,
+        canContinue = null,
+        failureText = 'Could not paste clipboard content'
+    } = {}) {
         const active = () => !this._destroyed && !signal?.aborted
             && (typeof canContinue !== 'function' || canContinue());
         const guarded = !!signal || typeof canContinue === 'function';
@@ -3047,6 +3059,8 @@ export class WorldInteractions {
             y: Number.isFinite(Number(point?.y)) ? Number(point.y) : 1,
             z: Number(point?.z) || 0
         };
+        const positions = planBatchPlacement(
+            this.grid, basePosition, payload.files.length || 1);
         let spawned = 0;
         let failed = 0;
 
@@ -3054,19 +3068,8 @@ export class WorldInteractions {
             const files = this.grid.modules.get('core.files');
             if (!files?.api?.spawnFileEntity || !active() ||
                 !this._canLocally('entity:spawn')) return null;
-            let referenceEligible = false;
-            try {
-                referenceEligible = globalThis.window?.gridDesktop
-                    ?.canReferenceFile?.(file) === true;
-            } catch {
-                // Synthetic clipboard Files and browser mode use managed copy.
-            }
-            return await files.api.spawnFileEntity(file, {
-                ...basePosition,
-                x: basePosition.x + (index % 4) * 1.2,
-                z: basePosition.z + Math.floor(index / 4) * 1.2
-            }, {
-                referenceEligible,
+            return await files.api.spawnFileEntity(file, positions[index], {
+                referenceEligible: canReferenceComputerFile(file),
                 ...(guarded ? { canCommit: () => active() && this._canLocally('entity:spawn') } : {})
             });
         };
@@ -3102,7 +3105,7 @@ export class WorldInteractions {
 
         if (!active()) return spawned;
         if (!spawned && failed) {
-            ui?.api?.showNotification?.('Could not paste clipboard content', 3000);
+            ui?.api?.showNotification?.(failureText, 3000);
         } else if (!spawned) {
             ui?.api?.showNotification?.('Clipboard is empty or unsupported', 2500);
         }
@@ -3140,6 +3143,27 @@ export class WorldInteractions {
         return await this._pasteClipboardPayload(payload, request.point, {
             canContinue: () => this._clipboardPasteRequestActive(request)
         });
+    }
+
+    // Pick files from this device and place them where the menu was opened.
+    // The picker can stay open for minutes, so the world, layer and permission
+    // it was opened with are checked again before anything is placed.
+    async _addComputerFiles(point) {
+        const context = this._clipboardPasteContext();
+        const active = () => !this._destroyed && context === this._clipboardPasteContext()
+            && this._canLocally('entity:spawn');
+        const files = await pickComputerFiles();
+        if (!files.length) return 0;
+        const notify = (text) => this.grid.modules.get('core.ui')?.api
+            ?.showNotification?.(text, 3000);
+        if (!active()) {
+            if (!this._destroyed) notify('The space changed, so no files were added');
+            return 0;
+        }
+        return await this._pasteClipboardPayload(
+            { files, text: '' },
+            { x: Number(point?.x) || 0, y: 1, z: Number(point?.z) || 0 },
+            { canContinue: active, failureText: 'Could not add those files' });
     }
 
     _clipboardPasteContext() {
@@ -7483,11 +7507,11 @@ export class WorldInteractions {
                         () => (entity.isMediaPlaying?.() ? 'Pause' : 'Play'),
                         () => entity.togglePlayback?.());
                 } else if (is3DModelFileEntity(entity)) {
-                    makeAction('model', 'Open in Space', () =>
+                    makeAction('model', 'Open', () =>
                         this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 } else if (mime.startsWith('image/') || mime.startsWith('text/') ||
                     mime === 'application/json' || mime === 'application/pdf') {
-                    makeAction('image', 'Open in Space', () =>
+                    makeAction('image', 'Open', () =>
                         this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 }
                 makeAction(
@@ -9334,7 +9358,11 @@ export class WorldInteractions {
         return excluded;
     }
 
-    // Nearest folder whose capture radius contains `position`, or null.
+    _folderCaptures(folder, position) {
+        return folder.capturesPoint?.(position) ?? position.distanceTo(folder.position) <= 1.2;
+    }
+
+    // Nearest folder that would take something dropped at `position`, or null.
     _findCaptureFolder(position, excluded) {
         const entities = this.grid.modules.get('core.entities');
         let best = null;
@@ -9342,9 +9370,8 @@ export class WorldInteractions {
 
         for (const entity of entities?.api?.getAll?.() || []) {
             if (entity.type !== 'core:directory' || excluded.has(entity.id)) continue;
-            const radius = entity.captureRadius?.() ?? 1.2;
             const distance = position.distanceTo(entity.position);
-            if (distance <= radius && distance < bestDistance) {
+            if (distance < bestDistance && this._folderCaptures(entity, position)) {
                 best = entity;
                 bestDistance = distance;
             }
@@ -9454,7 +9481,7 @@ export class WorldInteractions {
                 if (!this._isFolderDroppable(e) || !e.data?.parentDir) return false;
                 const parent = entities?.api?.get?.(e.data.parentDir);
                 if (!parent) return true; // orphaned view — promote it
-                return e.position.distanceTo(parent.position) > (parent.captureRadius?.() ?? 1.2);
+                return !this._folderCaptures(parent, e.position);
             });
         if (!outbound.length) return false;
 

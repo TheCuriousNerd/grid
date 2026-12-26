@@ -369,6 +369,7 @@ export default {
         this.api.shouldBobImportedFiles = this.api.shouldBobImportedFiles.bind(this);
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.storeFile = this.api.storeFile.bind(this);
+        this.api.storeDirectory = this.api.storeDirectory.bind(this);
         this.api.listAssetReferences = this.api.listAssetReferences.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
@@ -583,8 +584,15 @@ export default {
             return await this.manager.spawnFileEntity(file, position, safeOptions);
         },
 
-        async storeFile(file) {
-            return await this.manager.storeFile(file);
+        async storeFile(file, options = {}) {
+            const safeOptions = options && typeof options === 'object' ? options : {};
+            return await this.manager.storeFile(file, safeOptions);
+        },
+
+        // Store an OS directory's contents without a world entity. `commit`
+        // receives { name, children } and records them; return false to refuse.
+        async storeDirectory(entry, commit) {
+            return await this.manager.storeDirectory(entry, commit);
         },
 
         // Spawn a directory entity from a directory entry

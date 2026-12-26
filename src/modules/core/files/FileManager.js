@@ -3,6 +3,12 @@ import { privacy, visible } from '../users/Privacy.js';
 import { getDefaultModelUpAxis, resolveMimeType, disableImportedChildBobbing } from './FileTypeSupport.js';
 import { safeFileOpenContentType } from './FileOpenContentType.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
+import { planBatchPlacement } from '../entities/BatchPlacement.js';
+import {
+    findFileDropTarget,
+    isGridInternalDrag,
+    snapshotDroppedFiles
+} from './ComputerFiles.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { readAvatarLimits } from '../../../../shared/avatar-limits.js';
@@ -78,18 +84,6 @@ const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
     'sourcePath', 'path', 'nativePath', 'localPath', 'referencePath',
     'referenceGrantId', 'referenceCaptureKey', 'url', 'blobUrl', 'objectUrl'
 ]);
-const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
-    'application/x-grid-inventory',
-    'application/x-grid-local-file',
-    'application/x-grid-world-save',
-    'application/x-grid-module',
-    'application/x-grid-ai-dev-workspace-file',
-    'application/x-grid-component',
-    'application/x-grid-component-template',
-    'application/x-grid-object-hierarchy',
-    'application/x-grid-layer-order',
-    'application/x-grid-chat-tab'
-]);
 const IGNORED_DIRECTORY_ENTRY_NAMES = new Set(['.DS_Store']);
 
 function sharedPresentationEpochNow(grid) {
@@ -105,10 +99,7 @@ function sharedPresentationEpochNow(grid) {
         : Date.now();
 }
 
-export function isGridInternalDrag(event) {
-    return GRID_INTERNAL_DRAG_TYPES.some((type) =>
-        event?.dataTransfer?.types?.includes?.(type));
-}
+export { isGridInternalDrag };
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     // Joining a space is expected to bring its content with it: a visitor who
@@ -249,6 +240,7 @@ export class FileManager {
         this._lifecycleAbort = new AbortController();
         this._confirmationLifetime = new AbortController();
         this._recoveryControllers = new Set();
+        this._directoryStores = new Set(); // storeDirectory calls not yet committed
     }
 
     async init() {
@@ -301,7 +293,7 @@ export class FileManager {
                 keep.add(file.preparedStorage.hash);
             }
         }
-        for (const ingest of this.localIngests.values()) {
+        for (const ingest of [...this.localIngests.values(), ...(this._directoryStores || [])]) {
             if (ingest === excludedIngest) continue;
             for (const child of ingest.completedByPath?.values?.() || []) {
                 if (this._isValidHash(child?.hash)) keep.add(child.hash);
@@ -695,7 +687,7 @@ export class FileManager {
     }
 
     /**
-     * Whether a file is being dragged over a panel whose own fields take files.
+     * Whether a file is being dragged over a panel or window that takes files.
      * The overlay covers the window once shown, so look underneath it.
      */
     _overFileDropPanel(e) {
@@ -703,7 +695,7 @@ export class FileManager {
             ? document.elementsFromPoint(e.clientX, e.clientY)
                 .find((element) => !this.dropZone.contains(element))
             : e.target;
-        return !!beneath?.closest?.('[data-grid-file-drop]');
+        return !!findFileDropTarget(beneath);
     }
 
     _showDropZone(e) {
@@ -782,76 +774,31 @@ export class FileManager {
     }
 
     async _handleDrop(e) {
-        const items = Array.from(e.dataTransfer?.items || []);
-        if (!items || items.length === 0) return;
-
-        // Chromium protects the drag data store as soon as event dispatch
-        // returns. Snapshot every entry/File synchronously, before the first
-        // await, or a camera/Three.js lookup can turn a genuine OS drop into
-        // null handles and strand its short-lived Electron path grant.
-        const files = [];
-        const directories = [];
-
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            if (item.kind !== 'file') continue;
-
-            const entry = item.webkitGetAsEntry?.();
-            if (entry) {
-                if (entry.isDirectory) {
-                    directories.push({ entry, itemIndex: i });
-                } else {
-                    const file = item.getAsFile();
-                    if (file) {
-                        files.push({
-                            file,
-                            itemIndex: i,
-                            referencePath: entry.fullPath || null,
-                            referenceCaptureKey: `${String(e.timeStamp)}:${i}`
-                        });
-                    }
-                }
-            } else {
-                const file = item.getAsFile();
-                if (file) {
-                    files.push({
-                        file,
-                        itemIndex: i,
-                        referenceCaptureKey: `${String(e.timeStamp)}:${i}`
-                    });
-                }
-            }
-        }
+        const { files, directories } = snapshotDroppedFiles(e);
+        if (!files.length && !directories.length) return;
 
         // The protected handles are now retained; asynchronous world-space
         // positioning and entity creation are safe from drag-store expiry.
         const dropPosition = await this._getDropPosition(e.clientX, e.clientY);
-        const placementScaleMultiplier = this._getPlacementScaleMultiplier();
+        // Snapshot the Flatland scale once so an async multi-item drop keeps
+        // even spacing if the view zooms part-way through.
+        const positions = planBatchPlacement(
+            this.grid, dropPosition, files.length + directories.length,
+            { multiplier: this._getPlacementScaleMultiplier() });
 
-        // Spawn file entities
-        for (const {
-            file,
-            itemIndex,
-            referencePath = null,
-            referenceCaptureKey = null
-        } of files) {
-            await this.spawnFileEntity(file, this._offsetPosition(
-                dropPosition,
-                itemIndex,
-                placementScaleMultiplier
-            ), {
+        // Items keep the order they were dropped in.
+        const dropped = [...files, ...directories]
+            .sort((a, b) => a.itemIndex - b.itemIndex);
+        for (const [index, item] of dropped.entries()) {
+            if (item.entry) {
+                await this.spawnDirectoryEntity(item.entry, positions[index]);
+                continue;
+            }
+            await this.spawnFileEntity(item.file, positions[index], {
                 referenceEligible: true,
-                referencePath,
-                referenceCaptureKey
+                referencePath: item.referencePath,
+                referenceCaptureKey: item.referenceCaptureKey
             });
-        }
-
-        // Spawn directory entities
-        for (const { entry, itemIndex } of directories) {
-            await this.spawnDirectoryEntity(
-                entry,
-                this._offsetPosition(dropPosition, itemIndex, placementScaleMultiplier)
-            );
         }
 
         this._emit('files-dropped', { fileCount: files.length, directoryCount: directories.length });
@@ -877,28 +824,14 @@ export class FileManager {
         return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
     }
 
-    _offsetPosition(basePosition, index, placementScaleMultiplier = 1) {
-        // Arrange files in a grid pattern. Flatland placement scales the
-        // visuals, so scale this batch's anchor spacing by the same snapshot
-        // to keep async multi-item drops from clumping or changing mid-drop.
-        const multiplier = Number.isFinite(placementScaleMultiplier)
-            && placementScaleMultiplier > 0
-            ? placementScaleMultiplier
-            : 1;
-        const spacing = 1.2 * multiplier;
-        const col = index % 4;
-        const row = Math.floor(index / 4);
-        return {
-            x: basePosition.x + col * spacing,
-            y: basePosition.y,
-            z: basePosition.z + row * spacing
-        };
-    }
-
     // Persist a browser File/Blob through the normal content-addressed file
     // pipeline without first materializing a world entity. Inventory imports
     // use this for generated portable files such as world saves.
-    async storeFile(file) {
+    async storeFile(file, {
+        referenceEligible = false,
+        referencePath = null,
+        referenceCaptureKey = null
+    } = {}) {
         if (this._destroyed || !file || typeof file.name !== 'string') return null;
         const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const owner = currentUser?.publicKey || null;
@@ -906,10 +839,13 @@ export class FileManager {
         const stored = await this._storeFileBlob(file, {
             origin: 'owned',
             spaceKey: this._getCurrentSpaceKey(),
-            referenceEligible: false
+            referenceEligible: referenceEligible === true,
+            referencePath,
+            referenceCaptureKey
         });
         const hash = typeof stored === 'string' ? stored : stored?.hash;
         if (!hash || this._destroyed) return null;
+        this._emit('storage-changed', { reason: 'stored', hashes: [hash] });
 
         const mimeType = resolveMimeType(file.type, file.name);
         return {
@@ -922,6 +858,50 @@ export class FileManager {
             storageKind: stored?.storageKind || 'copy',
             shareCapability: await this._createShareCapability(hash, owner, shareSpace)
         };
+    }
+
+    // The folder counterpart of storeFile: store everything inside an OS
+    // directory and hand `commit` the child metadata, without a world entity.
+    // The bytes are only referenced once `commit` has recorded them, so blob
+    // cleanup is held off until it settles; a refused or failed commit gives
+    // back whatever this call newly stored.
+    async storeDirectory(entry, commit) {
+        if (this._destroyed || !entry?.isDirectory || typeof commit !== 'function') return null;
+        const owner = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const work = { completedByPath: new Map(), rollbackCandidates: [] };
+        const stats = {
+            files: 0, stored: 0, skipped: 0, referenceSkipped: 0,
+            totalBytes: 0, completedBytes: 0
+        };
+        this._directoryStores.add(work);
+        let committed = false;
+        try {
+            const children = await this._ingestDirectoryEntry(entry, stats, {
+                signal: this._lifecycleAbort.signal,
+                spaceKey: this._getCurrentSpaceKey(),
+                owner,
+                shareSpace: this._getTransferSpaceBinding(),
+                presentationEpoch: sharedPresentationEpochNow(this.grid),
+                skipReferenceSizedFiles: true,
+                completedByPath: work.completedByPath,
+                rollbackCandidates: work.rollbackCandidates
+            });
+            if (this._destroyed) return null;
+            committed = await commit({ name: entry.name, children }) !== false;
+            if (!committed) return null;
+            this._emit('storage-changed', {
+                reason: 'stored',
+                hashes: [...work.completedByPath.values()].map((child) => child.hash)
+            });
+            return { name: entry.name, children, stats };
+        } finally {
+            this._directoryStores.delete(work);
+            if (!committed && work.rollbackCandidates.length && !this._destroyed) {
+                void this._runBlobGC(work.rollbackCandidates)
+                    .catch((error) => console.warn('[Files] Directory rollback failed:', error));
+            }
+        }
     }
 
     async spawnFileEntity(file, position, {
@@ -1241,6 +1221,7 @@ export class FileManager {
             }
             console.log(`[Files] Prepared file entity: ${file.name}`);
             this._emit('file-spawned', { fileId, name: file.name, hash, storageKind });
+            this._emit('storage-changed', { reason: 'stored', hashes: [hash] });
         }).catch((error) => {
             if (controller.signal.aborted || this._destroyed) return;
             console.error('[Files] Local file ingest failed:', error);
@@ -1491,6 +1472,7 @@ export class FileManager {
                 childCount: children.length,
                 fileCount: stats.files
             });
+            this._emit('storage-changed', { reason: 'stored' });
         }).catch((error) => {
             if (controller.signal.aborted || this._destroyed) return;
             console.error('[Files] Directory ingest failed:', error);
@@ -7303,6 +7285,11 @@ export class FileManager {
 
     // Event system
     _emit(event, data) {
+        // Catalog views in other modules listen on the module bus, which
+        // survives a core.files reload; this manager's own listeners do not.
+        if (event === 'storage-changed') {
+            this.grid?.modules?.emit?.('files:storage-changed', data);
+        }
         const listeners = this.eventListeners.get(event);
         if (listeners) {
             listeners.forEach(cb => {

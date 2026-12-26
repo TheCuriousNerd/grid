@@ -59,6 +59,12 @@ layer dimensions, including late safe-area changes. Corner docking and group
 membership remain intact. Hidden layers with zero dimensions do not overwrite
 button positions. Pending layout work and observers are removed on UI teardown.
 
+## Adding files
+
+Long-press empty ground and choose **Add Files…** to pick photos or files and
+place them there. To keep files without placing them, open Inventory and tap
+its **+** button; on the Local Files tab the same button stores only the file.
+
 ## Pasting into the world
 
 Long-press empty ground and choose **Paste From Clipboard**. If the browser
@@ -71,7 +77,7 @@ is empty.
 You can also type in the box and choose **Add text** to create a text file.
 Typing alone does not place anything. Pasted file data takes precedence over a
 filename or source URL included alongside it. If the browser does not provide
-the actual file, import or drag the original file into Grid instead. A filename
+the actual file, choose **Add Files…** instead. A filename
 alone cannot recover its contents.
 
 Content uses the original ground point selected for **Paste From Clipboard**,

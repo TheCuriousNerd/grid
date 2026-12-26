@@ -532,7 +532,9 @@ const BUILT_IN_HELP_PAGES = [
                     or create cubes, spheres, pyramids, folders, and clipboard content. Press <kbd>O</kbd> to inspect
                     everything already in the space.</li>
                 <li><strong>Bring in files</strong> — drag files or folders from your computer straight into
-                    the 3D space, or press <kbd>I</kbd> to reuse a file from Inventory → Local Files.</li>
+                    the 3D space, or right-click empty ground (long-press on a phone) and choose
+                    <strong>Add Files…</strong>. To keep files without placing them, press <kbd>I</kbd> and
+                    drop them on your Inventory instead.</li>
             </ul>
             <p class="help-note">Grid stores your profile and worlds locally first. Content you place in a
             shared space can synchronize to its owner and visitors; see Sharing, Access &amp; Privacy for the boundary.</p>
@@ -956,7 +958,7 @@ const BUILT_IN_HELP_PAGES = [
             the system <strong>Paste</strong> action. You can also type in the box and choose
             <strong>Add text</strong>; typing alone does not create an object.</p>
             <p>Files supplied by the system paste take precedence over companion filenames. If the browser
-            cannot provide the actual file, import or drag the original file into Grid instead;
+            cannot provide the actual file, choose <strong>Add Files…</strong> or drag the original file into Grid instead;
             a filename alone cannot recover the file. Content is placed
             at the original ground point, with placement permission checked again before it is added.</p>
             <p><strong>Cancel</strong>, closing or minimizing the paste window, changing the world or layer,
@@ -1280,12 +1282,15 @@ const BUILT_IN_HELP_PAGES = [
             Select several rows and the drag carries all of them; their copies fan out in front of you.
             The right-click menu on a multi-selection can place, open, or save the group, skipping any row
             whose original is missing.</p>
+            <p>Files you drop from your computer onto this tab, or pick with the <strong>+</strong> button,
+            are stored here without being placed anywhere.</p>
             <p>File objects share their metadata first. Other people still see the object when their device
             does not have its bytes yet, represented by a missing-file placeholder until the bytes become
             available locally.</p>
             <p>Double-click or press <kbd>ENTER</kbd> to open a compatible text, image, PDF, or model in a
             managed 2D Grid viewer first; other types open externally. The right-click menu calls that preview
-            action <strong>Open in Space</strong>, and also offers <strong>Open External</strong>,
+            action <strong>Open</strong>. <strong>Place in World</strong> puts a copy in the 3D space
+            instead. The menu also offers <strong>Open External</strong>,
             <strong>Save to Disk</strong>, and <strong>Properties</strong>. Use the viewer's cube control if you
             later want it in 3D. Missing or changed referenced originals remain listed but cannot be opened or
             dragged.</p>

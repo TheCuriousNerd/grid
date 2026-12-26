@@ -36,7 +36,8 @@ export class LocalFileProperties {
         canOpenInSpace = () => false,
         openInSpace = null,
         openExternal = null,
-        saveToDisk = null
+        saveToDisk = null,
+        placeInWorld = null
     }) {
         this.grid = grid;
         this.hash = hash;
@@ -46,6 +47,7 @@ export class LocalFileProperties {
         this.openInSpace = openInSpace;
         this.openExternal = openExternal;
         this.saveToDisk = saveToDisk;
+        this.placeInWorld = placeInWorld;
     }
 
     buildOptions(params) {
@@ -238,8 +240,9 @@ export class LocalFileProperties {
             tools.appendChild(button);
         };
         if (this.canOpenInSpace(file)) {
-            action('Open in Space', 'Open this file in the current space', this.openInSpace);
+            action('Open', 'Open this file in a viewer window', this.openInSpace);
         }
+        action('Place in World', 'Place a copy of this file in front of you', this.placeInWorld);
         action('Open External', 'Open this file outside Grid', this.openExternal);
         action('Save to Disk', 'Download a copy of these bytes', this.saveToDisk);
         return tools;

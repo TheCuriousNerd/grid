@@ -3771,7 +3771,7 @@ test('inventory local files share the in-space and external object open flows', 
     inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, image);
     assert.deepEqual(
         menus[0].items.filter((item) => item.label).map((item) => item.label),
-        ['Open in Space', 'Open External', 'Save to Disk', 'Properties', 'Delete Local Copy…']
+        ['Open', 'Place in World', 'Open External', 'Save to Disk', 'Properties', 'Delete Local Copy…']
     );
     await menus[0].items.find((item) => item.label === 'Open External').action();
     assert.deepEqual(externallyOpened, ['reference.png']);
@@ -3860,7 +3860,7 @@ test('local file Properties opens one live catalog window per content hash', asy
     assert.deepEqual(tabs.children.map((button) => button.textContent), ['Info', 'Data']);
     assert.deepEqual(
         tools.children.map((button) => button.textContent),
-        ['Open in Space', 'Open External', 'Save to Disk']
+        ['Open', 'Place in World', 'Open External', 'Save to Disk']
     );
     const infoText = textTree(pane);
     assert.match(infoText, /poster\.png/);

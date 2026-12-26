@@ -502,6 +502,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
     directory.id = 'folder-1';
     directory.data = { owner: 'owner' };
     directory.position = new THREE.Vector3();
+    directory.rotation = new THREE.Euler(0, 0.5, 0);
+    directory.scale = new THREE.Vector3(1, 1, 1);
     directory.children = [
         {
             cid: 'new',
@@ -551,7 +553,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
     assert.equal(spawned[0].data.bob, false);
     assert.equal(spawned[0].data.showNameTag, false);
     assert.equal(spawned[0].data.showModel, false);
-    assert.equal(Object.prototype.hasOwnProperty.call(spawned[0].data, 'rotation'), false);
+    assert.ok(Math.abs(spawned[0].data.rotation.y - 0.5) < 1e-9,
+        'a child stands square on the shelf instead of turning to the camera');
     assert.equal(spawned[1].data.modelUpAxis, 'auto');
     assert.equal(directory.children[1].modelUpAxis, 'auto');
     assert.equal(spawned[2].data.autoplay, true);
@@ -569,6 +572,8 @@ test('expanded folders stage their platform above and behind the folder below', 
     directory.id = 'folder-1';
     directory.data = { owner: 'owner' };
     directory.position = new THREE.Vector3(10, 20, 30);
+    directory.rotation = new THREE.Euler();
+    directory.scale = new THREE.Vector3(1, 1, 1);
     directory.children = [{
         cid: 'nested',
         name: 'Nested',
@@ -595,11 +600,11 @@ test('expanded folders stage their platform above and behind the folder below', 
 
     await directory.expand();
 
-    assert.deepEqual(directory.platform.position.toArray(), [0, 0.35, -0.55]);
-    assert.deepEqual(directory.platformGrid.position.toArray(), [0, 0.38, -0.55]);
+    assert.deepEqual(directory.platform.position.toArray(), [0, 0.35, -0.9]);
+    assert.deepEqual(directory.platformGrid.position.toArray(), [0, 0.38, -0.9]);
     assert.equal(spawned[0].data.position.x, 10);
     assert.ok(Math.abs(spawned[0].data.position.y - 20.95) < 1e-9);
-    assert.equal(spawned[0].data.position.z, 29.45);
+    assert.equal(spawned[0].data.position.z, 29.1);
 
     directory._disposePlatform();
 });

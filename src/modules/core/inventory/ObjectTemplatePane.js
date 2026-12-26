@@ -3,7 +3,7 @@ import {
     ListMarquee,
     resolveListClickSelection
 } from '../ui/ListSelection.js';
-import { batchPlacementPosition } from './SpawnDefaults.js';
+import { planBatchPlacement } from '../entities/BatchPlacement.js';
 import { renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
 
 function templateIcon(type) {
@@ -258,11 +258,12 @@ export class ObjectTemplatePane {
         // position override still win on the axes they set.
         const placeAll = async ({ linked = false } = {}) => {
             const base = this.manager.placementBasePosition?.() ?? null;
+            const positions = base ? planBatchPlacement(this.grid, base, selected.length) : [];
             let placed = 0;
             for (const [index, template] of selected.entries()) {
                 const ok = await this._place(template, {
                     linked,
-                    position: base ? batchPlacementPosition(base, index) : null,
+                    position: positions[index] ?? null,
                     notify: false
                 });
                 if (ok) placed++;
