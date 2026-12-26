@@ -9,11 +9,11 @@ import {
     normalizeAnimationSpeed,
     resolveMimeType
 } from '../files/FileTypeSupport.js';
+import { planBatchPlacement } from '../entities/BatchPlacement.js';
 import { normalizeFolderColor } from './FolderColor.js';
 import {
     applySpawnData,
     applySpawnVector,
-    batchPlacementPosition,
     hasSpawnVector,
     normalizeSpawnDefaults
 } from './SpawnDefaults.js';
@@ -170,8 +170,9 @@ export class InventoryManager {
         return true;
     }
 
-    async addFile(file, path = []) {
-        const stored = await this.grid.modules.get('core.files')?.api?.storeFile?.(file);
+    async addFile(file, path = [], options = {}) {
+        const isCurrent = this._importContext();
+        const stored = await this.grid.modules.get('core.files')?.api?.storeFile?.(file, options);
         if (!stored?.hash) return null;
         const meta = {
             ...stored,
@@ -179,8 +180,50 @@ export class InventoryManager {
             isDirectory: false,
             addedAt: Date.now()
         };
-        const added = await this.addItems([meta], path);
-        return added ? meta : null;
+        return await this._addStoredItem(meta, path, isCurrent) ? meta : null;
+    }
+
+    // Whether this manager still owns the Inventory it had when an import
+    // began. Storing bytes can take minutes; a reload or profile switch in the
+    // meantime must not let a retired manager write to its successor's store.
+    _importContext() {
+        const filename = this._storeFilename();
+        return () => this.loaded !== false && this._storeFilename() === filename;
+    }
+
+    // Returns false, leaving nothing behind, when the item could not be saved.
+    async _addStoredItem(meta, path, isCurrent) {
+        try {
+            // The folder may have been moved or deleted while a large file
+            // stored, so find where it goes only when writing.
+            await this._recordStoredItem(meta, () => this.nearestValidPath(path), () => {
+                if (!isCurrent()) throw new Error('Inventory changed during the import');
+            });
+            return true;
+        } catch (error) {
+            console.warn(`[Inventory] Could not add ${meta.name}:`, error?.message || error);
+            return false;
+        }
+    }
+
+    // Store a folder from the user's computer, subfolders included. Returns
+    // { meta, stats } or null when nothing was added.
+    async addDirectory(entry, path = []) {
+        const isCurrent = this._importContext();
+        let meta = null;
+        const result = await this.grid.modules.get('core.files')?.api
+            ?.storeDirectory?.(entry, async ({ name, children }) => {
+                meta = {
+                    cid: crypto.randomUUID(),
+                    name: name || 'Folder',
+                    isDirectory: true,
+                    origin: 'imported',
+                    addedAt: Date.now(),
+                    children
+                };
+                return await this._addStoredItem(meta, path, isCurrent);
+            });
+        return result ? { meta, stats: result.stats } : null;
     }
 
     // Guarded import for asynchronous authoring clients. Bytes may finish
@@ -206,8 +249,20 @@ export class InventoryManager {
         check();
         if (!stored?.hash) throw new Error('Asset import did not store a file');
         const meta = { ...stored, cid: crypto.randomUUID(), isDirectory: false, addedAt: Date.now() };
+        return await this._recordStoredItem(meta, () => path, check);
+    }
+
+    // Add one item whose bytes are already stored, showing it only once it is
+    // saved. `check` throws when the caller's context is gone; `pathNow` names
+    // the folder at the moment of writing. A failed save leaves no trace.
+    async _recordStoredItem(meta, pathNow, check) {
+        const items = this.items;
+        const filename = this._storeFilename();
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const saveFile = storage?.saveFile;
         const operation = this._saving.catch(() => {}).then(async () => {
             check();
+            const path = pathNow();
             const folder = this.resolveFolder(path);
             if (!folder) throw new Error('The Inventory folder no longer exists');
             const snapshot = () => JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items }));
@@ -383,10 +438,9 @@ export class InventoryManager {
         const moving = source.children.filter((c) => wanted.has(c.cid));
         if (!moving.length) return 0;
 
-        source.children = source.children.filter((c) => !wanted.has(c.cid));
-        // resolveFolder returned the root wrapper for [] — write back through
-        // the real array reference in that case.
-        if (!fromPath.length) this.items = source.children;
+        // In place: an import being saved holds on to these same arrays.
+        source.children.splice(0, source.children.length,
+            ...source.children.filter((c) => !wanted.has(c.cid)));
         target.children.push(...moving);
         await this._changed();
         return moving.length;
@@ -450,16 +504,19 @@ export class InventoryManager {
 
     async placeRecords(records, position = null, opts = {}) {
         const spawned = [];
+        // Planned once for the whole drop, so items from different folders
+        // still land side by side rather than on each other.
+        const positions = planBatchPlacement(
+            this.grid, position || this._positionInFront(), records?.length || 0);
+        let next = 0;
         // One drop is one user action, so the groups share a single history
         // entry — each group carries its own path, since that is where undo has
         // to put its records back.
         const groups = [];
         for (const group of this._groupByPath(records)) {
-            const offset = spawned.length
-                ? batchPlacementPosition(position, spawned.length)
-                : position;
             const placed = await this._placeGroupInWorld(
-                group.cids, group.path, offset, opts);
+                group.cids, group.path, positions.slice(next, next + group.cids.length), opts);
+            next += group.cids.length;
             spawned.push(...placed.entities);
             if (placed.entities.length) groups.push({ ...placed, path: group.path });
         }
@@ -819,7 +876,9 @@ export class InventoryManager {
     // keep=true leaves the items in the inventory (copy out).
     async placeInWorld(cids, path = [], position = null, opts = {}) {
         const { entities, removed } = await this._placeGroupInWorld(
-            cids, path, position, opts);
+            cids, path,
+            planBatchPlacement(this.grid, position || this._positionInFront(), cids.length),
+            opts);
         this._registerPlacementUndo(
             this._placementLabel(entities.length), entities, removed, path);
         return entities;
@@ -828,7 +887,7 @@ export class InventoryManager {
     // The placement itself, without a history entry — placeRecords spans
     // several folder groups and registers one entry for the whole drop rather
     // than one per group.
-    async _placeGroupInWorld(cids, path = [], position = null, { keep = false } = {}) {
+    async _placeGroupInWorld(cids, path = [], positions = [], { keep = false } = {}) {
         const nothing = { entities: [], removed: [] };
         const entities = this.grid.modules.get('core.entities');
         const ui = this.grid.modules.get('core.ui');
@@ -844,12 +903,10 @@ export class InventoryManager {
         const metas = folder.children.filter((c) => cids.includes(c.cid));
         if (!metas.length) return nothing;
 
-        const base = position || this._positionInFront();
-
         const spawned = [];
         for (let i = 0; i < metas.length; i++) {
             const meta = metas[i];
-            const entity = await this._spawnManifest(meta, batchPlacementPosition(base, i));
+            const entity = await this._spawnManifest(meta, positions[i]);
             if (entity) spawned.push({ entity, cid: meta.cid });
         }
 
@@ -871,8 +928,9 @@ export class InventoryManager {
     // no inventory mutation by design: the catalog describes bytes that may
     // back any number of world entities.
     // history=false lets placeLocalFilesInWorld register one entry for a
-    // multi-row drag instead of one per row.
-    async placeLocalFileInWorld(meta, position = null, { history = true } = {}) {
+    // multi-row drag instead of one per row, and `spot` is the exact place it
+    // already planned for this row.
+    async placeLocalFileInWorld(meta, position = null, { history = true, spot = null } = {}) {
         const ui = this.grid.modules.get('core.ui');
         if (!meta || meta.available === false ||
             !/^[a-f0-9]{64}$/.test(String(meta.hash || '').toLowerCase())) return null;
@@ -898,7 +956,7 @@ export class InventoryManager {
             ...meta,
             isDirectory: false,
             mimeType: resolveMimeType(meta.mimeType, meta.name)
-        }, position || this._positionInFront());
+        }, spot || planBatchPlacement(this.grid, position || this._positionInFront(), 1)[0]);
         if (entity && history) {
             this._registerPlacementUndo(this._localFileLabel(1), [entity]);
         }
@@ -909,15 +967,14 @@ export class InventoryManager {
         return `place ${count === 1 ? 'a local file' : `${count} local files`} in world`;
     }
 
-    // Several catalog rows at once. The copies are fanned out on the same 4-wide
-    // grid stored items use, so a multi-row drag does not stack everything on
-    // one point. Rows that cannot be placed are skipped, not fatal.
+    // Several catalog rows at once, laid out side by side like stored items. Rows that cannot be placed are skipped, not fatal.
     async placeLocalFilesInWorld(metas = [], position = null) {
-        const base = position || this._positionInFront();
+        const spots = planBatchPlacement(
+            this.grid, position || this._positionInFront(), metas.length);
         const spawned = [];
         for (const meta of metas) {
             const entity = await this.placeLocalFileInWorld(
-                meta, batchPlacementPosition(base, spawned.length), { history: false });
+                meta, null, { history: false, spot: spots[spawned.length] });
             if (entity) spawned.push(entity);
         }
         this._registerPlacementUndo(this._localFileLabel(spawned.length), spawned);

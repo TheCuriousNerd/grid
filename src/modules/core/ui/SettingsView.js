@@ -656,7 +656,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             inventory,
             'inventoryCopyOnDragOut',
             'Copy items in and out',
-            'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
+            'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy. Place in World follows this setting too.'
         );
 
         const deletion = makeSection('Object Deletion');

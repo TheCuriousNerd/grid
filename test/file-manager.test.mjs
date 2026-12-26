@@ -6018,6 +6018,8 @@ function makePendingFolder(children) {
         id: 'pending-expand-folder',
         data: { name: 'Pending', owner: 'local-key' },
         position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
         children,
         childEntities: [],
         childContainer: new THREE.Group(),

@@ -1467,7 +1467,7 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Add Files…', 'Paste From Clipboard', 'Prefabs…']
     );
     items.find((item) => item.label === 'Go To').action();
     assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);

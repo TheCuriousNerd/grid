@@ -3,8 +3,9 @@ import {
     ListMarquee,
     resolveListClickSelection
 } from '../ui/ListSelection.js';
-import { batchPlacementPosition } from './SpawnDefaults.js';
-import { renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
+import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
+import { planBatchPlacement } from '../entities/BatchPlacement.js';
+import { renderIconValue } from '../ui/icons/GridIcon.js';
 
 function templateIcon(type) {
     return {
@@ -46,41 +47,6 @@ export class ObjectTemplatePane {
 
         const toolbar = document.createElement('div');
         toolbar.className = 'ginv-toolbar';
-        const sort = document.createElement('select');
-        sort.title = 'Sort Prefabs';
-        for (const [value, label] of [
-            ['name', 'Name'],
-            ['type', 'Type'],
-            ['recent', 'Recent']
-        ]) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = label;
-            sort.appendChild(option);
-        }
-        sort.value = pane._templateState.sortBy;
-        sort.addEventListener('change', () => {
-            pane._templateState.sortBy = sort.value;
-            this.render(pane);
-        });
-        const direction = document.createElement('button');
-        direction.type = 'button';
-        direction.className = 'ginv-btn ginv-sort-direction';
-        direction.addEventListener('click', () => {
-            pane._templateState.sortDirection =
-                pane._templateState.sortDirection === 'asc' ? 'desc' : 'asc';
-            this.render(pane);
-        });
-        const view = document.createElement('button');
-        view.type = 'button';
-        view.className = 'ginv-btn';
-        setGridIcon(view, 'list', { size: 17 });
-        view.title = 'Switch to list view';
-        view.setAttribute('aria-label', 'Switch to list view');
-        view.addEventListener('click', () => {
-            pane._templateState.view = pane._templateState.view === 'grid' ? 'list' : 'grid';
-            this.render(pane);
-        });
         const search = document.createElement('input');
         search.type = 'search';
         search.className = 'ginv-search';
@@ -92,8 +58,22 @@ export class ObjectTemplatePane {
             this.render(pane);
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
-        toolbar.append(sort, direction, view, search);
-        pane._templateToolbar = { sort, direction, view, search };
+        const state = pane._templateState;
+        const apply = (changes) => {
+            Object.assign(state, changes);
+            this.render(pane);
+        };
+        const menu = makeListMenuButton(this.grid, () => listViewMenuItems({
+            sorts: [['name', 'Name'], ['type', 'Type'], ['recent', 'Recent']],
+            sortBy: state.sortBy,
+            descending: state.sortDirection === 'desc',
+            view: state.view,
+            setSort: (sortBy) => apply({ sortBy }),
+            setDescending: (value) => apply({ sortDirection: value ? 'desc' : 'asc' }),
+            setView: (view) => apply({ view })
+        }));
+        toolbar.append(search, menu);
+        pane._templateToolbar = { search, menu };
 
         const summary = document.createElement('div');
         summary.className = 'ginv-local-summary';
@@ -258,11 +238,12 @@ export class ObjectTemplatePane {
         // position override still win on the axes they set.
         const placeAll = async ({ linked = false } = {}) => {
             const base = this.manager.placementBasePosition?.() ?? null;
+            const positions = base ? planBatchPlacement(this.grid, base, selected.length) : [];
             let placed = 0;
             for (const [index, template] of selected.entries()) {
                 const ok = await this._place(template, {
                     linked,
-                    position: base ? batchPlacementPosition(base, index) : null,
+                    position: positions[index] ?? null,
                     notify: false
                 });
                 if (ok) placed++;
@@ -315,23 +296,6 @@ export class ObjectTemplatePane {
         const gridView = pane._templateState?.view !== 'list';
         list.classList.toggle('ginv-grid', gridView);
         list.classList.toggle('ginv-rows', !gridView);
-        const view = pane._templateToolbar?.view;
-        if (view) {
-            setGridIcon(view, gridView ? 'list' : 'grid', { size: 17 });
-            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
-            view.setAttribute('aria-label', view.title);
-        }
-        const direction = pane._templateToolbar?.direction;
-        if (direction) {
-            const ascending = pane._templateState.sortDirection !== 'desc';
-            setGridIcon(direction, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
-            direction.title = ascending
-                ? 'Ascending — click to sort descending'
-                : 'Descending — click to sort ascending';
-            direction.setAttribute('aria-label',
-                `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
-            direction.dataset.direction = ascending ? 'asc' : 'desc';
-        }
         const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
         const directionMultiplier = pane._templateState.sortDirection === 'desc' ? -1 : 1;
         const templates = this.manager.list()

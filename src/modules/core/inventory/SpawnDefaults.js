@@ -95,23 +95,6 @@ export function applySpawnVector(base, overrides, fallback) {
     return result;
 }
 
-// A batch placement fans its copies out on a 4-wide grid rather than stacking
-// them on one point. Stored items, Local Files, and Prefabs share the spacing,
-// so placing a group looks the same wherever the group was selected. Authored
-// spawn-default axes still win over these offsets — they are applied later, by
-// applySpawnVector.
-export const BATCH_PLACEMENT_SPACING = 1.2;
-export const BATCH_PLACEMENT_COLUMNS = 4;
-
-export function batchPlacementPosition(base, index) {
-    return {
-        x: (base?.x ?? 0) + (index % BATCH_PLACEMENT_COLUMNS) * BATCH_PLACEMENT_SPACING,
-        y: base?.y ?? 1,
-        z: (base?.z ?? 0)
-            + Math.floor(index / BATCH_PLACEMENT_COLUMNS) * BATCH_PLACEMENT_SPACING
-    };
-}
-
 export function hasSpawnVector(raw) {
     return AXES.some((axis) => {
         const value = raw?.[axis];

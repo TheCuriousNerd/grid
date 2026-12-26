@@ -170,7 +170,7 @@ export function releaseParentAttachmentPose(entity) {
     if (entity) entity._parentAttachmentClaimedAt = null;
 }
 
-function parentAttachmentOwnsMeshTransform(entity) {
+export function parentAttachmentOwnsMeshTransform(entity) {
     if (entity?._suspendParentAttachment === true) return false;
     const components = entity?.data?.components;
     if (!Array.isArray(components)) return false;

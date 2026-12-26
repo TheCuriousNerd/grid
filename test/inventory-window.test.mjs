@@ -403,7 +403,7 @@ function createHarness(t, {
 
     const manager = {
         prefs,
-        copyOnDragOut: false,
+        copyOnDragOut: true,
         isVisiting: () => false,
         nearestValidPath: (path) => path,
         listPath: () => [{ name: 'Inventory' }],
@@ -414,8 +414,9 @@ function createHarness(t, {
         setPref: (key, value) => { prefs[key] = value; },
         moveRecords: () => {},
         removeRecords: async (records) => records.length,
-        placeRecords: async (records) => {
+        placeRecords: async (records, _position, opts) => {
             placed.push(...records);
+            placed.lastKeep = opts?.keep;
             return records;
         },
         placeLocalFilesInWorld: async (metas) => {
@@ -1378,44 +1379,55 @@ async function openLocalTab(harness) {
     await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-test('Local Files has search plus independent sort direction and list/grid controls', async (t) => {
+// Open a tab's ⋮ menu and return a way to read and choose its rows.
+function openListMenu(harness, toolbar) {
+    toolbar.menu.dispatch('click');
+    const items = harness.contextMenus.at(-1).entries;
+    return {
+        labels: items.filter((item) => item.label).map((item) => item.label),
+        ticked: items.filter((item) => item.checked).map((item) => item.label),
+        choose: (label) => items.find((item) => item.label === label).action()
+    };
+}
+
+test('every tab keeps sort and view in one menu, leaving search and its actions', async (t) => {
+    const harness = createHarness(t, { prefabs: [makePrefab('p1', 'Bench')] });
+    await openLocalTab(harness);
+    const { root } = harness;
+    for (const [{ search, menu }, buttons] of [
+        [root._invToolbar, 3], [root._localToolbar, 2], [root._templatePane._templateToolbar, 1]
+    ]) {
+        const row = search.parentNode.children;
+        assert.equal(row[0], search);
+        assert.equal(row.at(-1), menu);
+        assert.equal(row.length - 1, buttons);
+        assert.equal(menu.getAttribute('aria-label'), 'Sort and view options');
+    }
+    const inventory = openListMenu(harness, root._invToolbar);
+    assert.deepEqual(inventory.labels,
+        ['Name', 'Type', 'Size', 'Date added', 'Reverse order', 'Grid', 'List']);
+    assert.deepEqual(inventory.ticked, ['Name', 'Grid']);
+});
+
+test('Local Files sorts and switches view from its own menu', async (t) => {
     const harness = createHarness(t, {
-        localFiles: [
-            makeLocalFile('1', 'one.png'),
-            makeLocalFile('2', 'two.png')
-        ]
+        localFiles: [makeLocalFile('1', 'one.png'), makeLocalFile('2', 'two.png')]
     });
     await openLocalTab(harness);
+    const names = () => harness.root._localList
+        .querySelectorAll('.ginv-local-name').map((row) => row.textContent);
+    const menu = () => openListMenu(harness, harness.root._localToolbar);
+    assert.deepEqual(names(), ['one.png', 'two.png']);
+    assert.deepEqual(menu().ticked, ['Name', 'List']);
 
-    const { search, direction, view } = harness.root._localToolbar;
-    assert.equal(search.type, 'search');
-    assert.equal(direction.children[0].dataset.icon, 'arrowUp');
-    assert.equal(direction.dataset.direction, 'asc');
-    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
-    assert.deepEqual(
-        harness.root._localList.querySelectorAll('.ginv-local-name').map((row) => row.textContent),
-        ['one.png', 'two.png']
-    );
-
-    direction.dispatch('click');
-    assert.equal(harness.root._localState.sortDirection, 'desc');
-    assert.equal(direction.children[0].dataset.icon, 'arrowDown');
-    assert.equal(direction.dataset.direction, 'desc');
-    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
-    assert.deepEqual(
-        harness.root._localList.querySelectorAll('.ginv-local-name').map((row) => row.textContent),
-        ['two.png', 'one.png']
-    );
-
-    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
-    assert.equal(harness.root._localList.classList.contains('ginv-rows'), true);
-
-    view.dispatch('click');
-    assert.equal(harness.root._localState.view, 'grid');
+    menu().choose('Reverse order');
+    assert.deepEqual(names(), ['two.png', 'one.png']);
+    menu().choose('Grid');
     assert.equal(harness.root._localList.classList.contains('ginv-grid'), true);
-    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+    assert.deepEqual(menu().ticked, ['Name', 'Reverse order', 'Grid']);
+    assert.ok(menu().labels.includes('Refresh'));
     assert.equal(harness.manager.prefs.view, 'grid',
-        'the Local Files toggle does not change the Inventory tab preference');
+        'the Local Files view does not change the Inventory tab preference');
 });
 
 test('Local Files rows use the same image and video thumbnail path', async (t) => {
@@ -1442,7 +1454,7 @@ test('Local Files icon view keeps grid-track whitespace available for box select
             makeLocalFile(String(index + 1), `${name}.png`))
     });
     await openLocalTab(harness);
-    harness.root._localToolbar.view.dispatch('click');
+    openListMenu(harness, harness.root._localToolbar).choose('Grid');
 
     const list = harness.root._localList;
     list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
@@ -1727,33 +1739,18 @@ function makePrefab(id, name) {
     return { id, name, type: 'core:cube', updatedAt: 0, preview: { objectCount: 1 } };
 }
 
-test('Prefabs has matching sort, search, and independent grid/list controls', (t) => {
-    const harness = createHarness(t, {
-        prefabs: [makePrefab('p1', 'Bench')]
-    });
+test('Prefabs sorts and switches view from its own menu', (t) => {
+    const harness = createHarness(t, { prefabs: [makePrefab('p1', 'Bench')] });
     harness.window._setTab(harness.root, 'templates');
     const pane = harness.root._templatePane;
-    const { search, sort, direction, view } = pane._templateToolbar;
-
-    assert.equal(search.type, 'search');
-    assert.equal(sort.value, 'recent');
-    assert.equal(direction.dataset.direction, 'desc');
-    assert.equal(pane._templateList.classList.contains('ginv-grid'), true);
-    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
-
-    sort.value = 'name';
-    sort.dispatch('change');
-    assert.deepEqual(prefabCards(harness.root).map((card) => card.dataset.prefabId), ['p1']);
-    direction.dispatch('click');
-    assert.equal(pane._templateState.sortDirection, 'asc');
-    assert.equal(direction.dataset.direction, 'asc');
-
-    view.dispatch('click');
-    assert.equal(pane._templateState.view, 'list');
+    const menu = () => openListMenu(harness, pane._templateToolbar);
+    assert.deepEqual(menu().ticked, ['Recent', 'Reverse order', 'Grid']);
+    menu().choose('Name');
+    menu().choose('Reverse order');
+    menu().choose('List');
+    assert.deepEqual(menu().ticked, ['Name', 'List']);
     assert.equal(pane._templateList.classList.contains('ginv-rows'), true);
-    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
-    assert.equal(harness.manager.prefs.view, 'grid',
-        'the Prefabs toggle does not change the Inventory tab preference');
+    assert.equal(harness.manager.prefs.view, 'grid');
 });
 
 test('Local Files and Prefabs icon views share Inventory tile geometry', async (t) => {
@@ -1762,7 +1759,7 @@ test('Local Files and Prefabs icon views share Inventory tile geometry', async (
         prefabs: [makePrefab('p1', 'Bench')]
     });
     await openLocalTab(harness);
-    harness.root._localToolbar.view.dispatch('click');
+    openListMenu(harness, harness.root._localToolbar).choose('Grid');
 
     const css = harness.document.getElementById('grid-inventory-styles').textContent;
     assert.match(css,
@@ -1977,4 +1974,33 @@ test('VRM file menus import through the live Cyberdeck API and leave other file 
     assert.deepEqual(calls.at(-1).source, { kind: 'local', file: local });
     h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, { ...local, available: false });
     assert.equal(h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').disabled, true);
+});
+
+test('the computer-file highlight survives crossing the list contents', (t) => {
+    const harness = createHarness(t);
+    const list = harness.root._invList;
+    harness.window._setComputerDropHover(list);
+    // Leaving the empty message bubbles a dragleave through the list, which
+    // clears the highlight that Grid's own item drags use.
+    list.dispatch('dragleave');
+    assert.equal(list.classList.contains('ginv-file-hover'), true);
+    harness.window._setComputerDropHover(null);
+    assert.equal(list.classList.contains('ginv-file-hover'), false);
+});
+
+test('Place in World keeps the stored item unless copying is switched off', async (t) => {
+    const harness = createHarness(t, { items: [makeItem('c0', 'a.txt')] });
+    const choose = async (label) => {
+        tiles(harness.root)[0].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+        await harness.contextMenus.at(-1).entries.find((entry) => entry.label === label).action();
+        return harness.placed.lastKeep;
+    };
+    assert.equal(await choose('Place in World'), true);
+    assert.match(harness.notifications.at(-1), /kept in inventory/);
+
+    harness.manager.copyOnDragOut = false;
+    assert.equal(await choose('Move to World'), false);
+
+    harness.manager.isVisiting = () => true;
+    assert.equal(await choose('Place in World'), true, 'a visited layer may still refuse the item');
 });

@@ -1,5 +1,12 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import {
+    canReferenceComputerFile,
+    findFileDropTarget,
+    isComputerFileDrag,
+    pickComputerFiles,
+    snapshotDroppedFiles
+} from '../files/ComputerFiles.js';
 import { describeMissingRemoval } from '../files/MissingFilesWindow.js';
 import {
     LIST_MARQUEE_CSS,
@@ -16,6 +23,7 @@ import {
 import { attachFilePreview } from './FileInfoFormat.js';
 import { folderColor } from './FolderColor.js';
 import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
+import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
@@ -92,6 +100,10 @@ export function canOpenLocalFileInSpace(file) {
  * - Items crossing the Inventory boundary copy by default. Hold Alt to move
  *   instead; the Settings toggle can reverse those gestures.
  *   Dropping on a folder tile or crumb moves items within the inventory.
+ * - Files dragged in from the computer are stored, never placed: on the
+ *   Inventory tab they land in the folder under the pointer (or the one being
+ *   viewed), on Local Files only their bytes are kept. Add Files does the same
+ *   through the system picker.
  * - World entities drag IN via the normal entity drag: WorldInteractions
  *   dispatches 'grid:entity-drop' on the list element (marked with
  *   data-grid-entity-drop) when a carried entity is released over it.
@@ -162,6 +174,12 @@ export class InventoryWindow {
         ]) {
             this.grid.modules.on(event, refreshLocalSpaceState);
         }
+        // A drop of many files finishes storing one file at a time; settle
+        // briefly so the catalog is read once per burst, not once per file.
+        this.grid.modules.on('files:storage-changed', () => {
+            clearTimeout(this._storageRefreshTimer);
+            this._storageRefreshTimer = setTimeout(refreshLocalSpaceState, 150);
+        });
 
         // Drag-out: document-level so drops land anywhere on the 3D canvas.
         this._onDocDragOver = (e) => {
@@ -186,6 +204,32 @@ export class InventoryWindow {
         };
         document.addEventListener('dragover', this._onDocDragOver);
         document.addEventListener('drop', this._onDocDrop);
+
+        // Computer files are taken in the capture phase so the world's own
+        // drop handler never sees a file aimed at this window.
+        this._onComputerDragOver = (e) => {
+            const target = this._computerDropTarget(e);
+            this._setComputerDropHover(target?.hover || null);
+            if (!target) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'copy';
+        };
+        this._onComputerDrop = (e) => {
+            const target = this._computerDropTarget(e);
+            this._setComputerDropHover(null);
+            if (!target) return;
+            e.preventDefault();
+            e.stopPropagation();
+            // Snapshot now: the entries are unreadable after this dispatch.
+            void this._addComputerFiles(target.root, snapshotDroppedFiles(e), target.path);
+        };
+        this._onComputerDragLeave = (e) => {
+            if (e.relatedTarget === null) this._setComputerDropHover(null);
+        };
+        document.addEventListener('dragover', this._onComputerDragOver, true);
+        document.addEventListener('drop', this._onComputerDrop, true);
+        document.addEventListener('dragleave', this._onComputerDragLeave, true);
     }
 
     destroy() {
@@ -209,6 +253,11 @@ export class InventoryWindow {
         this._disposeLocalPropertiesKind = null;
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
+        document.removeEventListener('dragover', this._onComputerDragOver, true);
+        document.removeEventListener('drop', this._onComputerDrop, true);
+        document.removeEventListener('dragleave', this._onComputerDragLeave, true);
+        this._setComputerDropHover(null);
+        clearTimeout(this._storageRefreshTimer);
         document.getElementById('grid-inventory-styles')?.remove();
     }
 
@@ -332,7 +381,8 @@ export class InventoryWindow {
             canOpenInSpace: (file) => canOpenLocalFileInSpace(file),
             openInSpace: (file) => this._openLocalFileInSpace(file),
             openExternal: (file) => this._openLocalFileExternal(file),
-            saveToDisk: (file) => this.manager.saveToDisk(file)
+            saveToDisk: (file) => this.manager.saveToDisk(file),
+            placeInWorld: (file) => this._placeLocalFile(file)
         });
         return inspector.buildOptions(params);
     }
@@ -457,6 +507,10 @@ export class InventoryWindow {
             .ginv-btn { background:#2a2a3a; color:#ccc; border:1px solid #444; border-radius:4px;
                 font:inherit; padding:2px 7px; cursor:pointer; line-height:1.5; }
             .ginv-btn:hover { background:#34344a; color:#fff; }
+            @media (pointer: coarse) {
+                .ginv-toolbar .ginv-btn { min-width:38px; min-height:34px; }
+                .ginv-toolbar .ginv-search { min-height:34px; }
+            }
             .ginv-search { flex:1 1 80px; min-width:56px; width:0; background:#2a2a3a; color:#ddd;
                 border:1px solid #444; border-radius:4px; font:inherit; padding:2px 7px; }
             .ginv-search::placeholder { color:#666; }
@@ -465,7 +519,7 @@ export class InventoryWindow {
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; color:#aaa; flex-wrap:wrap; }
             .ginv-crumb { cursor:pointer; padding:1px 5px; border-radius:4px; white-space:nowrap;
                 max-width:110px; overflow:hidden; text-overflow:ellipsis; }
-            .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover { background:rgba(99,102,241,0.3); color:#fff; }
+            .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover, .ginv-crumb.ginv-file-hover { background:rgba(99,102,241,0.3); color:#fff; }
             .ginv-count { margin-left:auto; color:#666; font-size:11px; white-space:nowrap; }
             .ginv-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
                 scrollbar-width:thin; scrollbar-color:#555 transparent; align-content:start;
@@ -487,7 +541,8 @@ export class InventoryWindow {
             .ginv-list.ginv-grid > .ginv-tile-slot > .ginv-tile { box-sizing:border-box;
                 flex:0 1 auto; min-width:72px; max-width:100%; }
             .ginv-list.ginv-rows > .ginv-tile-slot { display:contents; }
-            .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover {
+            .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover,
+            .ginv-list.ginv-file-hover, .ginv-local-list.ginv-file-hover {
                 outline:2px dashed #6366f1; outline-offset:-3px;
                 background:rgba(99,102,241,0.08); }
             .ginv-tile { display:flex; align-items:center; border-radius:6px; cursor:pointer;
@@ -497,7 +552,7 @@ export class InventoryWindow {
             .ginv-rows .ginv-tile { gap:8px; padding:4px 8px; }
             .ginv-tile:hover { background:rgba(99,102,241,0.15); }
             .ginv-tile.ginv-selected { background:rgba(99,102,241,0.28); border-color:#6366f1; }
-            .ginv-tile.ginv-drop-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
+            .ginv-tile.ginv-drop-hover, .ginv-tile.ginv-file-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
             .ginv-preview { display:flex; align-items:center; justify-content:center;
                 width:64px; height:46px; flex:0 0 auto; border-radius:5px;
                 background:rgba(15,23,42,0.5); overflow:hidden; }
@@ -515,6 +570,7 @@ export class InventoryWindow {
                highlight across labels; an inline rename still needs it. */
             .ginv-rename { background:#1c1c28; color:#fff; border:1px solid #6366f1; border-radius:3px;
                 font:inherit; width:100%; padding:1px 3px; text-align:inherit; user-select:text; }
+            .ginv-empty-add { display:block; margin:12px auto 0; padding:6px 14px; }
             .ginv-local-summary { color:#777; font-size:11px; padding:5px 10px;
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
             .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
@@ -586,6 +642,7 @@ export class InventoryWindow {
         const root = document.createElement('div');
         root.className = 'ginv-root';
         root.dataset.gridInventoryWindow = '1';
+        root.dataset.gridFileDrop = 'window';
         // records: cid -> { meta, path } for everything currently rendered
         // (browsing: all in state.path; searching: matches across subfolders).
         root._invState = {
@@ -884,52 +941,32 @@ export class InventoryWindow {
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
 
-        const sort = document.createElement('select');
-        sort.title = 'Sort local files';
-        for (const [value, label] of [
-            ['name', 'Name'],
-            ['size', 'Size'],
-            ['recent', 'Recent'],
-            ['storage', 'Storage']
-        ]) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = label;
-            sort.appendChild(option);
-        }
-        sort.addEventListener('change', () => {
-            root._localState.sortBy = sort.value;
+        const state = root._localState;
+        const apply = (changes) => {
+            Object.assign(state, changes);
             this._renderLocalFiles(root);
-        });
-
-        const direction = document.createElement('button');
-        direction.type = 'button';
-        direction.className = 'ginv-btn ginv-sort-direction';
-        direction.addEventListener('click', () => {
-            root._localState.sortDirection =
-                root._localState.sortDirection === 'asc' ? 'desc' : 'asc';
-            this._renderLocalFiles(root);
-        });
-
-        const refresh = document.createElement('button');
-        refresh.type = 'button';
-        refresh.className = 'ginv-btn';
-        setGridIcon(refresh, 'refresh', { size: 17 });
-        refresh.title = 'Refresh local files';
-        refresh.setAttribute('aria-label', 'Refresh local files');
-        refresh.addEventListener('click', () => void this._refreshLocalFiles(root));
-
-        const view = document.createElement('button');
-        view.type = 'button';
-        view.className = 'ginv-btn';
-        view.title = 'Switch to grid view';
-        view.setAttribute('aria-label', 'Switch to grid view');
-        view.addEventListener('click', () => {
-            root._localState.view = root._localState.view === 'grid' ? 'list' : 'grid';
-            this._renderLocalFiles(root);
-        });
-        toolbar.append(sort, direction, view, search, refresh);
+        };
+        const menu = makeListMenuButton(this.grid, () => [
+            ...listViewMenuItems({
+                sorts: [['name', 'Name'], ['size', 'Size'], ['recent', 'Recent'], ['storage', 'Storage']],
+                sortBy: state.sortBy,
+                descending: state.sortDirection === 'desc',
+                view: state.view,
+                setSort: (sortBy) => apply({ sortBy }),
+                setDescending: (value) => apply({ sortDirection: value ? 'desc' : 'asc' }),
+                setView: (view) => apply({ view })
+            }),
+            { separator: true },
+            {
+                label: 'Refresh',
+                icon: 'grid:refresh',
+                disabled: state.loading,
+                action: () => void this._refreshLocalFiles(root)
+            }
+        ]);
+        toolbar.append(search, this._makeAddFilesButton(root), menu);
         pane.appendChild(toolbar);
+        root._localToolbar = { search, menu };
 
         const summary = document.createElement('div');
         summary.className = 'ginv-local-summary';
@@ -957,7 +994,6 @@ export class InventoryWindow {
         });
         pane.appendChild(list);
         root._localList = list;
-        root._localToolbar = { search, sort, direction, view, refresh };
         this._renderLocalFiles(root);
         return pane;
     }
@@ -1079,6 +1115,12 @@ export class InventoryWindow {
                     icon: 'grid:grid',
                     disabled: !selected,
                     action: () => this._applyLocalSelection(root, [])
+                },
+                { separator: true },
+                {
+                    label: 'Add Files…',
+                    icon: 'grid:plus',
+                    action: () => this._pickComputerFiles(root)
                 }
             ]);
     }
@@ -1086,29 +1128,6 @@ export class InventoryWindow {
     _buildToolbar(root) {
         const bar = document.createElement('div');
         bar.className = 'ginv-toolbar';
-
-        const sortSel = document.createElement('select');
-        sortSel.title = 'Sort by';
-        for (const [value, label] of [['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']]) {
-            const opt = document.createElement('option');
-            opt.value = value;
-            opt.textContent = label;
-            sortSel.appendChild(opt);
-        }
-        sortSel.value = this.manager.prefs.sortBy;
-        sortSel.addEventListener('change', () => this.manager.setPref('sortBy', sortSel.value));
-
-        const dirBtn = document.createElement('button');
-        dirBtn.className = 'ginv-btn';
-        dirBtn.title = 'Toggle sort direction';
-        dirBtn.addEventListener('click', () =>
-            this.manager.setPref('sortDir', this.manager.prefs.sortDir === 'asc' ? 'desc' : 'asc'));
-
-        const viewBtn = document.createElement('button');
-        viewBtn.className = 'ginv-btn';
-        viewBtn.title = 'Toggle grid/list view';
-        viewBtn.addEventListener('click', () =>
-            this.manager.setPref('view', this.manager.prefs.view === 'grid' ? 'list' : 'grid'));
 
         const search = document.createElement('input');
         search.type = 'search';
@@ -1143,8 +1162,20 @@ export class InventoryWindow {
         newFolderBtn.title = 'New folder';
         newFolderBtn.addEventListener('click', () => this._createFolder(root));
 
-        bar.append(sortSel, dirBtn, viewBtn, search, newFolderBtn);
-        root._invToolbar = { sortSel, dirBtn, viewBtn, search };
+        const menu = makeListMenuButton(this.grid, () => {
+            const { prefs } = this.manager;
+            return listViewMenuItems({
+                sorts: [['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']],
+                sortBy: prefs.sortBy,
+                descending: prefs.sortDir === 'desc',
+                view: prefs.view,
+                setSort: (value) => this.manager.setPref('sortBy', value),
+                setDescending: (value) => this.manager.setPref('sortDir', value ? 'desc' : 'asc'),
+                setView: (value) => this.manager.setPref('view', value)
+            });
+        });
+        bar.append(search, newFolderBtn, this._makeAddFilesButton(root), menu);
+        root._invToolbar = { search, menu };
         return bar;
     }
 
@@ -1215,23 +1246,6 @@ export class InventoryWindow {
         const gridView = state.view === 'grid';
         list.classList.toggle('ginv-grid', gridView);
         list.classList.toggle('ginv-rows', !gridView);
-        const view = root._localToolbar?.view;
-        if (view) {
-            setGridIcon(view, gridView ? 'list' : 'grid', { size: 17 });
-            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
-            view.setAttribute('aria-label', view.title);
-        }
-        const direction = root._localToolbar?.direction;
-        if (direction) {
-            const ascending = state.sortDirection !== 'desc';
-            setGridIcon(direction, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
-            direction.title = ascending
-                ? 'Ascending — click to sort descending'
-                : 'Descending — click to sort ascending';
-            direction.setAttribute('aria-label',
-                `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
-            direction.dataset.direction = ascending ? 'asc' : 'desc';
-        }
         const rows = state.rows.filter((file) => {
             if (!query) return true;
             return [file.name, file.hash, ...(file.aliases || [])]
@@ -1263,9 +1277,10 @@ export class InventoryWindow {
         } else if (state.error && !state.loaded) {
             this._appendLocalMessage(list, state.error);
         } else if (!rows.length) {
-            this._appendLocalMessage(list, query
+            const message = this._appendLocalMessage(list, query
                 ? `No local files match “${state.query.trim()}”`
                 : 'No files are stored locally yet');
+            if (!query) this._appendEmptyAddFiles(message, root);
         } else {
             for (const file of rows) {
                 const slot = document.createElement('div');
@@ -1300,7 +1315,6 @@ export class InventoryWindow {
         summary.dataset.listSummary = parts.join(' · ')
             + (state.loading && state.loaded ? ' · Refreshing…' : '');
         this._renderLocalSummaryCount(root);
-        root._localToolbar.refresh.disabled = state.loading;
     }
 
     _appendLocalMessage(list, text) {
@@ -1308,6 +1322,7 @@ export class InventoryWindow {
         message.className = 'ginv-empty';
         message.textContent = text;
         list.appendChild(message);
+        return message;
     }
 
     _makeLocalFileRow(file, root = null) {
@@ -1441,6 +1456,15 @@ export class InventoryWindow {
         return true;
     }
 
+    async _placeLocalFile(file) {
+        const entity = await this.manager.placeLocalFileInWorld(file);
+        if (entity) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Placed a copy of ${file.name || 'local file'} in the world`, 2500);
+        }
+        return entity;
+    }
+
     _openLocalFileExternal(file) {
         if (file.available === false) return false;
         return this.manager.openItem(file);
@@ -1456,12 +1480,18 @@ export class InventoryWindow {
         const actions = [{ header: file.referenced ? 'Referenced local file' : 'Stored local file' }];
         if (canOpenLocalFileInSpace(file)) {
             actions.push({
-                label: 'Open in Space',
+                label: 'Open',
                 icon: is3DModelType(file.mimeType, file.name) ? 'grid:model' : 'grid:image',
                 disabled: unavailable,
                 action: () => this._openLocalFileInSpace(file)
             });
         }
+        actions.push({
+            label: 'Place in World',
+            icon: 'grid:world',
+            disabled: unavailable,
+            action: () => this._placeLocalFile(file)
+        });
         if (this.grid.modules.get('core.ui')?.api?.openGridEditor) actions.push({
             label: 'Open in Grid Editor', icon: 'grid:code', disabled: unavailable,
             action: () => this.grid.modules.get('core.ui')?.api?.openGridEditor?.({ localFile: file })
@@ -1514,7 +1544,7 @@ export class InventoryWindow {
                     + (missing ? ` · ${missing} missing` : '')
             },
             {
-                label: `Place ${available.length} in Space`,
+                label: `Place ${available.length} in World`,
                 icon: 'grid:world',
                 disabled: !available.length,
                 action: async () => {
@@ -1527,7 +1557,7 @@ export class InventoryWindow {
                 }
             },
             {
-                label: `Open ${placeable.length} in Space`,
+                label: `Open ${placeable.length}`,
                 icon: 'grid:image',
                 disabled: !placeable.length,
                 action: () => {
@@ -1621,11 +1651,7 @@ export class InventoryWindow {
         // somewhere the user cannot see.
         if (state.anchorCid && !state.records.has(state.anchorCid)) state.anchorCid = null;
 
-        const { sortSel, dirBtn, viewBtn } = root._invToolbar || {};
         const prefs = this.manager.prefs;
-        if (sortSel) sortSel.value = prefs.sortBy;
-        if (dirBtn) setGridIcon(dirBtn, prefs.sortDir === 'asc' ? 'arrowUp' : 'arrowDown', { size: 17 });
-        if (viewBtn) setGridIcon(viewBtn, prefs.view === 'grid' ? 'list' : 'grid', { size: 17 });
 
         this._renderCrumbs(root, searching ? records.length : null);
 
@@ -1643,6 +1669,7 @@ export class InventoryWindow {
                 : state.path.length
                     ? 'This folder is empty'
                     : 'Inventory is empty — drag files, folders, or module chips in';
+            if (!searching) this._appendEmptyAddFiles(empty, root);
             list.appendChild(empty);
             return;
         }
@@ -1692,6 +1719,7 @@ export class InventoryWindow {
             }
             if (!isLast) {
                 this._makeInternalDropTarget(el, root, () => crumbPath);
+                el._invDropPath = crumbPath;
             } else {
                 el.style.color = '#ddd';
             }
@@ -1822,6 +1850,7 @@ export class InventoryWindow {
 
         if (meta.isDirectory) {
             this._makeInternalDropTarget(tile, root, () => [...itemPath, meta.cid]);
+            tile._invDropPath = [...itemPath, meta.cid];
         }
         return tile;
     }
@@ -1917,6 +1946,124 @@ export class InventoryWindow {
         return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
     }
 
+    // --- Files from the computer ---
+
+    // Where a computer file dragged to this point would go, or null when the
+    // pointer is not over an Inventory window.
+    _computerDropTarget(e) {
+        if (!isComputerFileDrag(e)) return null;
+        const root = findFileDropTarget(e.target);
+        if (!root?._invState) return null;
+        const tab = root._invState.activeTab;
+        if (tab === 'local') return { root, hover: root._localList, path: null };
+        // Prefabs cannot hold loose files, so that tab stores them in
+        // Inventory like the main one rather than refusing or placing them.
+        const folder = tab === 'inventory' ? e.target.closest?.('.ginv-tile, .ginv-crumb') : null;
+        return {
+            root,
+            hover: folder?._invDropPath ? folder : root._invList,
+            path: folder?._invDropPath || root._invState.path
+        };
+    }
+
+    // A class of its own: the lists and tiles drop `ginv-drop-hover` on every
+    // dragleave, including the ones that bubble up as the pointer crosses
+    // their own contents, which left the highlight off over an empty folder.
+    _setComputerDropHover(element) {
+        if (this._computerDropHover === element) return;
+        this._computerDropHover?.classList?.remove('ginv-file-hover');
+        this._computerDropHover = element;
+        element?.classList?.add('ginv-file-hover');
+    }
+
+    async _pickComputerFiles(root) {
+        const local = root._invState.activeTab === 'local';
+        const path = local ? null : [...root._invState.path];
+        const files = await pickComputerFiles();
+        if (!files.length || this._destroyed) return;
+        await this._addComputerFiles(root, {
+            files: files.map((file) => ({
+                file,
+                referenceEligible: canReferenceComputerFile(file)
+            })),
+            directories: []
+        }, path);
+    }
+
+    // Store files from the computer without touching the world. `path` is an
+    // Inventory folder, or null to keep only the bytes (Local Files).
+    async _addComputerFiles(root, { files, directories }, path) {
+        const total = files.length + directories.length;
+        if (!total) return;
+        const notify = (text, ms) => this.grid.modules.get('core.ui')?.api
+            ?.showNotification?.(text, ms);
+        const toInventory = path !== null;
+        const place = toInventory ? 'Inventory' : 'Local Files';
+        const plural = (count) => `${count} item${count === 1 ? '' : 's'}`;
+        if (toInventory && root._invState.activeTab !== 'inventory') {
+            this._setTab(root, 'inventory');
+        }
+        notify(`Adding ${plural(total)} to ${place}…`, 2000);
+
+        const filesApi = this.grid.modules.get('core.files')?.api;
+        const manager = this.manager;
+        let added = 0;
+        let addedName = '';
+        let skipped = 0;
+        const attempt = async (name, run) => {
+            try {
+                const result = await run();
+                if (!result) return;
+                added++;
+                addedName = name;
+                skipped += result.stats?.skipped || 0;
+            } catch (error) {
+                console.warn(`[Inventory] Could not add ${name}:`, error?.message || error);
+            }
+        };
+        for (const { file, referenceEligible = true, referencePath, referenceCaptureKey } of files) {
+            const options = { referenceEligible, referencePath, referenceCaptureKey };
+            await attempt(file.name, () => toInventory
+                ? manager.addFile(file, path, options)
+                : filesApi?.storeFile?.(file, options));
+        }
+        for (const { entry } of directories) {
+            await attempt(entry.name, () => toInventory
+                ? manager.addDirectory(entry, path)
+                : filesApi?.storeDirectory?.(entry, () => true));
+        }
+
+        const failed = total - added;
+        if (!added) {
+            notify(`Could not add ${total === 1 ? 'that item' : 'those items'} to ${place}`, 4000);
+            return;
+        }
+        notify(`Added ${added === 1 ? addedName : plural(added)} to ${place}`
+            + (failed ? ` · ${failed} could not be added` : '')
+            + (skipped ? ` · ${skipped} file${skipped === 1 ? '' : 's'} skipped` : ''),
+        failed || skipped ? 5000 : 2500);
+    }
+
+    _makeAddFilesButton(root) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ginv-btn ginv-add-files';
+        setGridIcon(button, 'plus', { size: 17 });
+        button.title = 'Add files from this device';
+        button.setAttribute('aria-label', 'Add files');
+        button.addEventListener('click', () => void this._pickComputerFiles(root));
+        return button;
+    }
+
+    _appendEmptyAddFiles(empty, root) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ginv-btn ginv-empty-add';
+        button.textContent = 'Add Files…';
+        button.addEventListener('click', () => void this._pickComputerFiles(root));
+        empty.appendChild(button);
+    }
+
     // --- Drag & drop ---
 
     // Accepts inventory-item drags: folder tiles, breadcrumbs, and the list
@@ -1985,12 +2132,17 @@ export class InventoryWindow {
         } catch (err) { /* not ours */ }
         if (!payload?.records?.length) return;
 
+        await this._placeRecords(payload.records, this._keepOnDrop(e),
+            this.manager.dropPosition(e.clientX, e.clientY));
+    }
+
+    // Shared by drag-out and the menu, so both keep or move the stored item by
+    // the same setting and say which happened.
+    async _placeRecords(records, keepStored, position = null) {
         // Placements into a visited layer always keep the item stored —
         // the owner may still deny the optimistic spawn.
-        const keep = this._keepOnDrop(e) || this.manager.isVisiting();
-        const position = this.manager.dropPosition(e.clientX, e.clientY);
-        const spawned = await this.manager.placeRecords(
-            payload.records, position, { keep });
+        const keep = keepStored || this.manager.isVisiting();
+        const spawned = await this.manager.placeRecords(records, position, { keep });
         if (spawned.length) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world` +
@@ -2212,10 +2364,14 @@ export class InventoryWindow {
             });
         }
 
+        // Named for what it does: with copying switched off in Settings the
+        // stored item leaves Inventory.
+        const keep = this.manager.copyOnDragOut || this.manager.isVisiting();
+        const count = multi ? `${selected.length} ` : '';
         items.push({
-            label: multi ? `Place ${selected.length} in World` : 'Place in World',
+            label: keep ? `Place ${count}in World` : `Move ${count}to World`,
             icon: 'grid:world',
-            action: () => this.manager.placeRecords(selected)
+            action: () => this._placeRecords(selected, keep)
         });
 
         if (!multi) {
@@ -2274,6 +2430,7 @@ export class InventoryWindow {
                 action: () => this._applyTileSelection(root, [])
             },
             { separator: true },
+            { label: 'Add Files…', icon: 'grid:plus', action: () => this._pickComputerFiles(root) },
             { label: 'New Folder', icon: 'grid:folderAdd', action: () => this._createFolder(root) },
             {
                 label: 'Sort By',

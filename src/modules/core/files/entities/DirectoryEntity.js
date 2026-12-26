@@ -3,26 +3,83 @@ import * as THREE from 'three';
 import {
     Entity,
     PRESENTATION_EPOCH_FIELD,
+    getEntityPresentationSpin,
     normalizeObjectRotationSpeed,
-    normalizePresentationEpoch
+    normalizePresentationEpoch,
+    parentAttachmentOwnsMeshTransform
 } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
 
-// Keep the open-folder shelf clear of the folder that owns it. Nested
-// folders repeat this rise/backstep, producing a shallow leaning stack
-// instead of laying every expanded platform over the folder below it.
-const EXPANDED_PLATFORM_Y = 0.35;
-const EXPANDED_PLATFORM_Z = -0.55;
-const EXPANDED_CHILD_CLEARANCE = 0.6;
+// The open-folder shelf, in the folder's own space: it starts behind the
+// folder, so it never covers it, and rises above it. Nested folders repeat the
+// same rise and step back, producing a shallow leaning stack that clears the
+// items on the shelf below.
+const SHELF_Y = 0.35;
+const SHELF_FRONT_Z = -0.25;
+const SHELF_CELL = 1;
+const SHELF_MARGIN = 0.15;
+const SHELF_ITEM_CLEARANCE = 0.6;
+// How far outside the shelf a drop still counts as being on it.
+const SHELF_CAPTURE_MARGIN = 0.4;
+
+/**
+ * Where each child of an open folder sits, in the folder's own space. Folders
+ * take the back rows: a subfolder opened there raises its own shelf behind
+ * everything instead of over its siblings.
+ */
+export function layoutFolderShelf(children = []) {
+    const count = Math.max(children.length, 1);
+    const columns = Math.ceil(Math.sqrt(count));
+    const rows = Math.ceil(count / columns);
+    const width = columns * SHELF_CELL + SHELF_MARGIN * 2;
+    const depth = rows * SHELF_CELL + SHELF_MARGIN * 2;
+    const centerZ = SHELF_FRONT_Z - depth / 2;
+    const order = children.map((_, index) => index).sort((a, b) =>
+        Number(!!children[b]?.isDirectory) - Number(!!children[a]?.isDirectory) || a - b);
+    const spots = new Array(children.length);
+    order.forEach((childIndex, slot) => {
+        spots[childIndex] = {
+            x: (slot % columns - (columns - 1) / 2) * SHELF_CELL,
+            y: SHELF_Y + SHELF_ITEM_CLEARANCE,
+            z: centerZ + (Math.floor(slot / columns) - (rows - 1) / 2) * SHELF_CELL
+        };
+    });
+    return { columns, rows, width, depth, centerZ, spots };
+}
+
+// Lines around every cell, so each item stands in the middle of a square.
+function createShelfGrid({ columns, rows }) {
+    const points = [];
+    const halfWidth = columns * SHELF_CELL / 2;
+    const halfDepth = rows * SHELF_CELL / 2;
+    for (let column = 0; column <= columns; column++) {
+        const x = column * SHELF_CELL - halfWidth;
+        points.push(x, 0, -halfDepth, x, 0, halfDepth);
+    }
+    for (let row = 0; row <= rows; row++) {
+        const z = row * SHELF_CELL - halfDepth;
+        points.push(-halfWidth, 0, z, halfWidth, 0, z);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+    return new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: 0x3a3a4e }));
+}
+
+function sameTransform(entity, applied) {
+    return entity.position.equals(applied.position)
+        && entity.rotation.equals(applied.rotation)
+        && entity.scale.equals(applied.scale);
+}
 
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
  *
  * Visual design:
  * - Folder icon shape when collapsed
- * - Expands to show children in a grid layout
- * - Platform/container style when expanded
+ * - Expands to show children in a grid on a shelf behind it
+ * - The shelf's items share the folder's turn and scale and stay on it while
+ *   the folder moves
  * - Imported (OS-dropped) folders are amber; folders created inside Grid
  *   (origin 'grid') are indigo, since their contents exist only in the
  *   space's blob store rather than on disk somewhere.
@@ -241,18 +298,73 @@ export class DirectoryEntity extends Entity {
         this._commitRoot();
     }
 
-    // How close (in world units) a dropped object must be to land inside
-    // this folder: the whole platform while expanded, arm's reach collapsed.
-    captureRadius() {
+    // Whether an object dropped at this world position goes into the folder:
+    // arm's reach of the folder itself, or anywhere over its open shelf.
+    capturesPoint(position) {
         const scaleFactor = Math.max(this.scale.x, this.scale.y, this.scale.z, 0.01);
-        if (this.expanded) {
-            return (this._platformSize() / 2 + 0.4) * scaleFactor;
-        }
-        return 1.2 * scaleFactor;
+        // A subfolder on a shelf has neighbours one cell away; reaching past
+        // its own cell would swallow anything rearranged beside it.
+        const reach = (this.data?.parentDir ? SHELF_CELL / 2 : 1.2) * scaleFactor;
+        if (position.distanceTo(this.position) <= reach) return true;
+        if (!this.expanded) return false;
+        const { width, depth, centerZ } = layoutFolderShelf(this.children);
+        const local = new THREE.Vector3(position.x, position.y, position.z)
+            .applyMatrix4(this._shelfMatrix().invert());
+        return Math.abs(local.x) <= width / 2 + SHELF_CAPTURE_MARGIN
+            && Math.abs(local.z - centerZ) <= depth / 2 + SHELF_CAPTURE_MARGIN
+            && Math.abs(local.y - SHELF_Y - SHELF_ITEM_CLEARANCE) <= 1.2;
     }
 
-    _platformSize() {
-        return Math.ceil(Math.sqrt(Math.max(this.children.length, 1))) * 1.2 + 0.5;
+    // The folder's live world pose without its bob: what the shelf is drawn
+    // in, and therefore what its items have to be placed in.
+    _shelfMatrix() {
+        if (this.mesh && parentAttachmentOwnsMeshTransform(this)) {
+            if (this.mesh.matrixAutoUpdate !== false) this.mesh.updateMatrix();
+            return this.mesh.matrix.clone();
+        }
+        const quaternion = new THREE.Quaternion().setFromEuler(this.rotation);
+        const spin = getEntityPresentationSpin(this);
+        if (spin) quaternion.multiply(new THREE.Quaternion().setFromEuler(spin));
+        return new THREE.Matrix4().compose(this.position, quaternion, this.scale);
+    }
+
+    _shelfTransform(local, shelf = this._shelfMatrix()) {
+        const position = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const scale = new THREE.Vector3();
+        shelf.clone().multiply(local).decompose(position, quaternion, scale);
+        return { position, rotation: new THREE.Euler().setFromQuaternion(quaternion), scale };
+    }
+
+    // Keep the shelf's items on it while the folder moves, turns or scales.
+    // An item somebody moved by hand keeps its new spot on the shelf.
+    _carryChildren() {
+        if (!this._childPoses?.size) return;
+        const shelf = this._shelfMatrix();
+        const moved = !this._carriedShelf?.equals(shelf);
+        const entities = this.grid?.modules?.get('core.entities');
+        for (const [id, pose] of this._childPoses) {
+            const child = entities?.api?.get?.(id);
+            if (!child) continue;
+            if (!sameTransform(child, pose.applied)) {
+                pose.local.compose(
+                    child.position,
+                    new THREE.Quaternion().setFromEuler(child.rotation),
+                    child.scale
+                ).premultiply(shelf.clone().invert());
+            } else if (moved) {
+                const next = this._shelfTransform(pose.local, shelf);
+                child.position.copy(next.position);
+                child.rotation.copy(next.rotation);
+                child.scale.copy(next.scale);
+            } else continue;
+            pose.applied = {
+                position: child.position.clone(),
+                rotation: child.rotation.clone(),
+                scale: child.scale.clone()
+            };
+        }
+        this._carriedShelf = shelf;
     }
 
     async expand() {
@@ -264,21 +376,21 @@ export class DirectoryEntity extends Entity {
         // Create platform base (rebuilt on every expand — the child count
         // may have changed since last time)
         if (!this.platform) {
-            const platformSize = this._platformSize();
-            const platformGeometry = new THREE.BoxGeometry(platformSize, 0.05, platformSize);
-            const platformMaterial = new THREE.MeshStandardMaterial({
-                color: 0x2a2a3e,
-                roughness: 0.7,
-                transparent: true,
-                opacity: 0.8
-            });
-            this.platform = new THREE.Mesh(platformGeometry, platformMaterial);
-            this.platform.position.set(0, EXPANDED_PLATFORM_Y, EXPANDED_PLATFORM_Z);
+            const shelf = layoutFolderShelf(this.children);
+            this.platform = new THREE.Mesh(
+                new THREE.BoxGeometry(shelf.width, 0.05, shelf.depth),
+                new THREE.MeshStandardMaterial({
+                    color: 0x2a2a3e,
+                    roughness: 0.7,
+                    transparent: true,
+                    opacity: 0.8
+                })
+            );
+            this.platform.position.set(0, SHELF_Y, shelf.centerZ);
             this.childContainer.add(this.platform);
 
-            // Grid lines on platform
-            this.platformGrid = new THREE.GridHelper(platformSize - 0.2, Math.ceil(platformSize), 0x3a3a4e, 0x3a3a4e);
-            this.platformGrid.position.set(0, EXPANDED_PLATFORM_Y + 0.03, EXPANDED_PLATFORM_Z);
+            this.platformGrid = createShelfGrid(shelf);
+            this.platformGrid.position.set(0, SHELF_Y + 0.03, shelf.centerZ);
             this.childContainer.add(this.platformGrid);
         }
 
@@ -352,28 +464,25 @@ export class DirectoryEntity extends Entity {
         const entities = this.grid?.modules?.get('core.entities');
         if (!entities) return false;
 
-        const cols = Math.ceil(Math.sqrt(Math.max(this.children.length, 1)));
-
         for (let i = 0; i < this.children.length; i++) {
             if (!this._isExpansionCurrent(generation)) return false;
 
             const child = this.children[i];
             if (!child.cid) child.cid = crypto.randomUUID();
-            const col = i % cols;
-            const row = Math.floor(i / cols);
-
-            const position = {
-                x: this.position.x + (col - (cols - 1) / 2) * 1.0,
-                y: this.position.y + EXPANDED_PLATFORM_Y + EXPANDED_CHILD_CLEARANCE,
-                z: this.position.z + EXPANDED_PLATFORM_Z
-                    + (row - (Math.ceil(this.children.length / cols) - 1) / 2) * 1.0
-            };
+            // Read the spot and pose per child: items may be added, and the
+            // folder may be moving, while earlier children load.
+            const spot = layoutFolderShelf(this.children).spots[i];
+            const local = new THREE.Matrix4().makeTranslation(spot.x, spot.y, spot.z);
+            const { position, rotation, scale } = this._shelfTransform(local);
+            const plain = ({ x, y, z }) => ({ x, y, z });
 
             // Children are transient views of this folder's metadata: not
             // tracked as layer content, tagged so drag-out can find their
             // way back to the folder record.
             const common = {
-                position,
+                position: plain(position),
+                rotation: plain(rotation),
+                scale: plain(scale),
                 name: child.name,
                 ...(typeof child.displayLabel === 'string' && child.displayLabel.trim()
                     ? { displayLabel: child.displayLabel.trim().slice(0, 128) }
@@ -470,6 +579,12 @@ export class DirectoryEntity extends Entity {
 
                 if (entity) {
                     this.childEntities.push(entity.id);
+                    (this._childPoses ??= new Map()).set(entity.id, {
+                        local,
+                        applied: { position, rotation, scale }
+                    });
+                    // The folder may have moved while this child loaded.
+                    this._carriedShelf = null;
                 }
             } catch (e) {
                 if (this._isExpansionCurrent(generation)) {
@@ -515,6 +630,7 @@ export class DirectoryEntity extends Entity {
             entities?.api?.remove?.(entityId);
         }
         this.childEntities = [];
+        this._childPoses?.clear();
     }
 
     _emit(event, data) {
@@ -523,6 +639,7 @@ export class DirectoryEntity extends Entity {
 
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime); // handles the bob (data.bob)
+        this._carryChildren();
 
         // Expand/collapse animation
         if (this.expanded && this.expandProgress < 1) {

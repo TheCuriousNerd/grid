@@ -1480,6 +1480,30 @@ time:
   Plaza content re-seeds under the same rule; forging a *manifest* to claim
   ownership of someone's hash remains strictly owner-signed.
 
+Files from the user's computer go where they are aimed. A drop on the world, or
+the world menu's **Add Files…**, places them. A panel that takes files itself
+marks its content with `data-grid-file-drop`, and the world's full-screen drop
+overlay stands aside over it. The value `window` claims the whole surrounding
+window, title bar included; use it only when the panel really handles a drop
+anywhere in that window, as Inventory does. Inventory
+stores such files without creating an entity (`storeFile` / `storeDirectory`),
+because a placed file in a shared space is downloaded by everyone there: a drop
+aimed at Inventory must never fall through to the world. `files/ComputerFiles.js`
+owns drop snapshots and the system picker; open the picker synchronously from
+the click. After bytes are stored, `core.files` emits `files:storage-changed` on
+the module bus so catalog views refresh.
+
+Everything placed in front of the user goes through `planBatchPlacement`
+(`entities/BatchPlacement.js`): rows run across the viewer's sight line and a
+group moves aside when its spots are taken. Do not add another fixed offset.
+Flatland keeps world-axis rows.
+
+An open folder's items are laid out by `layoutFolderShelf` in the folder's own
+space and follow its position, rotation, and scale every frame
+(`DirectoryEntity._carryChildren`). An item moved by hand keeps its new place on
+the shelf. Drops are captured by `capturesPoint`, not by a radius around the
+folder.
+
 `FileEntity` supports images, video, audio, documents, code/text, archives,
 GLB/GLTF/VRM/OBJ/STL/PLY/FBX models, and PLY/SPZ/SPLAT/KSPLAT/SOG/RAD Gaussian
 splats. Model parsing is asynchronous, so keep the placeholder and failure
