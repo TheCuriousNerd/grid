@@ -353,7 +353,9 @@ layout. Open **Cyberdeck → Settings → UI** to manage widgets.
   belong to the group above them. Drag buttons on screen to change placement.
 - **Panels** includes visibility and screen region controls for other widgets.
 - **General → Reset All** resets UI preferences along with widget visibility,
-  grouping and placement. To restore a single hidden control, use its checkbox.
+  grouping and placement. A widget the current view hides, such as the Flatland
+  toolbar in the 3D view, stays hidden until its view returns. To restore a
+  single hidden control, use its checkbox.
 
 `listWidgets()` reports `circular` and `groupLeadId` for building the lists.
 `resetWidgetLayout()` clears saved positions and recreates registered instances

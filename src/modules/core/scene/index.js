@@ -48,6 +48,12 @@ import {
     SHADOW_QUALITY_OPTIONS,
     SHADOW_QUALITY_SETTING
 } from './RenderQualityManager.js';
+import {
+    applyLookPreferences,
+    INVERT_LOOK_Y_SETTING,
+    LOOK_SENSITIVITY_SETTING,
+    normalizeLookSensitivity
+} from './LookPreferences.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
@@ -2067,7 +2073,9 @@ export default {
         this.moveSpeed = 6;
         this.sprintMultiplier = 2.5;
         this.rotateSpeed = 1.5; // rad/s
-        this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel
+        this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel at 1x
+        this.lookSensitivity = normalizeLookSensitivity(initialUserSettings?.[LOOK_SENSITIVITY_SETTING]);
+        this.invertLookY = initialUserSettings?.[INVERT_LOOK_Y_SETTING] === true;
         this.velocity = new THREE.Vector3();
         this.walkInputVelocity = null;
         this.camera.position.y = restoredWalk.cameraY + firstPersonExtraHeight;
@@ -2239,6 +2247,8 @@ export default {
         this.showThirdPersonTargetingReticle =
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === LOOK_SENSITIVITY_SETTING) this.lookSensitivity = normalizeLookSensitivity(value);
+            if (key === INVERT_LOOK_Y_SETTING) this.invertLookY = value === true;
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
             if (key === 'directionalMovement') this.directionalMovement = value !== false;
@@ -5002,8 +5012,13 @@ export default {
             this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
         }
         if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            const yaw = -mouseDelta.x * this.lookSpeed;
-            const pitch = -mouseDelta.y * this.lookSpeed;
+            const look = applyLookPreferences(mouseDelta, {
+                sensitivity: this.lookSensitivity,
+                invertY: this.invertLookY,
+                device: input.getDeviceLookDelta?.()
+            });
+            const yaw = -look.x * this.lookSpeed;
+            const pitch = -look.y * this.lookSpeed;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
             }
@@ -5142,8 +5157,12 @@ export default {
 
         // Free look (double-click mouse look)
         if (this.freeLookDelta.x !== 0 || this.freeLookDelta.y !== 0) {
-            const yaw = -this.freeLookDelta.x * this.lookSpeed;
-            const pitch = -this.freeLookDelta.y * this.lookSpeed;
+            const look = applyLookPreferences(this.freeLookDelta, {
+                sensitivity: this.lookSensitivity,
+                invertY: this.invertLookY
+            });
+            const yaw = -look.x * this.lookSpeed;
+            const pitch = -look.y * this.lookSpeed;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
             }

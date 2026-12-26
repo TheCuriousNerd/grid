@@ -12,6 +12,9 @@ import notices from './noticeData.js';
 import { buildConsoleCommandsPage } from './ConsoleCommandsHelp.js';
 
 import { createGridIcon } from './icons/GridIcon.js';
+import { KNOWN_ACTIONS, actionLabel, formatKeyName, keyNameForAction } from './ActionLabels.js';
+
+export { formatKeyName };
 import {
     GRID_ICON_NAMES,
     GRID_ICON_SOURCES,
@@ -91,63 +94,10 @@ function buildNoticesPage(_grid, { signal } = {}) {
     return page;
 }
 
-export function formatKeyName(keyCode) {
-    const keyMap = {
-        'Backquote': '`',
-        'Escape': 'ESC',
-        'Space': 'SPACE',
-        'Enter': 'ENTER',
-        'Tab': 'TAB',
-        'ShiftLeft': 'L-SHIFT',
-        'ShiftRight': 'R-SHIFT',
-        'ControlLeft': 'L-CTRL',
-        'ControlRight': 'R-CTRL',
-        'AltLeft': 'L-ALT',
-        'AltRight': 'R-ALT',
-        'ArrowUp': '↑',
-        'ArrowDown': '↓',
-        'ArrowLeft': '←',
-        'ArrowRight': '→',
-        'PageUp': 'PG UP',
-        'PageDown': 'PG DN'
-    };
-
-    if (keyMap[keyCode]) return keyMap[keyCode];
-    if (keyCode.startsWith('Key')) return keyCode.slice(3);
-    if (keyCode.startsWith('Digit')) return keyCode.slice(5);
-    return keyCode;
-}
-
 // Live controls page: reads the input module so it always shows the user's
 // actual layout, including any rebinds.
 function buildControlsPage(grid) {
     const el = document.createElement('div');
-
-    const ACTION_LABELS = {
-        forward: 'Move forward',
-        backward: 'Move backward',
-        left: 'Strafe left',
-        right: 'Strafe right',
-        up: 'Fly up / jump in Walk Mode',
-        down: 'Crouch on ground / fly down',
-        sprint: 'Sprint (hold)',
-        rotateLeft: 'Rotate camera left',
-        rotateRight: 'Rotate camera right',
-        lookUp: 'Tilt camera up',
-        lookDown: 'Tilt camera down',
-        toggleHelp: 'Help window (this one)',
-        toggleMainMenu: 'Profile menu (switch, create, lock, delete)',
-        toggleSpaceMap: 'Space map',
-        toggleObjectsMenu: 'Objects menu',
-        toggleInventory: 'Inventory window',
-        toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data, system)',
-        toggleFriends: 'Friends window (list, requests, blocked)',
-        toggleParty: 'Party list',
-        toggleNetworkPanel: 'Network panel',
-        toggleBrowser: 'Web browser window',
-        toggleConsole: 'Console',
-        pushToTalk: 'Push to talk (hold) — no key by default'
-    };
 
     const input = grid?.modules?.get?.('core.input');
     const bindings = input?.api?.getBindings?.() || [];
@@ -170,8 +120,8 @@ function buildControlsPage(grid) {
         // Known actions first (in a sensible order), then anything else
         // modules or extensions registered.
         const ordered = [
-            ...Object.keys(ACTION_LABELS).filter((a) => byAction.has(a)),
-            ...[...byAction.keys()].filter((a) => !(a in ACTION_LABELS))
+            ...KNOWN_ACTIONS.filter((a) => byAction.has(a)),
+            ...[...byAction.keys()].filter((a) => !KNOWN_ACTIONS.includes(a))
         ];
 
         for (const action of ordered) {
@@ -185,7 +135,7 @@ function buildControlsPage(grid) {
                 keysCell.appendChild(kbd);
             });
             const labelCell = document.createElement('td');
-            labelCell.textContent = ACTION_LABELS[action] || action;
+            labelCell.textContent = actionLabel(action, { detail: true });
             row.append(keysCell, labelCell);
             table.appendChild(row);
         }
@@ -230,9 +180,19 @@ function buildControlsPage(grid) {
                 On touch, double-tap empty space swaps Move / Interact mode instead</td></tr>
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
-        rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
+        rebound. To change a binding, open the Cyberdeck<span class="help-deck-key"></span> and go to
         <strong>Settings → Keybinds</strong> — see the “Custom Keybindings” help page.</p>
+        <p class="help-note">To turn the view faster or slower, or to invert looking up and down, use
+        <strong>Look speed</strong> and <strong>Invert vertical look</strong> in the Cyberdeck under
+        <strong>Settings → General</strong>.</p>
     `;
+    const deckKey = keyNameForAction(grid, 'toggleCyberdeck');
+    const deckKeySlot = mouse.querySelector?.('.help-deck-key');
+    if (deckKeySlot && deckKey) {
+        const kbd = document.createElement('kbd');
+        kbd.textContent = deckKey;
+        deckKeySlot.append(' (', kbd, ')');
+    }
     el.appendChild(mouse);
 
     return el;
@@ -546,7 +506,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Controls & Shortcuts',
         blurb: 'Keyboard, mouse, touch, controllers, and peripherals from your live layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'touch', 'controller', 'gamepad', 'joystick', 'peripheral',
-            'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
+            'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys', 'sensitivity', 'look speed', 'invert'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
             + 'sprint rotate tilt camera arrow keys page up page down. '
             + 'Controller gamepad joystick axes buttons multiple devices hardware peripheral HID MIDI serial accessibility. '
@@ -1750,18 +1710,18 @@ const BUILT_IN_HELP_PAGES = [
                     and you are told what it was unbound from.</li>
                 <li>Your layout is <strong>saved automatically</strong> and restored next time you start
                     Grid, including the actions you left unbound.</li>
-                <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
-                    Cyberdeck holds the Keybinds tab, and <em>toggleMainMenu</em>,
+                <li>Two actions always keep at least one key: <em>Cyberdeck</em>, because the
+                    Cyberdeck holds the Keybinds tab, and <em>Profile menu</em>,
                     because the <kbd>ESC</kbd> menu is the only way to switch, create, lock, or delete a
                     profile. If you do lose your way back, the <kbd>ESC</kbd> menu's
                     <strong>Open Settings</strong> button opens the Cyberdeck on its Settings
                     tab.</li>
-                <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
-                    brings back every cleared key.</li>
+                <li><strong>Reset to Defaults</strong> above the Keybinds list asks first, then restores the
+                    original layout and brings back every cleared key.</li>
                 <li>Controller buttons can target these same actions. Axes and buttons are mapped separately
                     in <strong>Settings → Hardware → Controllers & Input Devices</strong>.</li>
             </ul>
-            <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
+            <p class="help-note">This help window is the action called <em>Help window</em> in the Keybinds list.</p>
         `
     },
     {

@@ -1321,7 +1321,10 @@ selected sub-tab round-trips through the window's `settingsTab` param like
 follows the same owner/disposer/hot-reload contract as the Help registry and
 stores no values of its own. The Escape menu (`ui/MainMenu.js`) owns the
 profile session panel and shortcuts for Settings and New Window; add settings
-to the deck rather than growing it back. File → New Window and the Escape
+to the deck rather than growing it back. Every settings control saves itself
+when it changes or loses focus, and disposing a pane commits a value still being
+typed; do not add a pane-level Save button. Lowering the remote cache cap is the
+one exception that asks first, because it deletes cached files. File → New Window and the Escape
 shortcut use the same main-process window factory and existing server, with an
 explicit profile-picker action so remembered unlock cannot choose an account.
 Windows menu-bar visibility is an installation preference in Electron's

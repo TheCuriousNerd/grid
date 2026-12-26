@@ -246,7 +246,7 @@ async function fillHardwarePane(grid, pane, { notify }) {
             ? `Hold ${keys.map(formatKeyName).join(' or ')}, or the round microphone button, to talk. `
                 + 'Change the key in Settings → Keybinds.'
             : 'No push-to-talk key is set yet — hold the round microphone button to talk, '
-                + 'or bind "pushToTalk" in Settings → Keybinds.';
+                + 'or bind "Push to talk (hold)" in Settings → Keybinds.';
     };
     describeKey();
     voice.appendChild(keyNote);
