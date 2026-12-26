@@ -1731,16 +1731,18 @@ export class ComponentEditor {
         const current = () => JSON.stringify(
             this._components().find((candidate) => candidate.id === component.id) || null);
         const asked = current();
+        const api = this._api();
         const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
             title: `Remove ${name}?`,
             message: 'Its settings go with it. You can undo this.',
             confirmLabel: 'Remove',
             signal: this._confirmationLifetime.signal
         });
-        // The object can change, or be taken over, while the question is open.
+        // The object can change, be taken over, or have its components module
+        // reloaded while the question is open.
         const found = current();
         if (!confirmed || this._destroyed || this.readOnly || found === 'null') return;
-        if (found !== asked) {
+        if (found !== asked || this._api() !== api) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `${name} changed while you were deciding, so it was not removed.`, 3000);
             return;

@@ -3940,6 +3940,14 @@ test('a card shows its main settings and keeps Copy, details and Remove in one m
     menu.at(-1).action();
     await settle();
     assert.deepEqual(removed, [], 'a change made while the question was open is not thrown away');
+    const components = harness.modulesById.get('core.components');
+    harness.modulesById.get('core.ui').api.confirm = async () => {
+        harness.modulesById.set('core.components', { api: { ...components.api } });
+        return true;
+    };
+    menu.at(-1).action();
+    await settle();
+    assert.deepEqual(removed, [], 'an answer given before a reload does not carry over to the new module');
     harness.modulesById.get('core.ui').api.confirm = async () => true;
     menu.at(-1).action();
     await settle();
