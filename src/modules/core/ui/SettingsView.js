@@ -207,6 +207,8 @@ export function createSettingsView(grid, {
     const search = createSettingsSearch(grid, {
         query,
         onQueryChange,
+        // A key slot waiting for its key would take the first letter typed.
+        onFocus: () => activeCapture?.(),
         // The open pane is only covered, so clearing the search returns to it
         // exactly as it was.
         onToggle: (searching) => { body.hidden = searching; },

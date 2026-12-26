@@ -213,7 +213,7 @@ export async function revealSetting(getRoot, entry, { signal, attempts = 40, wai
 }
 
 /** The search field and its result list, which stands in for the open pane. */
-export function createSettingsSearch(grid, { query = '', onQueryChange = null, onToggle = null, onOpen = null } = {}) {
+export function createSettingsSearch(grid, { query = '', onQueryChange = null, onToggle = null, onOpen = null, onFocus = null } = {}) {
     const field = document.createElement('input');
     field.type = 'search';
     field.className = 'cyb-settings-search';
@@ -277,6 +277,7 @@ export function createSettingsSearch(grid, { query = '', onQueryChange = null, o
         event.stopPropagation();
         (index + step < 0 ? field : buttons[index + step])?.focus?.();
     };
+    field.addEventListener('focus', () => onFocus?.());
     field.addEventListener('input', update);
     field.addEventListener('keydown', (event) => {
         if (event.key === 'Escape' && field.value) return clear(event);

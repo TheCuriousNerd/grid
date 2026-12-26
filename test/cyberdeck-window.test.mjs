@@ -8780,3 +8780,29 @@ test('Settings search finds a module section behind its icon and heading', async
     }
     pane._dispose?.();
 });
+
+
+test('Focusing settings search disarms a key slot, so typing cannot rebind it', (t) => {
+    const harness = settingsHarness(t, { bindings: [{ key: 'KeyH', action: 'toggleHelp' }] });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn) => listeners.push(fn),
+        removeEventListener: (type, fn) => {
+            const index = listeners.indexOf(fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const view = createSettingsView(harness.grid, { initialTab: 'keybinds' });
+    view.querySelector('.cyb-keybind-key').onclick();
+    assert.equal(listeners.length, 1);
+    view.querySelector('.cyb-settings-search').dispatch('focus');
+    assert.equal(listeners.length, 0);
+    assert.equal(view.querySelector('.cyb-keybind-label').textContent, 'H');
+    assert.deepEqual(harness.bindingCalls, []);
+    view._disposeSettingsView();
+});
