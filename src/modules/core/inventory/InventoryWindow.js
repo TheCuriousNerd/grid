@@ -23,6 +23,7 @@ import {
 import { attachFilePreview } from './FileInfoFormat.js';
 import { folderColor } from './FolderColor.js';
 import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
+import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
@@ -506,6 +507,10 @@ export class InventoryWindow {
             .ginv-btn { background:#2a2a3a; color:#ccc; border:1px solid #444; border-radius:4px;
                 font:inherit; padding:2px 7px; cursor:pointer; line-height:1.5; }
             .ginv-btn:hover { background:#34344a; color:#fff; }
+            @media (pointer: coarse) {
+                .ginv-toolbar .ginv-btn { min-width:38px; min-height:34px; }
+                .ginv-toolbar .ginv-search { min-height:34px; }
+            }
             .ginv-search { flex:1 1 80px; min-width:56px; width:0; background:#2a2a3a; color:#ddd;
                 border:1px solid #444; border-radius:4px; font:inherit; padding:2px 7px; }
             .ginv-search::placeholder { color:#666; }
@@ -936,52 +941,32 @@ export class InventoryWindow {
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
 
-        const sort = document.createElement('select');
-        sort.title = 'Sort local files';
-        for (const [value, label] of [
-            ['name', 'Name'],
-            ['size', 'Size'],
-            ['recent', 'Recent'],
-            ['storage', 'Storage']
-        ]) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = label;
-            sort.appendChild(option);
-        }
-        sort.addEventListener('change', () => {
-            root._localState.sortBy = sort.value;
+        const state = root._localState;
+        const apply = (changes) => {
+            Object.assign(state, changes);
             this._renderLocalFiles(root);
-        });
-
-        const direction = document.createElement('button');
-        direction.type = 'button';
-        direction.className = 'ginv-btn ginv-sort-direction';
-        direction.addEventListener('click', () => {
-            root._localState.sortDirection =
-                root._localState.sortDirection === 'asc' ? 'desc' : 'asc';
-            this._renderLocalFiles(root);
-        });
-
-        const refresh = document.createElement('button');
-        refresh.type = 'button';
-        refresh.className = 'ginv-btn';
-        setGridIcon(refresh, 'refresh', { size: 17 });
-        refresh.title = 'Refresh local files';
-        refresh.setAttribute('aria-label', 'Refresh local files');
-        refresh.addEventListener('click', () => void this._refreshLocalFiles(root));
-
-        const view = document.createElement('button');
-        view.type = 'button';
-        view.className = 'ginv-btn';
-        view.title = 'Switch to grid view';
-        view.setAttribute('aria-label', 'Switch to grid view');
-        view.addEventListener('click', () => {
-            root._localState.view = root._localState.view === 'grid' ? 'list' : 'grid';
-            this._renderLocalFiles(root);
-        });
-        toolbar.append(sort, direction, view, search, refresh, this._makeAddFilesButton(root));
+        };
+        const menu = makeListMenuButton(this.grid, () => [
+            ...listViewMenuItems({
+                sorts: [['name', 'Name'], ['size', 'Size'], ['recent', 'Recent'], ['storage', 'Storage']],
+                sortBy: state.sortBy,
+                descending: state.sortDirection === 'desc',
+                view: state.view,
+                setSort: (sortBy) => apply({ sortBy }),
+                setDescending: (value) => apply({ sortDirection: value ? 'desc' : 'asc' }),
+                setView: (view) => apply({ view })
+            }),
+            { separator: true },
+            {
+                label: 'Refresh',
+                icon: 'grid:refresh',
+                disabled: state.loading,
+                action: () => void this._refreshLocalFiles(root)
+            }
+        ]);
+        toolbar.append(search, this._makeAddFilesButton(root), menu);
         pane.appendChild(toolbar);
+        root._localToolbar = { search, menu };
 
         const summary = document.createElement('div');
         summary.className = 'ginv-local-summary';
@@ -1009,7 +994,6 @@ export class InventoryWindow {
         });
         pane.appendChild(list);
         root._localList = list;
-        root._localToolbar = { search, sort, direction, view, refresh };
         this._renderLocalFiles(root);
         return pane;
     }
@@ -1145,29 +1129,6 @@ export class InventoryWindow {
         const bar = document.createElement('div');
         bar.className = 'ginv-toolbar';
 
-        const sortSel = document.createElement('select');
-        sortSel.title = 'Sort by';
-        for (const [value, label] of [['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']]) {
-            const opt = document.createElement('option');
-            opt.value = value;
-            opt.textContent = label;
-            sortSel.appendChild(opt);
-        }
-        sortSel.value = this.manager.prefs.sortBy;
-        sortSel.addEventListener('change', () => this.manager.setPref('sortBy', sortSel.value));
-
-        const dirBtn = document.createElement('button');
-        dirBtn.className = 'ginv-btn';
-        dirBtn.title = 'Toggle sort direction';
-        dirBtn.addEventListener('click', () =>
-            this.manager.setPref('sortDir', this.manager.prefs.sortDir === 'asc' ? 'desc' : 'asc'));
-
-        const viewBtn = document.createElement('button');
-        viewBtn.className = 'ginv-btn';
-        viewBtn.title = 'Toggle grid/list view';
-        viewBtn.addEventListener('click', () =>
-            this.manager.setPref('view', this.manager.prefs.view === 'grid' ? 'list' : 'grid'));
-
         const search = document.createElement('input');
         search.type = 'search';
         search.className = 'ginv-search';
@@ -1201,8 +1162,20 @@ export class InventoryWindow {
         newFolderBtn.title = 'New folder';
         newFolderBtn.addEventListener('click', () => this._createFolder(root));
 
-        bar.append(sortSel, dirBtn, viewBtn, search, newFolderBtn, this._makeAddFilesButton(root));
-        root._invToolbar = { sortSel, dirBtn, viewBtn, search };
+        const menu = makeListMenuButton(this.grid, () => {
+            const { prefs } = this.manager;
+            return listViewMenuItems({
+                sorts: [['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']],
+                sortBy: prefs.sortBy,
+                descending: prefs.sortDir === 'desc',
+                view: prefs.view,
+                setSort: (value) => this.manager.setPref('sortBy', value),
+                setDescending: (value) => this.manager.setPref('sortDir', value ? 'desc' : 'asc'),
+                setView: (value) => this.manager.setPref('view', value)
+            });
+        });
+        bar.append(search, newFolderBtn, this._makeAddFilesButton(root), menu);
+        root._invToolbar = { search, menu };
         return bar;
     }
 
@@ -1273,23 +1246,6 @@ export class InventoryWindow {
         const gridView = state.view === 'grid';
         list.classList.toggle('ginv-grid', gridView);
         list.classList.toggle('ginv-rows', !gridView);
-        const view = root._localToolbar?.view;
-        if (view) {
-            setGridIcon(view, gridView ? 'list' : 'grid', { size: 17 });
-            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
-            view.setAttribute('aria-label', view.title);
-        }
-        const direction = root._localToolbar?.direction;
-        if (direction) {
-            const ascending = state.sortDirection !== 'desc';
-            setGridIcon(direction, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
-            direction.title = ascending
-                ? 'Ascending — click to sort descending'
-                : 'Descending — click to sort ascending';
-            direction.setAttribute('aria-label',
-                `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
-            direction.dataset.direction = ascending ? 'asc' : 'desc';
-        }
         const rows = state.rows.filter((file) => {
             if (!query) return true;
             return [file.name, file.hash, ...(file.aliases || [])]
@@ -1359,7 +1315,6 @@ export class InventoryWindow {
         summary.dataset.listSummary = parts.join(' · ')
             + (state.loading && state.loaded ? ' · Refreshing…' : '');
         this._renderLocalSummaryCount(root);
-        root._localToolbar.refresh.disabled = state.loading;
     }
 
     _appendLocalMessage(list, text) {
@@ -1696,11 +1651,7 @@ export class InventoryWindow {
         // somewhere the user cannot see.
         if (state.anchorCid && !state.records.has(state.anchorCid)) state.anchorCid = null;
 
-        const { sortSel, dirBtn, viewBtn } = root._invToolbar || {};
         const prefs = this.manager.prefs;
-        if (sortSel) sortSel.value = prefs.sortBy;
-        if (dirBtn) setGridIcon(dirBtn, prefs.sortDir === 'asc' ? 'arrowUp' : 'arrowDown', { size: 17 });
-        if (viewBtn) setGridIcon(viewBtn, prefs.view === 'grid' ? 'list' : 'grid', { size: 17 });
 
         this._renderCrumbs(root, searching ? records.length : null);
 

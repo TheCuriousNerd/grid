@@ -1339,8 +1339,9 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <h3>Staying organized</h3>
             <ul>
-                <li><strong>Sort</strong> by name, type, size, or date added from the toolbar; flip the
-                    direction with the arrow button; switch between grid and list views.</li>
+                <li><strong>Sort</strong> by name, type, size, or date added, reverse the order, and switch
+                    between grid and list views from the <strong>⋮</strong> menu beside the search box.
+                    Local Files and Prefabs have their own.</li>
                 <li><strong>New Folder</strong> creates folders. Drop items onto a folder tile (or a
                     breadcrumb) to move them, double-click a folder to open it, and rename or delete from
                     the right-click menu.</li>
