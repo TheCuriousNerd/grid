@@ -950,6 +950,44 @@ test('picker thumbnail observers release their rows on rerender and retire on cl
         'closing the picker retires its observer instead of keeping it for the editor lifetime');
 });
 
+test('a file field takes a file from the device without placing it in the world', async (t) => {
+    installDOM(t);
+    const stored = [];
+    const editor = createEditorWithFiles({
+        listCurrentSpaceFiles: async () => [],
+        listLocalStorageFiles: async () => [],
+        async storeFile(file) {
+            stored.push(file.name);
+            return { name: file.name, hash: 'c'.repeat(64), mimeType: file.type, size: 4 };
+        },
+        spawnFileEntity() { throw new Error('must not be placed in the world'); }
+    });
+    const notices = [];
+    const get = editor.grid.modules.get.bind(editor.grid.modules);
+    editor.grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { showNotification: (message) => notices.push(message) } }
+        : get(id);
+    const values = [];
+    editor._setProperty = (_component, key, value) => values.push([key, value.name]);
+    const control = editor._buildAssetControl(
+        { id: 'component-8', properties: {} }, 'sound', { assetKind: 'audio' }, null);
+    control.querySelectorAll('button').find((button) => button.textContent === 'Choose').dispatch('click');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(control.querySelector('.ce-asset-add'), 'an empty list still offers a way forward');
+
+    const drop = (file) => {
+        const event = { stopped: false, preventDefault() {}, stopPropagation() { this.stopped = true; },
+            dataTransfer: { types: ['Files'], files: [file] } };
+        control.dispatch('drop', event);
+        return new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await drop({ name: 'bell.wav', type: 'audio/wav' });
+    assert.deepEqual(values, [['sound', 'bell.wav']]);
+    await drop({ name: 'notes.txt', type: 'text/plain' });
+    assert.deepEqual(stored, ['bell.wav'], 'a file that cannot work here is never stored');
+    assert.match(notices[0], /notes\.txt/);
+});
+
 test('sky gradient stop insertion preserves linear radiance and alpha', async (t) => {
     installDOM(t);
     const { createSpaceLightingComponentDefinition } = await import('../src/modules/core/components/builtins/SpaceLightingComponent.js');

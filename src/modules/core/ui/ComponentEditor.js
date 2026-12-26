@@ -101,6 +101,15 @@ const SCRIPT_EXTENSIONS = new Set(['js', 'mjs', 'cjs', 'ts']);
 const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
     'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
 ]);
+// Narrows the system file chooser. `_assetMatchesKind` still decides.
+const ASSET_KIND_ACCEPT = Object.freeze({
+    audio: 'audio/*,.mp3,.wav,.ogg,.oga,.m4a,.aac,.flac,.opus',
+    'image/': 'image/*',
+    'media-screen': 'image/*,video/*,application/pdf',
+    'floor-media': 'image/*,video/*',
+    'skybox-media': 'image/*,video/*,.hdr,.exr',
+    'creator-script': '.js,.mjs,.cjs'
+});
 const MEDIA_SCREEN_VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
 const SKYBOX_IMAGE_EXTENSIONS = new Set(['hdr', 'exr']);
 // HDR/EXR declare ordinary image/* MIME types, so a kind that cannot decode
@@ -226,6 +235,14 @@ function sameComponentTarget(first, second) {
     return !!first?.kind && !!second?.kind
         && first.kind === second.kind
         && String(first.id) === String(second.id);
+}
+
+/** What Reset returns to: the value a newly added component begins with. */
+function resetValue(definition, key, schema) {
+    for (const values of [definition?.startProperties, definition?.defaultProperties]) {
+        if (Object.prototype.hasOwnProperty.call(values || {}, key)) return values[key];
+    }
+    return schema?.default;
 }
 
 function descriptorEntries(definition) {
@@ -1148,7 +1165,7 @@ export class ComponentEditor {
                     const created = await this._api().addComponent(
                         this.target,
                         definition.type,
-                        {},
+                        cloneJSON(definition.startProperties, {}) || {},
                         expectedRevision ? { expectedRevision } : {}
                     );
                     if (created?.id) this.expanded.add(created.id);
@@ -1799,10 +1816,7 @@ export class ComponentEditor {
                 ? schema.keys
                 : [key];
             return ownedKeys.some((ownedKey) => {
-                const fallback = Object.prototype.hasOwnProperty.call(
-                    definition.defaultProperties || {}, ownedKey)
-                    ? definition.defaultProperties[ownedKey]
-                    : schema.default;
+                const fallback = resetValue(definition, ownedKey, schema);
                 if (fallback === undefined) return true;
                 const saved = (component.properties || {})[ownedKey];
                 return saved !== undefined && JSON.stringify(saved) !== JSON.stringify(fallback);
@@ -1932,9 +1946,7 @@ export class ComponentEditor {
         const value = hasSavedValue
             ? component.properties[key]
             : hasDefinitionDefault ? definition.defaultProperties[key] : schema.default;
-        const defaultValue = Object.prototype.hasOwnProperty.call(definition.defaultProperties || {}, key)
-            ? definition.defaultProperties[key]
-            : schema.default;
+        const defaultValue = resetValue(definition, key, schema);
         const visibleProperties = {
             ...(definition.defaultProperties || {}),
             ...(component.properties || {})
@@ -5257,7 +5269,7 @@ export class ComponentEditor {
             : null;
         const name = document.createElement('span');
         name.className = 'ce-asset-name';
-        name.textContent = value?.name || (typeof value === 'string' ? value : 'No asset selected');
+        name.textContent = value?.name || (typeof value === 'string' ? value : 'No file');
         name.title = value?.hash || value?.fileId || name.textContent;
         const actions = document.createElement('span');
         const choose = document.createElement('button');
@@ -5277,7 +5289,8 @@ export class ComponentEditor {
         container.appendChild(current);
         const acceptsDrop = (event) => {
             const types = [...(event.dataTransfer?.types || [])];
-            return types.includes(LOCAL_FILE_DRAG_MIME) || types.includes(INVENTORY_DRAG_MIME);
+            return types.includes(LOCAL_FILE_DRAG_MIME) || types.includes(INVENTORY_DRAG_MIME)
+                || types.includes('Files');
         };
         container.addEventListener('dragover', (event) => {
             if (this.readOnly || !acceptsDrop(event)) return;
@@ -5292,6 +5305,8 @@ export class ComponentEditor {
         container.addEventListener('drop', (event) => {
             if (this.readOnly || !acceptsDrop(event)) return;
             event.preventDefault();
+            // Otherwise a file from the desktop also lands in the world.
+            event.stopPropagation();
             container.classList.remove('drop-ready');
             void this._dropAsset(component, key, schema, event.dataTransfer);
         });
@@ -5319,7 +5334,12 @@ export class ComponentEditor {
             const list = document.createElement('div');
             list.className = 'ce-asset-list';
             list.appendChild(this._message('info', 'Loading assets…'));
-            picker.append(search, list);
+            const addFile = document.createElement('button');
+            addFile.type = 'button';
+            addFile.className = 'ce-btn ce-asset-add';
+            addFile.textContent = 'Add a file from this device…';
+            addFile.addEventListener('click', () => this._pickDeviceFile(component, key, schema));
+            picker.append(search, list, addFile);
             container.appendChild(picker);
 
             let files = [];
@@ -5338,7 +5358,9 @@ export class ComponentEditor {
                 if (!visible.length) {
                     const empty = document.createElement('div');
                     empty.className = 'ce-empty';
-                    empty.textContent = 'No compatible assets found. Add a file to this space or local storage first.';
+                    empty.textContent = query
+                        ? 'No matching files.'
+                        : 'No files of this kind yet.';
                     list.appendChild(empty);
                     return;
                 }
@@ -5376,7 +5398,35 @@ export class ComponentEditor {
         return container;
     }
 
+    _pickDeviceFile(component, key, schema) {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = ASSET_KIND_ACCEPT[schema.assetKind] || '';
+        input.addEventListener('change', () => {
+            if (input.files?.[0]) void this._useDeviceFile(component, key, schema, input.files[0]);
+        });
+        input.click();
+    }
+
+    // Stores the file without also placing it in the world.
+    async _useDeviceFile(component, key, schema, file) {
+        try {
+            if (!this._assetMatchesKind({ name: file.name, mimeType: file.type }, schema.assetKind)) {
+                throw new Error(describeSourceModelType(file.type, file.name)?.message
+                    || `${file.name} is not a kind of file that works here.`);
+            }
+            const stored = await this.grid.modules.get('core.files')?.api?.storeFile?.(file);
+            if (!stored?.hash) throw new Error(`${file.name} could not be added.`);
+            if (!this._destroyed) this._setProperty(component, key, this._assetManifest(stored));
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'That file could not be added.', 3000);
+        }
+    }
+
     async _dropAsset(component, key, schema, dataTransfer) {
+        const deviceFile = dataTransfer?.files?.[0];
+        if (deviceFile) return await this._useDeviceFile(component, key, schema, deviceFile);
         try {
             let file = null;
             const localPayload = dataTransfer?.getData?.(LOCAL_FILE_DRAG_MIME);

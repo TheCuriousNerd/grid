@@ -77,6 +77,17 @@ function normalizeEssentials(essentials, propertySchema) {
 }
 
 /**
+ * Values a newly added component begins with, where they should differ from
+ * `defaultProperties`. Those fill gaps in saved records, so changing one would
+ * change objects people already made.
+ */
+function normalizeStartProperties(startProperties, propertySchema) {
+    if (!isPlainObject(startProperties)) return {};
+    return cloneJSON(Object.fromEntries(Object.entries(startProperties).filter(([key]) =>
+        Object.prototype.hasOwnProperty.call(propertySchema || {}, key))), {});
+}
+
+/**
  * Owner-aware registry for serializable GRID component definitions.
  *
  * Definitions are trusted installed code. Component instances remain plain
@@ -144,6 +155,7 @@ export class ComponentRegistry {
             targets,
             keywords: normalizeKeywords(definition.keywords),
             essentials: normalizeEssentials(definition.essentials, propertySchema),
+            startProperties: normalizeStartProperties(definition.startProperties, propertySchema),
             runtimeScope: ['active', 'visible', 'background'].includes(definition.runtimeScope)
                 ? definition.runtimeScope
                 : 'active',

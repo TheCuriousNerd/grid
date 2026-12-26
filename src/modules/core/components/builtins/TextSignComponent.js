@@ -9,6 +9,9 @@ const MIN_FONT_SIZE = 8;
 const MAX_FONT_SIZE = 256;
 const MIN_PADDING = 20;
 const LINE_HEIGHT = 1.18;
+// A fitted sign draws the default text size at the height a default sign has.
+const FITTED_EM_PER_FONT_SIZE = 1.5 / 1024;
+const FITTED_LINE_EMS = 22;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
@@ -106,12 +109,29 @@ export function fitCanvasTextSign(context, text, em) {
     const lines = text.split('\n');
     const w = Math.max(4, ...lines.map(line => measuredWidth(context, line, 100) / 100 + 1.4));
     const h = lines.length * LINE_HEIGHT + 1.4;
-    const fontSize = THREE.MathUtils.clamp(Math.floor(CANVAS_MAX_DIMENSION / Math.max(w, h)), MIN_FONT_SIZE, MAX_FONT_SIZE);
+    const largest = THREE.MathUtils.clamp(Math.floor(CANVAS_MAX_DIMENSION / Math.max(w, h)), MIN_FONT_SIZE, MAX_FONT_SIZE);
+    // Padding has a minimum in pixels, so many lines can still need more than
+    // the canvas has. Smaller letters then make room for all of them.
+    for (let fontSize = largest; ; fontSize--) {
+        const size = canvasTextSignSize(context, text, w, h, fontSize);
+        if (fontSize <= MIN_FONT_SIZE || size.height * fontSize <= CANVAS_MAX_DIMENSION) {
+            return { width: size.width * em, height: size.height * em, fontSize };
+        }
+    }
+}
+
+function canvasTextSignSize(context, text, w, h, fontSize) {
     const extra = Math.max(0, 2 * MIN_PADDING / fontSize - 1.1);
     const width = Math.min(w + extra, CANVAS_MAX_DIMENSION / fontSize);
     const { padding, lineHeight, lines: wrapped } = textLayout(context, text, Math.floor(width * fontSize), fontSize);
     const height = Math.max(h + extra, Math.ceil(2 * padding + wrapped.length * lineHeight) / fontSize);
-    return { width: width * em, height: height * em, fontSize };
+    return { width, height };
+}
+
+/** Wrap long lines, then size the sign around the text. */
+function fitWrappedTextSign(context, text, em) {
+    context.font = '600 100px Inter, system-ui, sans-serif';
+    return fitCanvasTextSign(context, wrapTextLines(context, text, FITTED_LINE_EMS * 100, 100).join('\n'), em);
 }
 
 export class TextSignComponentRuntime {
@@ -180,8 +200,15 @@ export class TextSignComponentRuntime {
     _apply(component = this.context.getComponent()) {
         if (!this.root || !this.canvasContext || this.destroyed) return;
         const properties = component?.properties || {};
-        const worldWidth = finiteNumber(properties.width, 1.5, 0.05, 1000);
-        const worldHeight = finiteNumber(properties.height, 0.5, 0.05, 1000);
+        const fitted = properties.autoSize === true
+            ? fitWrappedTextSign(
+                this.canvasContext,
+                properties.text || 'Text',
+                finiteNumber(properties.fontSize, 96, MIN_FONT_SIZE, MAX_FONT_SIZE) * FITTED_EM_PER_FONT_SIZE
+            )
+            : null;
+        const worldWidth = fitted?.width ?? finiteNumber(properties.width, 1.5, 0.05, 1000);
+        const worldHeight = fitted?.height ?? finiteNumber(properties.height, 0.5, 0.05, 1000);
         const canvasSize = resolveTextSignCanvasSize(worldWidth, worldHeight);
         if (this.canvas.width !== canvasSize.width || this.canvas.height !== canvasSize.height) {
             this.canvas.width = canvasSize.width;
@@ -189,7 +216,9 @@ export class TextSignComponentRuntime {
         }
         this.root.position.set(
             finiteNumber(properties.offsetX, 0, -10000, 10000),
-            finiteNumber(properties.offsetY, 1, -10000, 10000),
+            // A fitted sign keeps its lower edge still and grows upward, so
+            // more text never sinks into the object below it.
+            finiteNumber(properties.offsetY, 1, -10000, 10000) + (fitted ? worldHeight / 2 - 0.25 : 0),
             finiteNumber(properties.offsetZ, 0, -10000, 10000)
         );
         this.root.scale.set(
@@ -198,7 +227,7 @@ export class TextSignComponentRuntime {
             1
         );
         if (properties.billboard !== true) this.root.quaternion.identity();
-        this._redraw(properties);
+        this._redraw(fitted ? { ...properties, fontSize: fitted.fontSize } : properties);
         this.root.updateMatrixWorld?.(true);
         this.object?.nameTag?.refreshBounds?.(this.object.mesh);
     }
@@ -300,8 +329,9 @@ export function createTextSignComponentDefinition() {
         displayName: 'Text / Sign',
         description: 'Shows words on or above this object.',
         keywords: ['sign', 'text', 'label', 'words', 'write', 'title', 'name', 'tooltip'],
-        essentials: ['text', 'fontSize', 'color', 'backgroundColor', 'backgroundOpacity', 'width', 'height',
-            'billboard'],
+        essentials: ['text', 'fontSize', 'color', 'backgroundColor', 'backgroundOpacity', 'autoSize', 'width',
+            'height', 'billboard'],
+        startProperties: { autoSize: true },
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -314,6 +344,7 @@ export function createTextSignComponentDefinition() {
             backgroundOpacity: 0.82,
             alignment: 'center',
             billboard: false,
+            autoSize: false,
             width: 1.5,
             height: 0.5,
             offsetX: 0,
@@ -325,7 +356,7 @@ export function createTextSignComponentDefinition() {
                 type: 'string', label: 'Text', multiline: true, rows: 4, livePreview: true,
                 placeholder: 'Welcome\nAdd another line'
             },
-            fontSize: { type: 'number', label: 'Font size', min: MIN_FONT_SIZE, max: MAX_FONT_SIZE, step: 1 },
+            fontSize: { type: 'number', label: 'Text size', min: MIN_FONT_SIZE, max: MAX_FONT_SIZE, step: 1 },
             color: { type: 'color', label: 'Text color' },
             backgroundColor: { type: 'color', label: 'Background color' },
             backgroundOpacity: { type: 'number', label: 'Background opacity', min: 0, max: 1, step: 0.05 },
@@ -339,8 +370,18 @@ export function createTextSignComponentDefinition() {
                 ]
             },
             billboard: { type: 'boolean', label: 'Face the user' },
-            width: { type: 'number', label: 'Width', min: 0.05, max: 1000, step: 0.05 },
-            height: { type: 'number', label: 'Height', min: 0.05, max: 1000, step: 0.05 },
+            autoSize: {
+                type: 'boolean', label: 'Fit the sign to its text',
+                description: 'Turn off to choose the width and height yourself. Text that does not fit is cut off.'
+            },
+            width: {
+                type: 'number', label: 'Width', min: 0.05, max: 1000, step: 0.05,
+                visibleWhen: { property: 'autoSize', equals: false }
+            },
+            height: {
+                type: 'number', label: 'Height', min: 0.05, max: 1000, step: 0.05,
+                visibleWhen: { property: 'autoSize', equals: false }
+            },
             offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1 },
             offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },
             offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1 }

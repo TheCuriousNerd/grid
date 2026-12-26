@@ -100,6 +100,21 @@ test('modules can supply keywords, and malformed ones are ignored', () => {
     assert.deepEqual(searchComponentDefinitions(own.list(), 'dog').map(({ type }) => type), ['mod:pet']);
 });
 
+test('new components start useful while saved ones keep their fallback values', () => {
+    const body = registry.get('rigid-body');
+    assert.equal(body.startProperties.bodyType, 'dynamic', 'a new Rigid Body falls');
+    assert.equal(registry.create('rigid-body', {}, { targetKind: 'object' }).properties.bodyType, 'static',
+        'a record saved without a body type still does not move');
+    for (const definition of builtinDefinitions) {
+        const { type, targets, startProperties } = definition;
+        if (!startProperties) continue;
+        assert.deepEqual(registry.get(type).startProperties, startProperties, `${type}: every key is a setting`);
+        const targetKind = targets.includes('object') ? 'object' : targets[0];
+        const created = registry.create(type, startProperties, { targetKind });
+        assert.deepEqual(registry.prepare(created, targetKind).errors, [], type);
+    }
+});
+
 test('settings shown first exist, and long components choose them', () => {
     for (const { type, essentials = [], propertySchema } of builtinDefinitions) {
         for (const key of essentials) assert.ok(propertySchema[key], `${type}: ${key}`);

@@ -241,6 +241,48 @@ test('canvas text sizes the sign for all wrapped lines at the minimum font size'
     assert.ok(draws.length > 1);
 });
 
+test('a fitted sign grows with its text and keeps its lower edge still', t => {
+    const { document, OffscreenCanvas } = globalThis;
+    t.after(() => Object.assign(globalThis, { document, OffscreenCanvas }));
+    const draws = [];
+    globalThis.OffscreenCanvas = undefined;
+    globalThis.document = fakeCanvasDocument(draws, function (value) {
+        return { width: value.length * Number(this.font.match(/(\d+)px/)[1]) * 0.55 };
+    });
+    const definition = createTextSignComponentDefinition();
+    const start = { ...definition.defaultProperties, ...definition.startProperties };
+    const measure = (properties) => {
+        draws.length = 0;
+        const { context } = makeContext(makeComponent('text-sign', properties),
+            { id: 'fitted', mesh: new THREE.Group() });
+        const sign = new TextSignComponentRuntime(context);
+        sign.start();
+        t.after(() => sign.destroy());
+        const { x: width, y: height } = sign.root.scale;
+        return { width, height, bottom: sign.root.position.y - height / 2, text: draws.map((d) => d.value).join(' ') };
+    };
+    const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+
+    const word = measure({ ...start, text: 'Hi' });
+    const long = 'Welcome to my workshop, please ring the bell and wait for someone to come and open the door';
+    const sentence = measure({ ...start, text: long });
+    assert.equal(sentence.text, long, 'nothing is cut off');
+    assert.ok(sentence.width > word.width && sentence.height > word.height);
+    assert.ok(sentence.width < 4, 'a long line wraps instead of stretching across the room');
+    near(word.bottom, 0.75);
+    near(sentence.bottom, 0.75);
+    assert.ok(measure({ ...start, text: 'Hi', fontSize: 192 }).height > word.height);
+    for (const count of [20, 40, 80]) {
+        const list = Array.from({ length: count }, (_, index) => `Hello ${index}`);
+        assert.equal(measure({ ...start, text: list.join('\n') }).text, list.join(' '), `${count} lines all show`);
+    }
+
+    const saved = measure({ ...definition.defaultProperties, text: long });
+    assert.deepEqual([saved.width, saved.height], [1.5, 0.5], 'signs people already made keep their size');
+    const { autoSize: _, ...older } = definition.defaultProperties;
+    assert.equal(measure({ ...older, text: long }).width, 1.5);
+});
+
 test('text sign line wrapping preserves authored line breaks', () => {
     const context = { measureText: (value) => ({ width: String(value).length * 10 }) };
     assert.deepEqual(

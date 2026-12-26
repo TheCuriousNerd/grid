@@ -403,6 +403,36 @@ test('editing a property leaves the component editor where the user scrolled it'
         'a rebuild must not scroll the panel back while the user is mid-edit');
 });
 
+test('adding a component uses its start values, and Reset returns to them', async (t) => {
+    installMinimalDOM(t);
+    const registry = new ComponentRegistry();
+    registry.register(definition({ startProperties: { speed: 9, unknown: true } }), { owner: 'core.components' });
+    const motion = registry.get('test:motion');
+    assert.deepEqual(motion.startProperties, { speed: 9 });
+    let added = null;
+    const { grid } = gridWithComponents({
+        async addComponent(_target, _type, properties) { added = properties; return { id: 'new' }; }
+    });
+    const editor = new ComponentEditor(grid, { target: { kind: 'object', id: 'o' }, targetKind: 'object' });
+    let pending = null;
+    editor._mutate = (operation) => (pending = operation(null));
+    const quickAdd = editor._buildQuickAdd([motion], []);
+    quickAdd.querySelector('input').value = 'motion';
+    quickAdd.querySelector('input').dispatch('input');
+    quickAdd.querySelector('.ce-definition').click();
+    await pending;
+    assert.deepEqual(added, { speed: 9 });
+    assert.equal(new ComponentListWindow(grid, () => registry)._draftFor(motion).properties.speed, 9);
+
+    const field = (speed) => editor._buildField(
+        { id: 'c', type: motion.type, properties: { speed } }, motion, 'speed', motion.propertySchema.speed, []);
+    assert.equal(field(9).querySelector('.ce-field-reset'), null);
+    let reset = null;
+    editor._setProperty = (_component, _key, value) => { reset = value; };
+    field(2).querySelector('.ce-field-reset').click();
+    assert.equal(reset, 9);
+});
+
 test('component editors expose an immediate search-and-add field', async (t) => {
     installMinimalDOM(t);
     const motion = definition();

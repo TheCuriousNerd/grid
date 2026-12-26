@@ -98,6 +98,8 @@ provide:
 - optional `keywords`: everyday search words, most relevant first
 - optional `essentials`: the property keys shown first, in order; the rest wait
   under **More settings**
+- optional `startProperties`: values a newly added component begins with, where
+  they differ from `defaultProperties`
 - `targets`: `object`, `space`, or both
 - `allowMultiple`
 - `defaultProperties`
@@ -1552,6 +1554,11 @@ world size, and local offset. Each object may host multiple signs. An optional
 yaw billboard makes a sign face the local camera without mutating the object's
 authored rotation. Color alpha is combined with the sign's authored opacity.
 
+With `autoSize` on, the sign fits its text: lines wrap at about 22 letter
+heights, `fontSize` sets the height of the letters in the world, and `width` and
+`height` are ignored. The lower edge stays still and the sign grows upward. New
+signs start this way. Signs saved without `autoSize` keep their set size.
+
 ### Material / Surface
 
 `material-surface` non-destructively clones and restyles the object's base and
@@ -1913,6 +1920,16 @@ settings and folds the rest into **More settings**. A dot marks changed values
 inside, and the section opens by itself when the component has an error. A
 definition without `essentials` shows every setting, as before. Scheduler
 timings appear on the card only when the component has been stopped or failed.
+
+`defaultProperties` fill gaps in saved records, so changing one changes objects
+people already made. To give new components a better start, set
+`startProperties` instead: the add field and the Component List pass them as
+ordinary saved values, and **Reset** returns to them. `addComponent` calls from
+code still begin at `defaultProperties`.
+
+A file field lists files from this space and this device, and can take a new
+one: **Add a file from this device**, or drop one on the field. The file is
+stored without also placing it in the world.
 
 The **⋮** menu of each card has **Copy**, and every object/space component editor has
 **Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
