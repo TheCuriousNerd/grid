@@ -1553,7 +1553,7 @@ export function createDataManagerView(grid, {
     let current = tabs.some((tab) => tab.id === initialTab) ? initialTab : 'overview';
 
     const strip = document.createElement('div');
-    strip.className = 'file-data-subtabs';
+    strip.className = 'file-data-subtabs cyb-sticky-top';
     strip.setAttribute('role', 'tablist');
     strip.setAttribute('aria-label', 'Data views');
     enableTabStripWheelScroll(strip);

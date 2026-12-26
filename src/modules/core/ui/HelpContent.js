@@ -736,8 +736,9 @@ const BUILT_IN_HELP_PAGES = [
                 <li><a href="#help/avatars"><strong>Avatar</strong></a> — choose an identity disc or VRM,
                     open the Identity Disk Builder, and adjust camera and movement controls.
                     See <a href="#help/avatars">Avatars &amp; Identity Discs</a> for design and sharing details.</li>
-                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
-                    sub-tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
+                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold. Not sure where
+                    something is? Type it into <strong>Search settings</strong> at the top; it also finds settings on
+                    the Avatar, Privacy and Data tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
                     visual effects, selection colors, placement, inventory, object deletion, and which space Grid starts in.
                     <a href="#help/keybindings"><strong>Keybinds</strong></a> is the keyboard layout. <strong>Hardware</strong> maps
                     every connected controller or adapter-backed peripheral, has a Sound section for

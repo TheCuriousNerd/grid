@@ -1324,7 +1324,11 @@ profile session panel and shortcuts for Settings and New Window; add settings
 to the deck rather than growing it back. Every settings control saves itself
 when it changes or loses focus, and disposing a pane commits a value still being
 typed; do not add a pane-level Save button. Lowering the remote cache cap is the
-one exception that asks first, because it deletes cached files. File → New Window and the Escape
+one exception that asks first, because it deletes cached files. The search field
+above the sub-tabs is fed by `ui/SettingsSearch.js`: a new built-in control needs
+an entry there with its visible label and the words people use for it, and a test
+renders the panes and fails when one is missing. Keys, widgets and module sections
+are indexed from their registries. File → New Window and the Escape
 shortcut use the same main-process window factory and existing server, with an
 explicit profile-picker action so remembered unlock cannot choose an account.
 Windows menu-bar visibility is an installation preference in Electron's
