@@ -8561,10 +8561,22 @@ test('Keybinds shows readable names and asks before resetting the layout', async
     assert.deepEqual(harness.bindingCalls, []);
 
     done = click();
+    answer(true);
+    await done;
+    assert.deepEqual(harness.bindingCalls, [{ op: 'reset' }]);
+
+    done = click();
+    harness.inputApi.getBindings = () => [{ key: 'KeyX', action: 'rotateLeft' }];
+    answer(true);
+    await done;
+    assert.equal(harness.bindingCalls.length, 1, 'a layout changed meanwhile is kept');
+    assert.match(harness.notifications.at(-1), /were not reset/);
+
+    done = click();
     harness.swapInput('reloaded');
     answer(true);
     await done;
-    assert.deepEqual(harness.bindingCalls, [{ op: 'reset', tag: 'reloaded' }]);
+    assert.equal(harness.bindingCalls.length, 1, 'the answer does not carry over to a reloaded module');
 
     done = click();
     pane._dispose();
@@ -8592,7 +8604,13 @@ test('Look speed previews while dragging, saves on release, and can be reset', a
     assert.equal(reset.disabled, true);
     const invert = pane.querySelector('[data-setting-key="invertLookY"]');
     assert.equal(invert.checked, false);
+    const writes = harness.writes.length;
+    slider.value = '1.5';
+    slider.dispatch('input');
     pane._dispose();
+    await flush();
+    assert.deepEqual(harness.writes.slice(writes), [{ key: 'lookSensitivity', value: 1.5 }],
+        'closing the pane mid-drag keeps the previewed speed');
 });
 
 test('Escape menu names the keys the current layout uses', (t) => {
