@@ -302,6 +302,28 @@ function sameAssignment(mesh, record) {
         && current.every((material, index) => material === record.overrides[index]);
 }
 
+const GLOW_LIGHT_CANDELA = 4;
+const GLOW_LIGHT_REACH = 8;
+
+/**
+ * Filmic tone mapping bleaches bright saturated colours, greens soonest and
+ * reds and blues last. A glow that keeps its colour therefore approaches a
+ * ceiling set by how bright its hue looks, and hides the lit surface under it.
+ * Returns the strength to draw with and how much of that surface still shows.
+ */
+export function hueKeepingGlow(color, strength) {
+    const brightest = Math.max(color.r, color.g, color.b);
+    const peak = brightest * strength;
+    if (!(peak > 0)) return { strength: 0, surface: 1 };
+    const luminance = (0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b) / brightest;
+    const saturation = 1 - Math.min(color.r, color.g, color.b) / brightest;
+    const ceiling = THREE.MathUtils.lerp(1.35, THREE.MathUtils.clamp(0.4 / luminance, 0.5, 1.1), saturation);
+    return {
+        strength: ceiling * (1 - Math.exp(-peak / ceiling)) / brightest,
+        surface: 1 / (1 + peak)
+    };
+}
+
 export class MaterialSurfaceComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -322,6 +344,7 @@ export class MaterialSurfaceComponentRuntime {
         this.allowCustomShaders = false;
         this.textureFailureMessage = '';
         this._onSettingsChanged = null;
+        this.glowLight = null;
     }
 
     async start() {
@@ -330,6 +353,7 @@ export class MaterialSurfaceComponentRuntime {
         await this._refreshCustomShaderPermission();
         if (this.destroyed) return false;
         this._reconcileMaterials();
+        this._syncGlowLight();
         this._setRuntimeStatus();
         return await this._syncConfiguredTextures();
     }
@@ -340,8 +364,33 @@ export class MaterialSurfaceComponentRuntime {
         // Reconciliation detects shader/structural changes itself. Uniform-only
         // edits must retain the program and compiled uniform handles.
         this._reconcileMaterials(false);
+        this._syncGlowLight();
         this._setRuntimeStatus();
         return await this._syncConfiguredTextures();
+    }
+
+    /** A real light, because an emissive surface lights nothing around it. */
+    _syncGlowLight() {
+        const properties = this.context.getComponent()?.properties || {};
+        const emissive = safeColor(properties.emissive, '#000000');
+        const strength = finiteNumber(properties.emissiveIntensity, 1, 0, 100) * emissive.alpha;
+        const lit = properties.glowLight === true && strength > 0
+            && Math.max(emissive.color.r, emissive.color.g, emissive.color.b) > 0;
+        if (!lit) {
+            this.glowLight?.removeFromParent();
+            this.glowLight?.dispose?.();
+            this.glowLight = null;
+            return;
+        }
+        if (!this.glowLight) {
+            this.glowLight = new THREE.PointLight();
+            this.glowLight.name = `grid-glow-light:${this.context.getComponent()?.id || 'unknown'}`;
+            this.glowLight.userData.componentId = this.context.getComponent()?.id || null;
+            this.object.mesh.add(this.glowLight);
+        }
+        this.glowLight.color.copy(emissive.color);
+        this.glowLight.intensity = Math.min(100, strength * GLOW_LIGHT_CANDELA);
+        this.glowLight.distance = GLOW_LIGHT_REACH;
     }
 
     updateFrame(deltaTime = 0) {
@@ -729,9 +778,13 @@ export class MaterialSurfaceComponentRuntime {
         this._tint.copy(tint.color);
         this._emissive.copy(emissive.color);
         const opacity = finiteNumber(properties.opacity, 1, 0, 1) * tint.alpha;
-        const emissiveIntensity = finiteNumber(
+        const authoredGlow = finiteNumber(
             properties.emissiveIntensity, 1, 0, 100
         ) * emissive.alpha;
+        const glow = properties.glowKeepsColor === true
+            ? hueKeepingGlow(emissive.color, authoredGlow)
+            : { strength: authoredGlow, surface: 1 };
+        const emissiveIntensity = glow.strength;
         const roughness = finiteNumber(properties.roughness, 0.5, 0, 1);
         const metalness = finiteNumber(properties.metalness, 0, 0, 1);
         const normalScale = finiteNumber(properties.normalScale, 1, 0, 5);
@@ -814,6 +867,7 @@ export class MaterialSurfaceComponentRuntime {
                 // an arbitrary source.
                 if (properties.overrideBaseColor === true) override.color.copy(this._tint);
                 else override.color.copy(original.color).multiply(this._tint);
+                if (glow.surface < 1) override.color.multiplyScalar(glow.surface);
             }
             if (override.emissive && original.emissive && properties.overrideEmissive === true) {
                 // An absolute emissive keeps colour and strength separate, so
@@ -940,6 +994,9 @@ export class MaterialSurfaceComponentRuntime {
             this.context.grid?.modules?.off?.('settings:changed', this._onSettingsChanged);
             this._onSettingsChanged = null;
         }
+        this.glowLight?.removeFromParent();
+        this.glowLight?.dispose?.();
+        this.glowLight = null;
         for (const [mesh, record] of [...this.records]) this._releaseRecord(mesh, record, true);
         this.records.clear();
         for (const property of [...this.textures.keys()]) this._disposeSlot(property);
@@ -960,8 +1017,9 @@ export function createMaterialSurfaceComponentDefinition() {
         displayName: 'Material / Surface',
         description: 'Changes the color, glow, shine, and textures of the object.',
         keywords: ['glow', 'emissive', 'bright', 'color', 'colour', 'texture', 'metal', 'shiny', 'paint', 'wood', 'picture', 'image'],
-        essentials: ['mode', 'shaderPreset', 'overrideBaseColor', 'tint', 'overrideEmissive', 'emissive',
-            'emissiveIntensity', 'opacity', 'albedoMap'],
+        essentials: ['tint', 'overrideBaseColor', 'emissive', 'emissiveIntensity', 'glowLight', 'albedoMap',
+            'opacity', 'mode', 'shaderPreset'],
+        startProperties: { glowKeepsColor: true },
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -973,6 +1031,8 @@ export function createMaterialSurfaceComponentDefinition() {
             tint: '#ffffff',
             emissive: '#000000',
             emissiveIntensity: 1,
+            glowKeepsColor: false,
+            glowLight: false,
             overrideRoughness: false,
             roughness: 0.5,
             overrideMetalness: false,
@@ -1019,7 +1079,7 @@ export function createMaterialSurfaceComponentDefinition() {
                 description: 'Surface shaders modify the lit result while preserving authored PBR maps, tone mapping, and fog.'
             },
             syncTime: {
-                type: 'boolean',
+                group: 'Pattern', type: 'boolean',
                 label: 'Synchronize shader time',
                 description: 'Resolve procedural material time from the shared network clock.',
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
@@ -1033,11 +1093,11 @@ export function createMaterialSurfaceComponentDefinition() {
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderIntensity: {
-                type: 'number', label: 'Shader intensity', min: 0, max: 4, step: 0.05,
+                group: 'Pattern', type: 'number', label: 'Shader intensity', min: 0, max: 4, step: 0.05,
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderMapping: {
-                type: 'enum', label: 'Pattern coordinates',
+                group: 'Pattern', type: 'enum', label: 'Pattern coordinates',
                 options: [
                     { value: 'auto', label: 'Automatic (natural materials keep size)' },
                     { value: 'sized', label: 'Object aligned, constant size' },
@@ -1048,22 +1108,22 @@ export function createMaterialSurfaceComponentDefinition() {
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderScale: {
-                type: 'number', label: 'Pattern scale', min: 0.1, max: 20, step: 0.1,
+                group: 'Pattern', type: 'number', label: 'Pattern scale', min: 0.1, max: 20, step: 0.1,
                 description: 'Higher values repeat the pattern more densely. Constant-size and world coordinates measure density in scene units.',
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderSpeed: {
-                type: 'number', label: 'Animation speed', min: 0, max: 4, step: 0.05,
+                group: 'Pattern', type: 'number', label: 'Animation speed', min: 0, max: 4, step: 0.05,
                 description: 'Time multiplier. Zero shows a stationary pattern at its initial phase. Marble uses slow drift; set zero for stone.',
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderRotation: {
-                type: 'number', label: 'Pattern direction °', min: 0, max: 360, step: 1,
+                group: 'Pattern', type: 'number', label: 'Pattern direction °', min: 0, max: 360, step: 1,
                 description: 'Turns the pattern across the local X/Z plane or UVs. Use to align wood grain and floorboards.',
                 visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderRelief: {
-                type: 'number', label: 'Surface relief', min: 0, max: 1, step: 0.05,
+                group: 'Pattern', type: 'number', label: 'Surface relief', min: 0, max: 1, step: 0.05,
                 description: 'Bump shading for natural surfaces. Zero keeps color variation without relief; geometry and collision stay unchanged.',
                 visibleWhen: { allOf: [
                     { property: 'mode', equals: 'surface-shader' },
@@ -1071,7 +1131,7 @@ export function createMaterialSurfaceComponentDefinition() {
                 ] }
             },
             shaderUsePresetPalette: {
-                type: 'boolean', label: 'Use natural colors',
+                group: 'Pattern', type: 'boolean', label: 'Use natural colors',
                 description: 'Uses the selected natural material’s palette. Turn off to choose your own two colors. Use low roughness for water, high roughness for soil and grass.',
                 visibleWhen: { allOf: [
                     { property: 'mode', equals: 'surface-shader' },
@@ -1079,7 +1139,7 @@ export function createMaterialSurfaceComponentDefinition() {
                 ] }
             },
             shaderColorA: {
-                type: 'color', alpha: false, label: 'Pattern base color',
+                group: 'Pattern', type: 'color', alpha: false, label: 'Pattern base color',
                 description: 'A white base material keeps the pattern palette clear.',
                 visibleWhen: { allOf: [
                     { property: 'mode', equals: 'surface-shader' },
@@ -1091,7 +1151,7 @@ export function createMaterialSurfaceComponentDefinition() {
                 ] }
             },
             shaderColorB: {
-                type: 'color', alpha: false, label: 'Pattern accent color',
+                group: 'Pattern', type: 'color', alpha: false, label: 'Pattern accent color',
                 visibleWhen: { allOf: [
                     { property: 'mode', equals: 'surface-shader' },
                     { property: 'shaderPreset', oneOf: Object.keys(PROCEDURAL_SURFACE_PRESETS) },
@@ -1102,79 +1162,86 @@ export function createMaterialSurfaceComponentDefinition() {
                 ] }
             },
             overrideBaseColor: {
-                type: 'boolean', label: 'Replace base color',
+                type: 'boolean', label: 'Use exactly this color',
                 description: 'Set an absolute color instead of multiplying the authored one. Needed to express a glTF base color.'
             },
             tint: {
-                type: 'color', label: 'Tint / base color',
-                description: 'Multiplies each material’s authored color; white preserves it. With “Replace base color” on, it is used as-is.'
+                type: 'color', label: 'Color',
+                description: 'Multiplies each material’s authored color; white preserves it. With “Use exactly this color” on, it is used as-is.'
             },
             overrideEmissive: {
-                type: 'boolean', label: 'Replace emissive',
+                type: 'boolean', label: 'Replace the model’s own glow', group: 'Glow',
                 description: 'Set an absolute emissive color and strength instead of adding to the authored values.'
             },
             emissive: {
-                type: 'color', label: 'Emissive color',
-                description: 'Added to the authored emissive value, or used as-is with “Replace emissive” on.'
+                type: 'color', label: 'Glow color',
+                description: 'Black means no glow.'
             },
             emissiveIntensity: {
-                type: 'number', label: 'Emissive strength', min: 0, max: 100, step: 0.1,
-                description: 'Kept separate from the color when “Replace emissive” is on, so an authored emissive strength survives a round trip.'
+                type: 'number', label: 'Glow strength', min: 0, max: 100, step: 0.1
             },
-            overrideRoughness: { type: 'boolean', label: 'Override roughness' },
+            glowLight: {
+                type: 'boolean', label: 'Light things nearby',
+                description: 'Adds a real light in the glow color. Many lights at once can slow a space down.'
+            },
+            glowKeepsColor: {
+                type: 'boolean', label: 'Keep the glow color when strong', group: 'Glow',
+                description: 'Off lets a strong glow wash out toward white.'
+            },
+            overrideRoughness: { group: 'Finish', type: 'boolean', label: 'Override roughness' },
             roughness: {
-                type: 'number', label: 'Roughness', min: 0, max: 1, step: 0.05,
+                group: 'Finish', type: 'number', label: 'Roughness', min: 0, max: 1, step: 0.05,
                 visibleWhen: { property: 'overrideRoughness', equals: true }
             },
-            overrideMetalness: { type: 'boolean', label: 'Override metalness' },
+            overrideMetalness: { group: 'Finish', type: 'boolean', label: 'Override metalness' },
             metalness: {
-                type: 'number', label: 'Metalness', min: 0, max: 1, step: 0.05,
+                group: 'Finish', type: 'number', label: 'Metalness', min: 0, max: 1, step: 0.05,
                 visibleWhen: { property: 'overrideMetalness', equals: true }
             },
             opacity: {
                 type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.05,
                 description: 'Multiplies each material’s authored opacity.'
             },
-            wireframe: { type: 'boolean', label: 'Wireframe' },
-            doubleSided: { type: 'boolean', label: 'Double-sided' },
+            wireframe: { group: 'Finish', type: 'boolean', label: 'Wireframe' },
+            doubleSided: { group: 'Finish', type: 'boolean', label: 'Double-sided' },
             albedoMap: {
                 type: 'asset', assetKind: 'image/', label: 'Albedo map',
                 description: 'Replaces each material’s base color texture; the tint still multiplies it.'
             },
-            normalMap: { type: 'asset', assetKind: 'image/', label: 'Normal map' },
+            normalMap: { group: 'Textures', type: 'asset', assetKind: 'image/', label: 'Normal map' },
             normalScale: {
-                type: 'number', label: 'Normal strength', min: 0, max: 5, step: 0.05,
+                group: 'Textures', type: 'number', label: 'Normal strength', min: 0, max: 5, step: 0.05,
                 description: 'Scales the selected normal map; 1 uses it as authored.'
             },
-            roughnessMap: { type: 'asset', assetKind: 'image/', label: 'Roughness map' },
-            metalnessMap: { type: 'asset', assetKind: 'image/', label: 'Metalness map' },
-            emissiveMap: { type: 'asset', assetKind: 'image/', label: 'Emissive map' },
+            roughnessMap: { group: 'Textures', type: 'asset', assetKind: 'image/', label: 'Roughness map' },
+            metalnessMap: { group: 'Textures', type: 'asset', assetKind: 'image/', label: 'Metalness map' },
+            emissiveMap: { group: 'Textures', type: 'asset', assetKind: 'image/', label: 'Glow map' },
             aoMap: {
-                type: 'asset', assetKind: 'image/', label: 'Occlusion map',
+                group: 'Textures', type: 'asset', assetKind: 'image/', label: 'Occlusion map',
                 description: 'Sampled from the primary UV channel, so meshes without a second UV set still darken correctly.'
             },
             aoIntensity: {
-                type: 'number', label: 'Occlusion strength', min: 0, max: 5, step: 0.05
+                group: 'Textures', type: 'number', label: 'Occlusion strength', min: 0, max: 5, step: 0.05
             },
             tilingX: {
-                type: 'number', label: 'Texture tiling X',
+                group: 'Textures', type: 'number', label: 'Texture tiling X',
                 min: -MAX_TEXTURE_TILING, max: MAX_TEXTURE_TILING, step: 0.1,
                 description: 'Repeats every selected map across U; values other than 1 wrap the maps.'
             },
             tilingY: {
-                type: 'number', label: 'Texture tiling Y',
+                group: 'Textures', type: 'number', label: 'Texture tiling Y',
                 min: -MAX_TEXTURE_TILING, max: MAX_TEXTURE_TILING, step: 0.1
             },
             offsetX: {
-                type: 'number', label: 'Texture offset X',
+                group: 'Textures', type: 'number', label: 'Texture offset X',
                 min: -MAX_TEXTURE_OFFSET, max: MAX_TEXTURE_OFFSET, step: 0.01
             },
             offsetY: {
-                type: 'number', label: 'Texture offset Y',
+                group: 'Textures', type: 'number', label: 'Texture offset Y',
                 min: -MAX_TEXTURE_OFFSET, max: MAX_TEXTURE_OFFSET, step: 0.01
             },
             transparencyMode: {
-                type: 'enum', label: 'Transparency',
+                group: 'Finish', type: 'enum', label: 'Transparency',
                 options: [
                     { value: 'inherit', label: 'Inherit' },
                     { value: 'opaque', label: 'Opaque' },
@@ -1184,7 +1251,7 @@ export function createMaterialSurfaceComponentDefinition() {
                 description: 'Inherit follows each authored material. Opaque forces solid rendering, cutout discards pixels below the alpha cutoff, and fade blends by opacity.'
             },
             alphaCutoff: {
-                type: 'number', label: 'Alpha cutoff', min: 0, max: 1, step: 0.01,
+                group: 'Finish', type: 'number', label: 'Alpha cutoff', min: 0, max: 1, step: 0.01,
                 visibleWhen: { property: 'transparencyMode', equals: 'cutout' }
             },
             shaderFragmentBody: {

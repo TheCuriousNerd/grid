@@ -812,7 +812,7 @@ export function createTransformAnimatorComponentDefinition() {
             play: action('Play animation', 'play'),
             pause: action('Pause animation', 'pause'),
             reverse: action('Reverse animation', 'reverse'),
-            toggle: action('Toggle between endpoints', 'toggle'),
+            toggle: action('Go there or back (open or close)', 'toggle'),
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
         },

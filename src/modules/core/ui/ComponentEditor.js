@@ -42,17 +42,36 @@ import { enableNumberScrub } from './NumberScrub.js';
 
 const ACTION_TYPES = [
     ['wait', 'Wait'],
-    ['play-audio', 'Play audio'],
-    ['pause-audio', 'Pause audio'],
-    ['stop-audio', 'Stop audio'],
-    ['toggle-audio', 'Toggle audio'],
-    ['enable-component', 'Enable component'],
-    ['disable-component', 'Disable component'],
-    ['toggle-component', 'Toggle component'],
-    ['set-property', 'Set component property'],
-    ['invoke-component-action', 'Invoke component action'],
-    ['emit-message', 'Emit message']
+    ['play-audio', 'Play the sound'],
+    ['pause-audio', 'Pause the sound'],
+    ['stop-audio', 'Stop the sound'],
+    ['toggle-audio', 'Play or pause the sound'],
+    ['enable-component', 'Turn on'],
+    ['disable-component', 'Turn off'],
+    ['toggle-component', 'Turn on or off'],
+    ['set-property', 'Change a setting'],
+    ['invoke-component-action', 'Run an action by name'],
+    ['emit-message', 'Send a message']
 ];
+// The action people most often want from a component, when it has one.
+const USUAL_ACTIONS = ['toggle', 'play', 'start', 'reset'];
+const RUN_PREFIX = 'run:';
+
+function usualAction(definition) {
+    const names = Object.keys(definition?.actions || {});
+    return USUAL_ACTIONS.find((name) => names.includes(name)) || names[0] || '';
+}
+
+/** "Light", then "Light 2" for the second one, instead of raw IDs. */
+function componentNames(components, definitions) {
+    const seen = new Map();
+    return new Map(asArray(components).map((component) => {
+        const name = definitions.get(component?.type)?.displayName || humanize(component?.type);
+        const count = (seen.get(name) || 0) + 1;
+        seen.set(name, count);
+        return [component?.id, count === 1 ? name : `${name} ${count}`];
+    }));
+}
 
 export const COMPONENT_DRAG_MIME = 'application/x-grid-component';
 export const COMPONENT_TARGET_DRAG_MIME = 'application/x-grid-component-target';
@@ -758,6 +777,9 @@ export class ComponentEditor {
             .ce-action-head { display:flex;align-items:center;gap:6px; }
             .ce-action-head .ce-select { flex:1; }
             .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:start;gap:5px 7px; }
+            .ce-actions-sentence { color:#c7d2fe;font-size:11px;line-height:1.45; }
+            .ce-action-args { grid-column:1 / -1;color:#94a3b8;font-size:10px; }
+            .ce-action-args > summary { cursor:pointer; }
             .ce-action-label { color:#94a3b8;font-size:10px;padding-top:7px; }
             .ce-component-target.drop-ready { outline:2px solid rgba(129,140,248,.75);outline-offset:1px; }
             .component-editor.template-drop-ready { outline:2px solid rgba(74,222,128,.8);outline-offset:4px;border-radius:8px; }
@@ -5579,8 +5601,13 @@ export class ComponentEditor {
         if (!actions.length) {
             const empty = document.createElement('div');
             empty.className = 'ce-empty';
-            empty.textContent = 'No actions. Add an operation to run when this trigger fires.';
+            empty.textContent = 'Nothing happens yet. Add an action.';
             container.appendChild(empty);
+        } else {
+            const sentence = document.createElement('div');
+            sentence.className = 'ce-actions-sentence';
+            sentence.textContent = this._describeActions(component, actions, components);
+            container.appendChild(sentence);
         }
         actions.forEach((action, index) => {
             container.appendChild(this._buildActionCard(
@@ -5593,16 +5620,80 @@ export class ComponentEditor {
         add.textContent = '+ Add Action';
         add.disabled = this.readOnly;
         add.addEventListener('click', () => {
-            const next = [...actions, {
-                id: componentId(),
-                type: 'wait',
-                seconds: 1
-            }];
+            const next = [...actions, this._newAction(component, components)];
             if (onChange) onChange(next);
             else this._setProperty(component, key, next);
         });
         container.appendChild(add);
         return container;
+    }
+
+    /** Start from something useful already on this object, else a wait. */
+    _newAction(owner, components) {
+        const definitions = new Map(this._definitions(null).map((entry) => [entry.type, entry]));
+        const others = asArray(components).filter((entry) => entry?.id && entry.id !== owner?.id);
+        const on = (entry, action) => ({
+            id: componentId(),
+            ...action,
+            target: { kind: 'component', objectId: 'self', componentId: entry.id }
+        });
+        const audio = others.find((entry) => entry.type === 'audio-source');
+        const actor = others.find((entry) => usualAction(definitions.get(entry.type)));
+        const visual = others.find((entry) => definitions.get(entry.type)?.category === 'Appearance');
+        if (actor && actor !== audio) {
+            return on(actor, {
+                type: 'invoke-component-action',
+                actionName: usualAction(definitions.get(actor.type)),
+                args: {}
+            });
+        }
+        if (audio) return on(audio, { type: 'toggle-audio' });
+        if (visual) return on(visual, { type: 'toggle-component' });
+        return { id: componentId(), type: 'wait', seconds: 1 };
+    }
+
+    _entityName(objectId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
+        return entity ? entity.data?.name || sceneObjectLabel(entity) : 'another object';
+    }
+
+    /** The whole list in one line, such as "When clicked, turn on Light on Lamp". */
+    _describeActions(owner, actions, components) {
+        const properties = owner?.properties || {};
+        const lead = owner?.type !== 'trigger' ? 'Then' : {
+            message: 'When a message arrives',
+            enter: 'When you enter',
+            stay: 'While you stay',
+            exit: 'When you leave'
+        }[properties.event] || (properties.activation === 'single-click' ? 'When clicked' : 'When double-clicked');
+        const definitions = new Map(this._definitions(null).map((entry) => [entry.type, entry]));
+        const parts = actions.map((action) => {
+            const verb = ACTION_TYPES.find(([type]) => type === action?.type)?.[1] || humanize(action?.type);
+            const lower = verb.charAt(0).toLocaleLowerCase() + verb.slice(1);
+            if (action?.type === 'wait') return `wait ${action.seconds} s`;
+            const objectId = action?.target?.objectId;
+            const elsewhere = !!objectId && objectId !== 'self';
+            const place = elsewhere
+                ? this._entityName(objectId)
+                : this.targetKind === 'space' ? 'this space' : 'this object';
+            if (action?.type === 'emit-message') return `send “${action.message}” to ${place}`;
+            const listed = elsewhere ? this._componentsForTarget({ kind: 'object', id: objectId }) : asArray(components);
+            const target = listed.find((entry) => entry?.id === action?.target?.componentId);
+            const name = componentNames(listed, definitions).get(target?.id) || 'a missing component';
+            if (AUDIO_ACTIONS.has(action?.type)) return `${lower} on ${place}`;
+            if (action?.type === 'invoke-component-action') {
+                const label = definitions.get(target?.type)?.actions?.[action.actionName]?.displayName
+                    || humanize(action.actionName);
+                return `run “${label}” from ${name} on ${place}`;
+            }
+            if (action?.type === 'set-property') {
+                const schema = descriptorEntries(definitions.get(target?.type))
+                    .find(([key]) => key === action.property)?.[1];
+                return `change “${schema?.label || humanize(action.property)}” of ${name} on ${place}`;
+            }
+            return `${lower} ${name} on ${place}`;
+        });
+        return `${lead}, ${parts.join(', then ')}.`;
     }
 
     _buildActionCard(ownerComponent, propertyKey, actions, action, index, components, onChange = null) {
@@ -5702,7 +5793,7 @@ export class ComponentEditor {
                 const availableActions = Object.keys(definition?.actions || {});
                 patch.actionName = availableActions.includes(action.actionName)
                     ? action.actionName
-                    : availableActions[0] || '';
+                    : usualAction(definition);
                 patch.args = isPlainRecord(action.args) ? action.args : {};
             }
             return patch;
@@ -5712,6 +5803,25 @@ export class ComponentEditor {
         head.className = 'ce-action-head';
         const type = document.createElement('select');
         type.className = 'ce-select';
+        type.setAttribute('aria-label', 'What to do');
+        const names = componentNames(targetComponents, definitions);
+        // What each component can do, by name. Sounds keep their own entries.
+        let runs = '';
+        for (const candidate of targetComponents) {
+            const available = Object.entries(definitions.get(candidate?.type)?.actions || {});
+            if (!candidate?.id || candidate.type === 'audio-source' || !available.length) continue;
+            const group = document.createElement('optgroup');
+            group.label = names.get(candidate.id);
+            for (const [name, descriptor] of available) {
+                const option = document.createElement('option');
+                option.value = `${RUN_PREFIX}${candidate.id}:${name}`;
+                option.textContent = descriptor?.displayName || humanize(name);
+                group.appendChild(option);
+                if (action.type === 'invoke-component-action' && action.actionName === name
+                    && action.target?.componentId === candidate.id) runs = option.value;
+            }
+            type.appendChild(group);
+        }
         for (const [value, label] of ACTION_TYPES) {
             const option = document.createElement('option');
             option.value = value;
@@ -5724,10 +5834,25 @@ export class ComponentEditor {
             unknown.textContent = `${humanize(action.type)} (unsupported)`;
             type.appendChild(unknown);
         }
-        type.value = action.type || 'toggle-audio';
+        type.value = runs || action.type || 'toggle-audio';
         type.disabled = this.readOnly;
         type.addEventListener('change', () => {
-            replaceAction(patchForType(type.value));
+            if (!type.value.startsWith(RUN_PREFIX)) {
+                replaceAction(patchForType(type.value));
+                return;
+            }
+            const chosen = type.value.slice(RUN_PREFIX.length);
+            const split = chosen.lastIndexOf(':');
+            replaceAction({
+                type: 'invoke-component-action',
+                target: {
+                    kind: 'component',
+                    objectId: action.target?.objectId || 'self',
+                    componentId: chosen.slice(0, split)
+                },
+                actionName: chosen.slice(split + 1),
+                args: {}
+            });
         });
         const remove = document.createElement('button');
         remove.type = 'button';
@@ -5787,7 +5912,7 @@ export class ComponentEditor {
             else this._externalActionTargets.add(actionKey);
             replaceTarget({ objectId: scope.value === 'self' ? 'self' : '', componentId: '' });
         });
-        addRow('Target object', scope);
+        addRow('On', scope);
 
         if (scope.value === 'object') {
             const object = buildTargetPicker({
@@ -5810,6 +5935,20 @@ export class ComponentEditor {
         let targetComponent = null;
         if (usesComponent) {
             const candidates = candidatesForType(action.type);
+            const pointAt = (componentId, objectId = null) => {
+                const target = {
+                    ...(action.target || {}),
+                    componentId,
+                    ...(objectId ? { objectId } : {})
+                };
+                const listed = objectId || externalObjectId
+                    ? this._componentsForTarget({ kind: 'object', id: objectId || externalObjectId })
+                    : components;
+                const definition = definitions.get(listed.find((entry) => entry?.id === componentId)?.type);
+                const keepsName = action.type !== 'invoke-component-action' || !definition
+                    || Object.prototype.hasOwnProperty.call(definition.actions || {}, action.actionName);
+                replaceAction({ target, ...(keepsName ? {} : { actionName: usualAction(definition), args: {} }) });
+            };
             const picker = buildTargetPicker({
                 value: action.target?.componentId || '',
                 label: 'Target component',
@@ -5818,7 +5957,7 @@ export class ComponentEditor {
                     { value: '', label: candidates.length ? 'Choose a component' : 'No compatible components' },
                     ...candidates.map((candidate) => ({
                         value: candidate.id,
-                        label: `${definitions.get(candidate.type)?.displayName || humanize(candidate.type)} · ${String(candidate.id).slice(0, 8)}`
+                        label: names.get(candidate.id)
                     }))
                 ],
                 disabled: this.readOnly,
@@ -5828,17 +5967,18 @@ export class ComponentEditor {
                         .find((candidate) => candidate.id === componentId);
                     return !known || compatibleComponent(known, action.type);
                 },
-                onChange: (componentId) => replaceTarget({ componentId })
+                onChange: (componentId) => pointAt(componentId)
             });
             const control = picker.root;
             control.classList.add('ce-component-target');
-            control.title = 'Search by name, choose a component, or drop one here';
+            control.title = 'Search by name, choose a component, or drag one here from any Properties window';
             const compatibleDrop = (payload) => {
                 if (!payload) return false;
-                if (scope.value === 'self') {
-                    return (!payload.target || sameComponentTarget(payload.target, this.target))
-                        && candidates.some((candidate) => candidate.id === payload.componentId);
+                if (scope.value === 'self'
+                    && (!payload.target || sameComponentTarget(payload.target, this.target))) {
+                    return candidates.some((candidate) => candidate.id === payload.componentId);
                 }
+                if (scope.value === 'self' && payload.target.kind !== 'object') return false;
                 const dropTarget = payload.target?.kind === 'object'
                     ? payload.target : { kind: 'object', id: externalObjectId };
                 const dropped = this._componentsForTarget(dropTarget)
@@ -5868,11 +6008,10 @@ export class ComponentEditor {
                         'That component is not compatible with this action.', 2200);
                     return;
                 }
-                replaceTarget({
-                    componentId: payload.componentId,
-                    ...(scope.value === 'object' && payload.target?.kind === 'object'
-                        ? { objectId: payload.target.id } : {})
-                });
+                // A component from another object brings that object with it.
+                const external = payload.target?.kind === 'object'
+                    && (scope.value === 'object' || !sameComponentTarget(payload.target, this.target));
+                pointAt(payload.componentId, external ? payload.target.id : null);
             });
             addRow('Component', control);
             targetComponent = targetComponents.find((candidate) => candidate.id === picker.value) || null;
@@ -5946,13 +6085,23 @@ export class ComponentEditor {
             actionControl.addEventListener('change', () => replaceAction({
                 actionName: actionControl.value.trim()
             }));
-            addRow('Component action', actionControl);
+            // The list at the top already offers a known component's actions.
+            if (!runs) addRow('Action', actionControl);
 
             const args = this._buildJSONControl(action.args || {}, (nextValue) => {
                 replaceAction({ args: nextValue });
             }, '{ "state": "open" }');
             args.disabled = this.readOnly;
-            addRow('Arguments (JSON)', args);
+            const more = document.createElement('details');
+            more.className = 'ce-action-args';
+            more.open = Object.keys(action.args || {}).length > 0;
+            const moreLabel = document.createElement('summary');
+            moreLabel.textContent = 'More';
+            const argsLabel = document.createElement('div');
+            argsLabel.className = 'ce-action-label';
+            argsLabel.textContent = 'Arguments (JSON)';
+            more.append(moreLabel, argsLabel, args);
+            grid.appendChild(more);
         } else if (action.type === 'emit-message') {
             const message = document.createElement('input');
             message.className = 'ce-input';

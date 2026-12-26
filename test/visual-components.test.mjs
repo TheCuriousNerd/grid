@@ -12,6 +12,7 @@ import {
 import {
     MATERIAL_SURFACE_ORIGINAL,
     MaterialSurfaceComponentRuntime,
+    hueKeepingGlow,
     createMaterialSurfaceComponentDefinition
 } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
 import {
@@ -429,6 +430,54 @@ test('material surface combines source and authored emissive intensity independe
     assert.equal(mesh.material, original);
     mesh.geometry.dispose();
     original.dispose();
+});
+
+test('a glow that keeps its color grows with strength without passing its ceiling', () => {
+    for (const hex of ['#00ff40', '#ff0000', '#0040ff', '#ff8000', '#ffffff']) {
+        const color = new THREE.Color(hex);
+        let last = 0;
+        for (const strength of [0.1, 0.5, 1, 4]) {
+            const glow = hueKeepingGlow(color, strength);
+            const peak = Math.max(color.r, color.g, color.b) * glow.strength;
+            assert.ok(peak > last, `${hex} gets brighter at ${strength}`);
+            assert.ok(peak <= 1.35, `${hex} stays under the ceiling at ${strength}`);
+            last = peak;
+        }
+    }
+    const green = new THREE.Color('#00ff40');
+    assert.ok(hueKeepingGlow(green, 100).strength <= 0.6, 'greens bleach soonest');
+    assert.deepEqual(hueKeepingGlow(new THREE.Color('#000000'), 4), { strength: 0, surface: 1 });
+});
+
+test('material surface glow can light nearby objects and cleans up its light', async () => {
+    const definition = createMaterialSurfaceComponentDefinition();
+    assert.equal(definition.defaultProperties.glowKeepsColor, false, 'saved glows look the same');
+    assert.equal(definition.startProperties.glowKeepsColor, true);
+    assert.equal(definition.defaultProperties.glowLight, false);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    const component = makeComponent('material-surface', {
+        ...definition.defaultProperties, emissive: '#00ff40', emissiveIntensity: 4
+    });
+    const lights = () => mesh.children.filter((child) => child.isPointLight);
+    const runtime = new MaterialSurfaceComponentRuntime(
+        makeContext(component, { id: 'glow-host', mesh }).context);
+    await runtime.start();
+    assert.equal(lights().length, 0);
+
+    component.properties.glowLight = true;
+    await runtime.update();
+    await runtime.update();
+    assert.equal(lights().length, 1, 'updates reuse one light');
+    assert.equal(lights()[0].color.getHexString(), '00ff40');
+
+    component.properties.emissive = '#000000';
+    await runtime.update();
+    assert.equal(lights().length, 0, 'black means no glow and no light');
+
+    component.properties.emissive = '#00ff40';
+    await runtime.update();
+    runtime.destroy();
+    assert.equal(lights().length, 0);
 });
 
 test('material surface color alpha multiplies tint opacity and emissive contribution', async () => {

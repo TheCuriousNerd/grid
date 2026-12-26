@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ComponentEditor } from '../src/modules/core/ui/ComponentEditor.js';
+import { COMPONENT_TARGET_DRAG_MIME, ComponentEditor } from '../src/modules/core/ui/ComponentEditor.js';
 
 class FakeClassList {
     constructor(owner) {
@@ -1203,6 +1203,54 @@ test('cross-object actions browse compatible components and keep incomplete choi
     assert.equal(actions[0].target.objectId, 'entity-2', 'arbitrary search is not an ID commit');
     input.dispatch('keydown', { key: 'Escape' });
     assert.match(input.value, /Cube/);
+});
+
+test('actions start useful, read as a sentence, and follow a component dropped from another object', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    editor.render = () => {};
+    const door = { type: 'door', displayName: 'Door', actions: {
+        play: { displayName: 'Play' }, toggle: { displayName: 'Open or close' }
+    } };
+    const remote = [{ id: 'cube-light', type: 'light' }];
+    editor.apiOverride = {
+        listDefinitions: () => [door, { type: 'light', displayName: 'Light', category: 'Appearance' }],
+        getComponents: ({ id }) => id === 'entity-2' ? remote : []
+    };
+    editor.grid.modules.get('core.entities').api.get = (id) =>
+        id === 'entity-2' ? { id, type: 'core:cube', data: { name: 'Cube' } } : null;
+    const owner = { id: 'owner', type: 'trigger', properties: { event: 'interact', activation: 'single-click' } };
+    const components = [owner, { id: 'door-1', type: 'door' }, { id: 'door-2', type: 'door' }];
+    let actions = [];
+    const build = () => editor._buildActionsControl(
+        owner, 'actions', actions, components, (next) => { actions = next; });
+    build().children.at(-1).dispatch('click');
+    assert.equal(actions[0].actionName, 'toggle', 'a new action opens or closes the door');
+    assert.equal(actions[0].target.componentId, 'door-1');
+
+    let control = build();
+    const type = control.querySelector('.ce-action-head').querySelector('select');
+    assert.equal(type.value, 'run:door-1:toggle');
+    assert.match(control.querySelector('.ce-actions-sentence').textContent,
+        /^When clicked, run “Open or close” from Door on this object\.$/);
+    type.value = 'run:door-2:play';
+    type.dispatch('change');
+    assert.equal(actions[0].target.componentId, 'door-2');
+    assert.equal(actions[0].actionName, 'play');
+    assert.match(build().querySelector('.ce-actions-sentence').textContent, /“Play” from Door 2 on/);
+
+    actions = [{ id: 'a', type: 'toggle-component', target: {
+        kind: 'component', objectId: 'self', componentId: 'door-1'
+    } }];
+    build().querySelector('.ce-component-target').dispatch('drop', { dataTransfer: {
+        getData: (mime) => mime === COMPONENT_TARGET_DRAG_MIME ? JSON.stringify({
+            componentId: 'cube-light', target: { kind: 'object', id: 'entity-2' }
+        }) : ''
+    } });
+    assert.deepEqual(actions[0].target, {
+        kind: 'component', objectId: 'entity-2', componentId: 'cube-light'
+    }, 'the drop brings its object along');
+    assert.match(build().querySelector('.ce-actions-sentence').textContent, /turn on or off Light on Cube\.$/);
 });
 
 async function targetDefinitions() {
