@@ -2131,3 +2131,19 @@ test('hiding circular widgets or backgrounding the page ends an active pointer g
     assert.equal(win.active(), 0);
     assert.equal(docListeners.get('visibilitychange').size, 0);
 });
+
+test('reset keeps a widget that the current view is hiding off screen', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    for (const id of ['flat', 'spatial']) {
+        manager.registerKind(`example:${id}`, () => ({ title: id, content: id }), { owner: 'ext.example' });
+        manager.create({ id, kind: `example:${id}` });
+    }
+    manager.setTemporarilyVisible('flat', false);
+    manager.resetLayout();
+    assert.equal(manager.get('flat').visible, true, 'the user setting is still the default');
+    assert.equal(manager.get('flat').temporarilyHidden, true);
+    assert.equal(manager.get('spatial').temporarilyHidden, false);
+    manager.setTemporarilyVisible('flat', true);
+    assert.equal(manager.get('flat').temporarilyHidden, false, 'the view can still bring it back');
+});

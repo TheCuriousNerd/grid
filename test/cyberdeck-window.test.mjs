@@ -5143,7 +5143,7 @@ test('Cyberdeck Settings keybinds refuse to strand either door back in', async (
     section.querySelectorAll('.cyb-keybind-clear')[2].click(); // toggleHelp
     assert.deepEqual(harness.bindingCalls, [{ op: 'remove', key: 'KeyH' }],
         'an ordinary action still clears');
-    assert.match(harness.notifications.at(-1), /"toggleHelp" is now unbound/);
+    assert.match(harness.notifications.at(-1), /"Help window" is now unbound/);
 });
 
 test('Rebinding cannot steal a protected action\'s last key', (t) => {
@@ -5467,7 +5467,7 @@ test('button settings use only visibility toggles and retain legacy layouts thro
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
         settings: { desktopFolderButtonGroups: true, autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
-            selectionHighlightColor: '#00ff00', highlightInteractableObjects: true,
+            selectionHighlightColor: '#00ff00', highlightInteractableObjects: true, selectionBoxDragInterior: true,
             inventoryCopyOnDragOut: false, allowCustomShaders: true },
         widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
@@ -5486,6 +5486,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
         { key: 'autoHideButtons', value: false },
         { key: 'maximizeWindowsEdgeToEdge', value: false },
         { key: 'highlightInteractableObjects', value: false },
+        { key: 'selectionBoxDragInterior', value: false },
         { key: 'selectionDragColor', value: '#44aaff' },
         { key: 'selectionHighlightColor', value: '#44aaff' }
     ]);
@@ -8501,4 +8502,204 @@ test('emote file picker accepts mixed multi-selection and queues every file with
     assert.match(root.querySelector('[role="alert"]').textContent, /First.fbx \/ Bad take: Bake to one layer/);
     button('Cancel import').click(); input.files = Array(65).fill(files[0]); input.dispatch('change'); await flush();
     assert.match(root.querySelector('[role="alert"]').textContent, /64/);
+});
+
+
+test('Advanced avatar limits save on leaving a field, merge quick edits, and refuse unusable numbers', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createAvatarLimitSettings(harness.grid);
+    await pane._ready;
+    const field = (name) => pane.querySelectorAll('input').find((input) => input.getAttribute('aria-label') === name);
+    const enter = (input, value) => { input.value = value; input.dispatch('input'); input.dispatch('change'); };
+    const stored = async () => (await harness.grid.modules.get('core.storage').api.getUserSettings())[AVATAR_LIMITS_SETTING];
+    assert.equal(pane.querySelectorAll('button').some((button) => /^Save/.test(button.textContent)), false);
+
+    const size = field('Other people’s avatars: File size (MiB)');
+    const edge = field('Other people’s avatars: Maximum texture edge (px)');
+    enter(size, '20');
+    enter(edge, '1024');
+    await flush();
+    assert.equal((await stored()).remote.bytes, 20 * 1024 * 1024, 'the second edit keeps the first');
+    assert.equal((await stored()).remote.textureDimension, 1024);
+
+    for (const bad of ['', '-1', '99999']) {
+        const writes = harness.writes.length;
+        enter(size, bad);
+        await flush();
+        assert.equal(size.value, '20', bad);
+        assert.equal(harness.writes.length, writes);
+    }
+
+    edge.value = '512';
+    edge.dispatch('input');
+    pane._dispose();
+    await flush();
+    assert.equal((await stored()).remote.textureDimension, 512, 'leaving the tab mid-edit still saves');
+});
+
+test('Keybinds shows readable names and asks before resetting the layout', async (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyQ', action: 'rotateLeft' }, { key: 'KeyJ', action: 'ext.demo:jump' }]
+    });
+    const api = harness.grid.modules.get('core.ui').api;
+    let answer, asked = 0;
+    api.confirm = ({ signal }) => { asked++; return new Promise((resolve) => {
+        answer = resolve;
+        signal.addEventListener('abort', () => resolve(false));
+    }); };
+    const pane = createKeybindsPane(harness.grid);
+    const names = pane.querySelectorAll('.cyb-keybind-action');
+    assert.deepEqual(names.map((name) => name.textContent), ['Rotate camera left', 'ext.demo:jump']);
+    assert.equal(names[0].title, 'rotateLeft', 'the id stays available for module authors');
+
+    const click = () => pane.querySelector('.cyb-keybind-reset').onclick();
+    let done = click();
+    click();
+    assert.equal(asked, 1, 'a double click asks once');
+    answer(false);
+    await done;
+    assert.deepEqual(harness.bindingCalls, []);
+
+    done = click();
+    answer(true);
+    await done;
+    assert.deepEqual(harness.bindingCalls, [{ op: 'reset' }]);
+
+    done = click();
+    harness.inputApi.getBindings = () => [{ key: 'KeyX', action: 'rotateLeft' }];
+    answer(true);
+    await done;
+    assert.equal(harness.bindingCalls.length, 1, 'a layout changed meanwhile is kept');
+    assert.match(harness.notifications.at(-1), /were not reset/);
+
+    done = click();
+    harness.swapInput('reloaded');
+    answer(true);
+    await done;
+    assert.equal(harness.bindingCalls.length, 1, 'the answer does not carry over to a reloaded module');
+
+    done = click();
+    pane._dispose();
+    await done;
+    assert.equal(harness.bindingCalls.length, 1, 'closing the pane cancels the question');
+});
+
+test('Look speed previews while dragging, saves on release, and can be reset', async (t) => {
+    const harness = settingsHarness(t, { settings: { lookSensitivity: 2 } });
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const slider = pane.querySelector('[data-setting-key="lookSensitivity"]');
+    const reset = pane.querySelector('.cyb-look-speed').querySelector('button');
+    assert.equal(slider.value, '2');
+    slider.value = '0.5';
+    slider.dispatch('input');
+    assert.deepEqual(harness.writes, []);
+    assert.deepEqual(harness.events.at(-1), { event: 'settings:changed', payload: { key: 'lookSensitivity', value: 0.5 } });
+    slider.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'lookSensitivity', value: 0.5 }]);
+    reset.dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.at(-1), { key: 'lookSensitivity', value: 1 });
+    assert.equal(reset.disabled, true);
+    const invert = pane.querySelector('[data-setting-key="invertLookY"]');
+    assert.equal(invert.checked, false);
+    // A slow save must not pull back a drag that started after it.
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    slider.value = '2.5';
+    slider.dispatch('input');
+    slider.dispatch('change');
+    slider.value = '0.7';
+    slider.dispatch('input');
+    finish();
+    await flush();
+    assert.equal(slider.value, '0.7');
+    assert.equal(harness.events.at(-1).payload.value, 0.7, 'the camera keeps the newer speed too');
+    storage.setUserSetting = save;
+
+    const writes = harness.writes.length;
+    slider.value = '1.5';
+    slider.dispatch('input');
+    pane._dispose();
+    await flush();
+    assert.deepEqual(harness.writes.slice(writes), [{ key: 'lookSensitivity', value: 1.5 }],
+        'closing the pane mid-drag keeps the previewed speed');
+});
+
+test('Escape menu names the keys the current layout uses', (t) => {
+    const harness = settingsHarness(t, { bindings: [
+        { key: 'KeyK', action: 'toggleCyberdeck' }, { key: 'KeyM', action: 'toggleSpaceMap' }
+    ] });
+    const menu = new MainMenu(harness.grid);
+    menu.injectStyles = () => {};
+    menu.createInterface();
+    const where = menu.container.querySelector('.mm-shortcut-where');
+    assert.equal(where.textContent, 'Cyberdeck · K');
+    assert.match(menu.container.querySelector('.mm-hint').textContent, /Cyberdeck \(K\).*Space Map \(M\)/);
+
+    harness.inputApi.getBindings = () => [];
+    menu.toggle();
+    assert.equal(where.textContent, 'Cyberdeck', 'an unbound key is left out');
+    assert.doesNotMatch(menu.container.querySelector('.mm-hint').textContent, /[()]/);
+});
+
+
+test('Keybinds are listed by kind, with module actions last', (t) => {
+    const harness = settingsHarness(t, { bindings: [
+        { key: 'KeyJ', action: 'ext.demo:jump' }, { key: 'KeyC', action: 'toggleCyberdeck' },
+        { key: 'KeyQ', action: 'rotateLeft' }, { key: 'KeyW', action: 'forward' }, { key: 'KeyS', action: 'backward' }
+    ] });
+    const section = createKeybindSection(harness.grid);
+    assert.deepEqual(section.querySelector('.cyb-keybind-list').children.map((node) =>
+        node.className.includes('cyb-keybind-group') ? `# ${node.textContent}` : node.querySelector('.cyb-keybind-action').textContent),
+    ['# Movement', 'Move forward', 'Move backward', '# Camera', 'Rotate camera left',
+        '# Windows', 'Cyberdeck', '# Other', 'ext.demo:jump']);
+});
+
+test('UI Reset All covers every preference the page shows', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const shown = pane.querySelectorAll('[data-setting-key]').map((control) => control.dataset.settingKey);
+    assert.ok(shown.length >= 7);
+    pane.querySelector('.cyb-ui-reset').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.map(({ key }) => key).sort(), shown.sort());
+    pane._dispose();
+});
+
+
+test('A reopened avatar limits pane keeps what the closing one is still saving', async (t) => {
+    const harness = settingsHarness(t);
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    const field = (pane, name) => pane.querySelectorAll('input').find((input) => input.getAttribute('aria-label') === name);
+    const first = createAvatarLimitSettings(harness.grid);
+    await first._ready;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    const size = field(first, 'Other people’s avatars: File size (MiB)');
+    size.value = '20';
+    size.dispatch('input');
+    first._dispose();
+    await flush();
+
+    const second = createAvatarLimitSettings(harness.grid);
+    await second._ready;
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '32', 'opened before the save landed');
+    const edge = field(second, 'Other people’s avatars: Maximum texture edge (px)');
+    edge.value = '1024';
+    edge.dispatch('input');
+    edge.dispatch('change');
+    storage.setUserSetting = save;
+    finish();
+    await flush();
+    const { remote } = (await storage.getUserSettings())[AVATAR_LIMITS_SETTING];
+    assert.equal(remote.bytes, 20 * 1024 * 1024);
+    assert.equal(remote.textureDimension, 1024);
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '20', 'and the open pane catches up');
+    second._dispose();
 });

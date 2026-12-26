@@ -737,7 +737,8 @@ export class InputDeviceManager {
         if (deltaTime > 0 && (look.x !== 0 || look.y !== 0)) {
             this.controller?.addLookDelta?.(
                 look.x * LOOK_UNITS_PER_SECOND * deltaTime,
-                look.y * LOOK_UNITS_PER_SECOND * deltaTime
+                look.y * LOOK_UNITS_PER_SECOND * deltaTime,
+                { device: true }
             );
         }
     }

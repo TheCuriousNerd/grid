@@ -264,6 +264,188 @@ function mibValue(bytes) {
     return String(Math.round((bytes / MIB) * 100) / 100);
 }
 
+/**
+ * Resolves once nothing is being pressed and that press's click has landed.
+ *
+ * A field reports its change on the press that leaves it, before the release.
+ * A window opened at that moment can cover the tab being pressed, and the tab
+ * then never gets its click.
+ */
+function afterPress() {
+    const view = globalThis.window;
+    if (!view?.addEventListener || !document.querySelector(':active')) return Promise.resolve();
+    return new Promise((resolve) => {
+        const events = ['pointerup', 'mouseup', 'pointercancel', 'keyup', 'blur'];
+        const done = () => {
+            for (const event of events) view.removeEventListener(event, done, true);
+            setTimeout(resolve, 0);
+        };
+        for (const event of events) view.addEventListener(event, done, true);
+    });
+}
+
+/**
+ * Save each file-policy field as soon as the user leaves it, like the rest of
+ * Settings. Leaving includes switching tabs and closing the deck: disposing
+ * commits whatever is still in a field.
+ *
+ * A field is { input, key, label, read(), show(value), approve? }. `read`
+ * returns the stored form, or null when the entry cannot be used, in which
+ * case the saved value comes back and the user is told. `approve(next,
+ * current)` may ask first; the cap is then enforced on approval. `scope` lists
+ * the rules that question described: if one changes before the write, the old
+ * answer no longer counts and the question is asked again.
+ */
+function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Saved.' }) {
+    const edited = new Set();
+    let pending = 0;
+    let disposed = false;
+    let tail = Promise.resolve();
+
+    const say = (message, { error = false, important = false } = {}) => {
+        status.textContent = message;
+        status.classList.toggle('error', error);
+        // Nobody can read the pane's own message once it is gone.
+        if (disposed && (error || important)) notify?.(message);
+    };
+    const policyApi = () => {
+        const api = filesApi(grid);
+        if (typeof api?.getDownloadCachePolicy !== 'function'
+            || typeof api?.setDownloadCachePolicy !== 'function') {
+            throw new Error('The file service is not ready, so this change was not saved.');
+        }
+        return api;
+    };
+    // One write at a time: each one merges into the policy the last one left.
+    const enqueue = (task) => {
+        pending++;
+        tail = tail.then(task)
+            .catch((error) => say(error?.message || 'Could not save this change.', { error: true }))
+            .finally(() => { pending--; });
+        return tail;
+    };
+    const show = (field, value) => {
+        if (!edited.has(field) && value !== undefined) field.show(value);
+    };
+
+    const restoreSaved = async (field) => {
+        const read = filesApi(grid)?.getDownloadCachePolicy;
+        if (typeof read === 'function') show(field, (await read())?.[field.key]);
+    };
+    // `isApproved` runs inside the queue, after every earlier write has landed.
+    const store = (field, next, { enforceCap = false, isApproved = null } = {}) => enqueue(async () => {
+        try {
+            const api = policyApi();
+            const current = await api.getDownloadCachePolicy() || {};
+            if (isApproved && !isApproved(api, current)) return;
+            if (next !== current[field.key]) {
+                await api.setDownloadCachePolicy({ ...current, [field.key]: next }, { enforceCap });
+                say(savedMessage);
+            }
+            show(field, next);
+        } catch (error) {
+            // Never leave a value on screen that was not stored.
+            await restoreSaved(field);
+            throw error;
+        }
+    });
+    // Asking happens outside the write queue, so an unanswered question never
+    // holds up another field.
+    const ask = async (field, next) => {
+        pending++;
+        try {
+            await afterPress();
+            // The question outlives the pane on purpose: leaving the tab is what
+            // commits the field, so it often opens just as the pane goes away.
+            for (;;) {
+                const api = policyApi();
+                const current = await api.getDownloadCachePolicy() || {};
+                if (next === current[field.key]) {
+                    show(field, next);
+                    return;
+                }
+                const answer = await field.approve(next, current);
+                // An answer belongs to the file service that was asked about.
+                if (!answer || filesApi(grid) !== api) break;
+                let stale = false;
+                await store(field, next, {
+                    enforceCap: answer === 'enforce',
+                    isApproved: (live, latest) => {
+                        stale = live !== api || [field.key, ...field.scope]
+                            .some((key) => latest[key] !== current[key]);
+                        return !stale;
+                    }
+                });
+                if (!stale) return;
+            }
+            await restoreSaved(field);
+            say(`${field.label} was not changed.`, { important: true });
+        } catch (error) {
+            say(error?.message || 'Could not save this change.', { error: true });
+        } finally {
+            pending--;
+        }
+    };
+    const commit = (field) => {
+        if (!edited.delete(field)) return;
+        const next = field.read();
+        if (next === null) {
+            void enqueue(async () => {
+                await restoreSaved(field);
+                say(`${field.label} needs a number, so the saved value was kept.`, { important: true });
+            });
+        } else if (field.approve) void ask(field, next);
+        else void store(field, next);
+    };
+
+    for (const field of fields) {
+        field.input.addEventListener('input', () => edited.add(field));
+        field.input.addEventListener('change', () => {
+            edited.add(field);
+            commit(field);
+        });
+    }
+
+    return {
+        /** True while a poll must leave the fields alone. */
+        busy: () => edited.size > 0 || pending > 0,
+        idle: () => tail,
+        /** Store several values at once, replacing anything being typed. */
+        write: (patch) => {
+            const replaced = fields.filter((field) => field.key in patch);
+            // Only what was typed before the request is replaced. An edit made
+            // while this write is still running is newer and stays.
+            for (const field of replaced) edited.delete(field);
+            return enqueue(async () => {
+                try {
+                    const api = policyApi();
+                    const current = await api.getDownloadCachePolicy() || {};
+                    await api.setDownloadCachePolicy({ ...current, ...patch }, { enforceCap: false });
+                    for (const field of replaced) show(field, patch[field.key]);
+                    say(savedMessage);
+                } catch (error) {
+                    for (const field of replaced) await restoreSaved(field);
+                    throw error;
+                }
+            });
+        },
+        dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            for (const field of [...edited]) commit(field);
+        }
+    };
+}
+
+/** A number field's stored form: scaled, clamped, or null when it is blank. */
+function policyNumber(input, { unit = 1, min = 0, max = Infinity, round = false } = {}) {
+    const text = String(input.value).trim();
+    const number = Number(text);
+    if (!text || !Number.isFinite(number)) return null;
+    const value = clamp(number, min, max) * unit;
+    return round || unit !== 1 ? Math.round(value) : value;
+}
+
 export function createGraphicsResourcePane(grid, notify) {
     ensureFileDataStyles();
     const pane = document.createElement('div');
@@ -298,91 +480,62 @@ export function createGraphicsResourcePane(grid, notify) {
         field('Animated texture size (px)', animatedDimension,
             `Same ceiling for GIF, APNG, and animated WebP, which re-upload their texture every frame. Default ${PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension}.`));
 
-    const inputs = [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension];
-
     const actions = document.createElement('div');
     actions.className = 'file-data-actions';
     const status = document.createElement('div');
     status.className = 'file-data-message';
-    let busy = false;
-    let dirty = false;
-    const save = button('Save preview settings',
-        'Apply these budgets to current and future file objects', async () => {
-            const api = filesApi(grid);
-            if (busy || typeof api?.setDownloadCachePolicy !== 'function') return;
-            busy = true;
-            save.disabled = true;
-            try {
-                const current = typeof api.getDownloadCachePolicy === 'function'
-                    ? await api.getDownloadCachePolicy() || {} : {};
-                await api.setDownloadCachePolicy({
-                    ...current,
-                    modelPreviewMaxBytes: clamp(
-                        firstNumber(modelLimit.value, 50), 0, MAX_PREVIEW_MIB) * MIB,
-                    modelPreviewMaxVertices: Math.round(clamp(
-                        firstNumber(modelVertices.value, PREVIEW_DEFAULTS.modelPreviewMaxVertices),
-                        0, MAX_PREVIEW_VERTICES)),
-                    imagePreviewMaxBytes: clamp(
-                        firstNumber(imageLimit.value, 128), 0, MAX_PREVIEW_MIB) * MIB,
-                    imagePreviewMaxDimension: Math.round(clamp(
-                        firstNumber(imageDimension.value, PREVIEW_DEFAULTS.imagePreviewMaxDimension),
-                        MIN_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION)),
-                    animatedImagePreviewMaxDimension: Math.round(clamp(
-                        firstNumber(animatedDimension.value,
-                            PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension),
-                        MIN_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION))
-                }, { enforceCap: false });
-                dirty = false;
-                status.textContent = 'Preview settings saved. Existing file objects are being refreshed.';
-                status.classList.remove('error');
-                notify?.('Preview settings saved');
-            } catch (error) {
-                status.textContent = error?.message || 'Could not save the preview settings.';
-                status.classList.add('error');
-            } finally {
-                busy = false;
-                save.disabled = typeof filesApi(grid)?.setDownloadCachePolicy !== 'function';
-            }
-        }, { primary: true });
+    status.setAttribute('role', 'status');
+    const showMib = (input) => (value) => { input.value = mibValue(value); };
+    const showCount = (input) => (value) => { input.value = String(Math.round(value)); };
+    const dimension = { min: MIN_PREVIEW_DIMENSION, max: MAX_PREVIEW_DIMENSION, round: true };
+    const autosave = createPolicyAutosave(grid, {
+        status,
+        notify,
+        savedMessage: 'Saved. Existing file objects are being refreshed.',
+        fields: [
+            { input: modelLimit, key: 'modelPreviewMaxBytes', label: 'Model preview limit',
+                read: () => policyNumber(modelLimit, { unit: MIB, max: MAX_PREVIEW_MIB }),
+                show: showMib(modelLimit) },
+            { input: modelVertices, key: 'modelPreviewMaxVertices', label: 'Geometry budget',
+                read: () => policyNumber(modelVertices, { max: MAX_PREVIEW_VERTICES, round: true }),
+                show: showCount(modelVertices) },
+            { input: imageLimit, key: 'imagePreviewMaxBytes', label: 'Image preview limit',
+                read: () => policyNumber(imageLimit, { unit: MIB, max: MAX_PREVIEW_MIB }),
+                show: showMib(imageLimit) },
+            { input: imageDimension, key: 'imagePreviewMaxDimension', label: 'Texture size',
+                read: () => policyNumber(imageDimension, dimension),
+                show: showCount(imageDimension) },
+            { input: animatedDimension, key: 'animatedImagePreviewMaxDimension', label: 'Animated texture size',
+                read: () => policyNumber(animatedDimension, dimension),
+                show: showCount(animatedDimension) }
+        ]
+    });
     const restore = button('Restore defaults',
-        'Fill in Grid’s built-in preview budgets without saving them yet', () => {
-            modelLimit.value = mibValue(PREVIEW_DEFAULTS.modelPreviewMaxBytes);
-            modelVertices.value = String(PREVIEW_DEFAULTS.modelPreviewMaxVertices);
-            imageLimit.value = mibValue(PREVIEW_DEFAULTS.imagePreviewMaxBytes);
-            imageDimension.value = String(PREVIEW_DEFAULTS.imagePreviewMaxDimension);
-            animatedDimension.value = String(PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension);
-            dirty = true;
-            status.textContent = 'Defaults filled in. Choose Save preview settings to apply them.';
-            status.classList.remove('error');
-        });
-    actions.append(save, restore);
+        'Go back to Grid’s built-in preview budgets', () => autosave.write({ ...PREVIEW_DEFAULTS }));
+    actions.append(restore);
     pane.append(models, images, actions, status);
-    const dispose = pane._dispose;
-    pane._dispose = () => { dispose?.(); pane._disposeFileDataView?.(); };
+    pane._dispose = () => {
+        autosave.dispose();
+        pane._disposeFileDataView?.();
+    };
 
-    for (const input of inputs) {
-        for (const event of ['input', 'change']) {
-            input.addEventListener(event, () => { dirty = true; });
-        }
-    }
     startPolling(pane, async () => {
         const api = filesApi(grid);
         const supported = typeof api?.getDownloadCachePolicy === 'function'
             && typeof api?.setDownloadCachePolicy === 'function';
-        save.disabled = busy || !supported;
+        restore.disabled = !supported;
+        if (autosave.busy()) return;
         if (!supported) {
-            if (!dirty) status.textContent = 'Preview settings will be available when the file service is ready.';
+            status.textContent = 'Preview settings will be available when the file service is ready.';
             return;
         }
-        if (dirty) return;
         const policy = normalizePolicy(await api.getDownloadCachePolicy() || {});
-        if (!pane.isConnected) return;
+        if (!pane.isConnected || autosave.busy()) return;
         modelLimit.value = mibValue(policy.modelPreviewMaxBytes);
         modelVertices.value = String(Math.round(policy.modelPreviewMaxVertices));
         imageLimit.value = mibValue(policy.imagePreviewMaxBytes);
         imageDimension.value = String(Math.round(policy.imagePreviewMaxDimension));
         animatedDimension.value = String(Math.round(policy.animatedImagePreviewMaxDimension));
-        if (!status.classList.contains('error')) status.textContent = '';
     }, 1500);
 
     return pane;
@@ -1228,42 +1381,8 @@ function createStorageRulesPane(grid, notify) {
         field('Small-file limit (MiB)', threshold, 'Used only by “Small files only”.'),
         field('Remote cache cap (GiB)', cap, 'Owned files do not count; 0 means unlimited.'));
 
-    let saveBusy = false;
     let cleanupBusy = false;
-    const policyActions = document.createElement('div');
-    policyActions.className = 'file-data-actions';
-    const save = button('Save storage rules', 'Apply these rules to future local imports and remote files', async () => {
-        const api = filesApi(grid);
-        if (saveBusy || typeof api?.setDownloadCachePolicy !== 'function') return;
-        saveBusy = true;
-        save.disabled = true;
-        try {
-            const current = typeof api.getDownloadCachePolicy === 'function'
-                ? await api.getDownloadCachePolicy() || {} : {};
-            await api.setDownloadCachePolicy({
-                ...current,
-                autoDownload: mode.value,
-                autoDownloadMaxBytes: Math.max(0, firstNumber(threshold.value)) * MIB,
-                remoteCacheCapBytes: Math.max(0, firstNumber(cap.value)) * GIB,
-                cleanupAfterDays: Math.max(1, firstNumber(age.value, 30)),
-                referenceLargeLocalFiles: referenceLarge.checked,
-                localReferenceThresholdBytes:
-                    Math.max(0, firstNumber(referenceThreshold.value, 1)) * GIB
-            });
-            dirty = false;
-            notify?.('Storage rules saved');
-            status.textContent = 'Storage rules saved.';
-            status.classList.remove('error');
-        } catch (error) {
-            status.textContent = error?.message || 'Could not save storage rules.';
-            status.classList.add('error');
-        } finally {
-            saveBusy = false;
-            save.disabled = typeof filesApi(grid)?.setDownloadCachePolicy !== 'function';
-        }
-    }, { primary: true });
-    policyActions.appendChild(save);
-    policySection.appendChild(policyActions);
+    let autosave = null;
 
     const cleanup = document.createElement('section');
     cleanup.className = 'file-data-section';
@@ -1297,6 +1416,8 @@ function createStorageRulesPane(grid, notify) {
             if (typeof api?.clearOldRemoteData !== 'function') {
                 throw new Error('Cleanup is not available yet');
             }
+            // Pressing the button left the age field, which may still be saving.
+            await autosave.idle();
             const cleanupAfterDays = Math.max(1, firstNumber(age.value, 30));
             // Manual cleanup intentionally targets all eligible old remote
             // data. Persist the age choice first, then use the API's no-arg
@@ -1332,30 +1453,72 @@ function createStorageRulesPane(grid, notify) {
     status.className = 'file-data-message';
     pane.append(localImports, policySection, cleanup, status);
 
-    let dirty = false;
     const syncReferenceControls = () => {
         referenceThreshold.disabled = !referenceLarge.checked;
     };
+    const showScaled = (input, unit) => (value) => {
+        input.value = String(Math.round((value / unit) * 100) / 100);
+    };
+    const capText = (bytes) => bytes > 0 ? formatDataBytes(bytes) : 'unlimited';
+    autosave = createPolicyAutosave(grid, {
+        status,
+        notify,
+        savedMessage: 'Storage rules saved.',
+        fields: [
+            { input: referenceLarge, key: 'referenceLargeLocalFiles', label: 'Reference large files',
+                read: () => referenceLarge.checked,
+                show: (value) => { referenceLarge.checked = value === true; syncReferenceControls(); } },
+            { input: referenceThreshold, key: 'localReferenceThresholdBytes', label: 'Reference threshold',
+                read: () => policyNumber(referenceThreshold, { unit: GIB }),
+                show: showScaled(referenceThreshold, GIB) },
+            { input: mode, key: 'autoDownload', label: 'Auto-download',
+                read: () => mode.value,
+                show: (value) => { mode.value = value; } },
+            { input: threshold, key: 'autoDownloadMaxBytes', label: 'Small-file limit',
+                read: () => policyNumber(threshold, { unit: MIB }),
+                show: showScaled(threshold, MIB) },
+            { input: cap, key: 'remoteCacheCapBytes', label: 'Remote cache cap',
+                read: () => policyNumber(cap, { unit: GIB }),
+                show: showScaled(cap, GIB),
+                scope: ['cleanupAfterDays'],
+                // Lowering the cap deletes cached files straight away, so it is
+                // the one field here that asks. Zero means no cap at all.
+                approve: async (next, current) => {
+                    const previous = firstNumber(current.remoteCacheCapBytes);
+                    if (next === 0 || (previous > 0 && next > previous)) return 'raise';
+                    const accepted = await grid.modules.get('core.ui')?.api?.confirm?.({
+                        title: 'Lower the remote cache cap?',
+                        message: `Change the cap from ${capText(previous)} to ${capText(next)}?\n\n`
+                            + 'If the cache is larger than that, Grid deletes cached copies of other people’s files '
+                            + `that you have not used for ${firstNumber(current.cleanupAfterDays, 30)} days. `
+                            + 'Your own files and files in the space you are in are kept.',
+                        confirmLabel: 'Lower the cap'
+                    });
+                    return accepted === true ? 'enforce' : null;
+                } },
+            { input: age, key: 'cleanupAfterDays', label: 'Unused for (days)',
+                read: () => policyNumber(age, { min: 1, round: true }),
+                show: (value) => { age.value = String(Math.max(1, Math.round(value))); } }
+        ]
+    });
     for (const input of [referenceLarge, referenceThreshold, mode, threshold, cap, age]) {
-        input.addEventListener('input', () => { dirty = true; });
-        input.addEventListener('change', () => { dirty = true; });
         input.addEventListener('keydown', (event) => event.stopPropagation());
     }
     referenceLarge.addEventListener('change', syncReferenceControls);
+    pane._dispose = () => autosave.dispose();
 
     startPolling(pane, async () => {
         const api = filesApi(grid);
         const supported = typeof api?.getDownloadCachePolicy === 'function'
             && typeof api?.setDownloadCachePolicy === 'function';
-        save.disabled = saveBusy || !supported;
         clear.disabled = cleanupBusy || typeof api?.clearOldRemoteData !== 'function';
+        if (autosave.busy()) return;
         if (!supported) {
-            if (!dirty) status.textContent = 'Storage rules will be available when the file service is ready.';
+            status.textContent = 'Storage rules will be available when the file service is ready.';
             return;
         }
-        if (dirty) return;
         const policy = normalizePolicy(await api.getDownloadCachePolicy() || {});
-        if (!pane.isConnected) return;
+        if (!pane.isConnected || autosave.busy()) return;
         mode.value = ['never', 'small', 'always'].includes(policy.autoDownload)
             ? policy.autoDownload : DEFAULT_FILE_DATA_POLICY.autoDownload;
         threshold.value = String(Math.round((policy.smallFileThreshold / MIB) * 100) / 100);
@@ -1365,8 +1528,6 @@ function createStorageRulesPane(grid, notify) {
         referenceThreshold.value = String(
             Math.round((policy.localReferenceThresholdBytes / GIB) * 100) / 100);
         syncReferenceControls();
-        status.textContent = '';
-        status.classList.remove('error');
     }, 1500);
 
     return pane;

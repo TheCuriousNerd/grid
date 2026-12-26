@@ -210,6 +210,10 @@ export default {
         return this.controller.getMouseDelta();
     },
 
+    getDeviceLookDelta() {
+        return this.controller.getDeviceLookDelta();
+    },
+
     isTouchLooking() {
         return this.touch?.isLooking() === true;
     },

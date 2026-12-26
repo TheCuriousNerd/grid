@@ -28,7 +28,7 @@ import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
  * the profile session.
  */
 
-import { formatKeyName } from './HelpContent.js';
+import { ACTION_GROUPS, actionGroup, actionLabel, formatKeyName } from './ActionLabels.js';
 import { createHardwarePane } from './SoundSettings.js';
 import { createPermissionsPane } from './PermissionsSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
@@ -63,6 +63,14 @@ import {
     SHADOW_QUALITY_OPTIONS,
     SHADOW_QUALITY_SETTING
 } from '../scene/RenderQualityManager.js';
+import {
+    DEFAULT_LOOK_SENSITIVITY,
+    INVERT_LOOK_Y_SETTING,
+    LOOK_SENSITIVITY_SETTING,
+    MAX_LOOK_SENSITIVITY,
+    MIN_LOOK_SENSITIVITY,
+    normalizeLookSensitivity
+} from '../scene/LookPreferences.js';
 
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
@@ -336,12 +344,75 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         return picker;
     };
 
+    const lookSpeedRow = (section) => {
+        const key = LOOK_SENSITIVITY_SETTING;
+        const row = settingRow('Look speed',
+            'How fast the view turns when you look around with the mouse or by touch.');
+        row.classList.add('cyb-look-speed-row');
+        const controls = document.createElement('div');
+        controls.className = 'cyb-look-speed';
+        const slider = document.createElement('input');
+        slider.type = 'range';
+        slider.min = String(MIN_LOOK_SENSITIVITY);
+        slider.max = String(MAX_LOOK_SENSITIVITY);
+        slider.step = '0.1';
+        slider.dataset.settingKey = key;
+        slider.setAttribute('aria-label', 'Look speed');
+        const output = document.createElement('output');
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'cyb-btn cyb-btn-small';
+        reset.textContent = 'Reset';
+        reset.setAttribute('aria-label', 'Reset look speed');
+        const paint = (value) => {
+            slider.value = String(value);
+            output.textContent = `${value.toFixed(1)}×`;
+            slider.setAttribute('aria-valuetext', `${value.toFixed(1)} times`);
+            reset.disabled = value === DEFAULT_LOOK_SENSITIVITY;
+        };
+        const apply = (value) => {
+            paint(value);
+            grid.modules.emit('settings:changed', { key, value });
+        };
+        // Dragging previews in the live view; letting go saves. A pane taken
+        // away mid-drag saves too, or the camera would keep an unsaved speed.
+        let previewing = false;
+        slider.addEventListener('input', () => {
+            previewing = true;
+            apply(normalizeLookSensitivity(slider.value));
+        });
+        use(() => {
+            if (previewing) void write(key, normalizeLookSensitivity(slider.value));
+        });
+        // Paint before writing: by the time a write lands, another drag may
+        // have moved the slider on.
+        const commit = (value) => {
+            previewing = false;
+            apply(value);
+            return write(key, value);
+        };
+        slider.addEventListener('change', () => commit(normalizeLookSensitivity(slider.value)));
+        reset.addEventListener('click', () => commit(DEFAULT_LOOK_SENSITIVITY));
+        paint(normalizeLookSensitivity(settings[key]));
+        controls.append(slider, output, reset);
+        row.append(controls);
+        section.appendChild(row);
+    };
+
     // Start the server-backed read without holding the rest of General behind
     // it. _ready still waits below so tests and callers can observe the final
     // supported/unsupported state.
 
     if (!uiOnly && !graphicsOnly) {
         const controls = makeSection('Controls');
+        lookSpeedRow(controls);
+        toggleRow(
+            controls,
+            INVERT_LOOK_Y_SETTING,
+            'Invert vertical look',
+            'Mouse and touch: move down to look up, and up to look down. Controllers have their own invert options under Hardware.',
+            { defaultValue: false }
+        );
         toggleRow(
             controls,
             'directionalMovement',
@@ -619,6 +690,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
                     [AUTO_HIDE_BUTTONS_SETTING, false],
                     [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
                     ['highlightInteractableObjects', false],
+                    ['selectionBoxDragInterior', false],
                     [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
                     [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
                 ];
@@ -785,6 +857,7 @@ export function createKeybindsPane(grid, { notify = null, onCaptureChange = null
 export function createKeybindSection(grid, { notify = null, onCaptureChange = null } = {}) {
     const section = document.createElement('div');
     section.className = 'cyb-settings-section cyb-keybinds';
+    const controller = new AbortController();
     let captureHandler = null;
     let restoreSlot = null;
 
@@ -866,7 +939,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
             // clearing would, so it is refused for the same reason.
             const stranded = wouldStrandProtectedAction(input, e.code, action);
             if (stranded) {
-                say(`${formatKeyName(e.code)} is the last key for "${stranded}" — give that action another key first`,
+                say(`${formatKeyName(e.code)} is the last key for "${actionLabel(stranded)}" — give that action another key first`,
                     3500);
                 render();
                 return;
@@ -876,7 +949,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
                 ? input.api.rebindKey(oldCode, e.code)
                 : input.api.addBinding(e.code, action);
             if (displaced) {
-                say(`${formatKeyName(e.code)} was unbound from "${displaced}"`, 3000);
+                say(`${formatKeyName(e.code)} was unbound from "${actionLabel(displaced)}"`, 3000);
             }
             render(); // re-render with the new layout
         };
@@ -895,13 +968,13 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
 
         const isLastKey = boundKeyCount <= 1;
         if (isLastKey && PROTECTED_ACTIONS.has(action)) {
-            say(`"${action}" needs at least one key — ${PROTECTED_ACTIONS.get(action)}`, 3500);
+            say(`"${actionLabel(action)}" needs at least one key — ${PROTECTED_ACTIONS.get(action)}`, 3500);
             render();
             return;
         }
 
         input.api.removeBinding(code);
-        if (isLastKey) say(`"${action}" is now unbound`, 2500);
+        if (isLastKey) say(`"${actionLabel(action)}" is now unbound`, 2500);
         render(); // re-render with the new layout
     };
 
@@ -924,7 +997,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
         clear.type = 'button';
         clear.className = 'cyb-keybind-clear';
         setGridIcon(clear, 'close', { size: 14 });
-        clear.title = `Clear ${formatKeyName(code)} from "${action}"`;
+        clear.title = `Clear ${formatKeyName(code)} from "${actionLabel(action)}"`;
         clear.setAttribute('aria-label', clear.title);
         clear.onclick = (event) => {
             event.stopPropagation();
@@ -963,8 +1036,30 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
             resetBtn.type = 'button';
             resetBtn.className = 'cyb-btn cyb-btn-small cyb-keybind-reset';
             resetBtn.textContent = 'Reset to Defaults';
-            resetBtn.onclick = () => {
-                input.api.resetBindings();
+            resetBtn.onclick = async () => {
+                const ui = grid.modules.get('core.ui')?.api;
+                if (resetBtn.disabled || !ui?.confirm) return;
+                resetBtn.disabled = true;
+                const asked = grid.modules.get('core.input')?.api;
+                const layoutOf = (api) => JSON.stringify(api?.getBindings?.());
+                const layout = layoutOf(asked);
+                const accepted = await ui.confirm({
+                    title: 'Reset all keybinds?',
+                    message: 'Every action goes back to its original key. Keys you changed, added or cleared will be lost.',
+                    confirmLabel: 'Reset keybinds',
+                    signal: controller.signal
+                });
+                resetBtn.disabled = false;
+                if (!accepted || controller.signal.aborted) return;
+                // The answer was about the layout on screen, not one that
+                // changed or was reloaded while the question was open.
+                const live = grid.modules.get('core.input')?.api;
+                if (live !== asked || layoutOf(live) !== layout) {
+                    say('The keybinds changed while you were deciding, so they were not reset.', 3500);
+                    render();
+                    return;
+                }
+                live?.resetBindings?.();
                 say('Keybindings reset to defaults', 2500);
                 render();
             };
@@ -993,7 +1088,17 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
             list.appendChild(empty);
         }
 
-        for (const [action, keys] of byAction) {
+        const grouped = [...byAction].sort(([a], [b]) =>
+            ACTION_GROUPS.indexOf(actionGroup(a)) - ACTION_GROUPS.indexOf(actionGroup(b)));
+        let group = null;
+        for (const [action, keys] of grouped) {
+            if (actionGroup(action) !== group) {
+                group = actionGroup(action);
+                const title = document.createElement('div');
+                title.className = 'cyb-settings-heading cyb-keybind-group';
+                title.textContent = group;
+                list.appendChild(title);
+            }
             const row = document.createElement('div');
             row.className = 'cyb-keybind-item';
 
@@ -1004,7 +1109,8 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
 
             const actionEl = document.createElement('span');
             actionEl.className = 'cyb-keybind-action';
-            actionEl.textContent = action;
+            actionEl.textContent = actionLabel(action);
+            actionEl.title = action;
             if (keys.length === 0) {
                 const note = document.createElement('span');
                 note.className = 'cyb-keybind-note';
@@ -1019,7 +1125,10 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
         section.appendChild(list);
     }
 
-    section._dispose = cancelCapture;
+    section._dispose = () => {
+        cancelCapture();
+        controller.abort();
+    };
     render();
     return section;
 }
@@ -1550,6 +1659,13 @@ export function ensureSettingsStyles() {
         }
         .cyb-settings-row input[type="checkbox"] { cursor:pointer;flex:0 0 auto; }
         .cyb-settings-row input[type="checkbox"]:disabled { cursor:default;opacity:0.4; }
+        /* In a narrow deck the slider drops below its text. */
+        .cyb-look-speed-row { flex-wrap:wrap; }
+        .cyb-look-speed-row .cyb-settings-row-text { flex:1 1 200px; }
+        .cyb-keybind-group:not(:first-child) { margin-top:10px; }
+        .cyb-look-speed { display:flex;align-items:center;gap:8px;flex:0 0 auto; }
+        .cyb-look-speed input { width:130px;cursor:pointer;accent-color:#6366f1; }
+        .cyb-look-speed output { min-width:34px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums; }
         .cyb-settings-color {
             width:40px;height:28px;flex:0 0 auto;padding:2px;cursor:pointer;
             border:1px solid rgba(255,255,255,0.2);border-radius:6px;

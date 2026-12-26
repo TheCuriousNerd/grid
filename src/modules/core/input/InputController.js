@@ -182,6 +182,10 @@ export class InputController {
 
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
+        // The part of mouseDelta that came from a controller, and that part of
+        // the last delta read. Look speed and invert apply to mouse and touch only.
+        this.deviceLook = { x: 0, y: 0 };
+        this.readDeviceLook = { x: 0, y: 0 };
         // Touch navigation of a flat canvas view: screen pixels the canvas was
         // dragged, and a pinch as a view-size factor around a screen point.
         this.canvasGesture = { panX: 0, panY: 0, scale: 1, centerX: null, centerY: null };
@@ -699,15 +703,28 @@ export class InputController {
     getMouseDelta() {
         const delta = { ...this.mouseDelta };
         this.mouseDelta = { x: 0, y: 0 }; // Reset after reading
+        this.readDeviceLook = this.deviceLook;
+        this.deviceLook = { x: 0, y: 0 };
         return delta;
+    }
+
+    /** The controller's share of the delta getMouseDelta() last returned. */
+    getDeviceLookDelta() {
+        return { ...this.readDeviceLook };
     }
 
     // Look input from a device with no mouse. Camera look already flows
     // through mouseDelta, so touch drags join it there rather than growing a
     // second path the scene would have to consume separately.
-    addLookDelta(x = 0, y = 0) {
-        if (Number.isFinite(x)) this.mouseDelta.x += x;
-        if (Number.isFinite(y)) this.mouseDelta.y += y;
+    addLookDelta(x = 0, y = 0, { device = false } = {}) {
+        if (Number.isFinite(x)) {
+            this.mouseDelta.x += x;
+            if (device) this.deviceLook.x += x;
+        }
+        if (Number.isFinite(y)) {
+            this.mouseDelta.y += y;
+            if (device) this.deviceLook.y += y;
+        }
     }
 
     // Canvas navigation from a device with no wheel or middle button. Deltas
@@ -963,6 +980,7 @@ export class InputController {
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
         this.mouseDelta.y = 0;
+        this.deviceLook = { x: 0, y: 0 };
     }
 
     _releaseAllInputState() {
@@ -973,6 +991,7 @@ export class InputController {
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
         this.mouseDelta.y = 0;
+        this.deviceLook = { x: 0, y: 0 };
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
         this.moveAxis.x = 0;
         this.moveAxis.y = 0;

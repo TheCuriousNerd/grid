@@ -1069,6 +1069,8 @@ export class StorageManager {
             discoverable: false,
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
+            lookSensitivity: 1,
+            invertLookY: false,
             showTargetingReticle: true,
             showThirdPersonTargetingReticle: true,
             cameraFov: 75,

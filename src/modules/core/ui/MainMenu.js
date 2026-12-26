@@ -8,6 +8,7 @@
 // into the keybind editor with the editor itself — see PROTECTED_ACTIONS in
 // SettingsView.js, which protects this action and the Cyberdeck's toggle.
 import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
+import { keyNameForAction } from './ActionLabels.js';
 
 const MENU_TOGGLE_ACTION = 'toggleMainMenu';
 
@@ -53,6 +54,7 @@ export class MainMenu {
             if (this.visible) {
                 this.container.classList.add('visible');
                 this._syncProfileName();
+                this._syncShortcutKeys();
             } else {
                 this.container.classList.remove('visible');
                 this._hideDeleteConfirmation();
@@ -94,12 +96,25 @@ export class MainMenu {
         // where they went rather than leaving a dead end.
         const hint = document.createElement('p');
         hint.className = 'mm-hint';
-        hint.textContent = 'Settings, keybinds, widgets, and module settings live in the '
-            + 'Cyberdeck (C). Spaces and layers live in the Space Map (M).';
         card.appendChild(hint);
 
         this.container.appendChild(card);
         document.body.appendChild(this.container);
+        this._syncShortcutKeys();
+    }
+
+    // The menu is built once, before the layout can be changed, so the keys it
+    // names are written each time it opens.
+    _syncShortcutKeys() {
+        const deck = keyNameForAction(this.grid, 'toggleCyberdeck');
+        const map = keyNameForAction(this.grid, 'toggleSpaceMap');
+        const where = this.container?.querySelector?.('[data-shortcut="cyberdeck"]');
+        if (where) where.textContent = `Cyberdeck${deck ? ` · ${deck}` : ''}`;
+        const hint = this.container?.querySelector?.('.mm-hint');
+        if (hint) {
+            hint.textContent = 'Settings, keybinds, widgets, and module settings live in the '
+                + `Cyberdeck${deck ? ` (${deck})` : ''}. Spaces and layers live in the Space Map${map ? ` (${map})` : ''}.`;
+        }
     }
 
     _createProfileSessionPanel() {
@@ -238,7 +253,7 @@ export class MainMenu {
         label.textContent = 'Open Settings';
         const where = document.createElement('span');
         where.className = 'mm-shortcut-where';
-        where.textContent = 'Cyberdeck · C';
+        where.dataset.shortcut = 'cyberdeck';
         button.append(label, where);
 
         button.onclick = () => this._openSettings();
