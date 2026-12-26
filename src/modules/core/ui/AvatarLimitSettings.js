@@ -2,6 +2,10 @@
 import { AVATAR_LIMITS_SETTING, AVATAR_LIMIT_DEFAULTS, AVATAR_LIMIT_MAX,
     AVATAR_QUALITY_PRESETS, avatarQualityPreset, normalizeAvatarLimits } from '../../../../shared/avatar-limits.js';
 
+// Shared by every open pane: one that is closing may still be saving when the
+// next one opens, and each write merges into what the last one stored.
+let tail = Promise.resolve();
+
 export function createAvatarLimitSettings(grid) {
     const section = document.createElement('section');
     section.className = 'file-data-section';
@@ -12,7 +16,6 @@ export function createAvatarLimitSettings(grid) {
     const inputs = {}, presets = {};
     const controls = [];
     let disposed = false, ready = false;
-    let tail = Promise.resolve();
     const edited = new Set(), saved = { own: AVATAR_LIMIT_DEFAULTS.own, remote: AVATAR_LIMIT_DEFAULTS.remote };
     const definitions = [['bytes', 'File size (MiB)', 1024 * 1024],
         ['elements', 'Geometry elements (including morph targets)', 1],
@@ -46,24 +49,25 @@ export function createAvatarLimitSettings(grid) {
         if (disposed && important) grid.modules.get('core.ui')?.api?.showNotification?.(message, 3500);
     };
     // One write at a time, so a quick second change merges into the first.
-    // `patch` may be a function, evaluated once earlier writes have landed.
-    const persist = change => {
+    // `change` may be a function of the limits in storage at that moment.
+    const persist = (change, scope = null) => {
         tail = tail.then(async () => {
-            const patch = typeof change === 'function' ? change() : change;
-            if (!patch) return;
+            let patch = typeof change === 'function' ? { [scope]: null } : change;
             try {
                 // Resolve live and merge untouched scopes from storage. A preset for
                 // your avatar must never reset other people's saved resource limits.
                 const storage = grid.modules.get('core.storage')?.api;
                 if (!storage?.setUserSetting) throw new Error('Settings storage unavailable');
                 const settings = await storage.getUserSettings();
+                if (typeof change === 'function') patch = change(settings?.[AVATAR_LIMITS_SETTING]);
+                if (!patch) return;
                 const value = { ...settings?.[AVATAR_LIMITS_SETTING], ...patch };
                 if (await storage.setUserSetting(AVATAR_LIMITS_SETTING, value) === false) throw new Error('Avatar limits could not be saved');
                 grid.modules.emit('settings:changed', { key: AVATAR_LIMITS_SETTING, value });
                 for (const [scope, limits] of Object.entries(patch)) paintScope(scope, limits);
                 say('Avatar limits saved. Avatars are being refreshed.');
             } catch (error) {
-                for (const scope of Object.keys(patch)) paintScope(scope, saved[scope]);
+                for (const scope of Object.keys(patch || {})) paintScope(scope, saved[scope]);
                 say(error.message, { important: true });
             }
         });
@@ -82,8 +86,12 @@ export function createAvatarLimitSettings(grid) {
             say(`Enter a number from 0 to ${(AVATAR_LIMIT_MAX[key] / unit).toLocaleString()}. The saved value was kept.`, { important: true });
             return;
         }
-        void persist(() => number * unit === saved[scope][key] ? null
-            : { [scope]: normalizeAvatarLimits({ ...saved[scope], [key]: number * unit }, scope === 'own') });
+        void persist(stored => {
+            const own = scope === 'own', current = normalizeAvatarLimits(stored?.[scope], own);
+            // Saving an unchanged number would reload every avatar for nothing.
+            if (current[key] === number * unit) return null;
+            return { [scope]: normalizeAvatarLimits({ ...current, [key]: number * unit }, own) };
+        }, scope);
     };
     for (const [scope, title] of [['own', 'Your avatar'], ['remote', 'Other people’s avatars']]) {
         const label = document.createElement('h4'); label.textContent = title; section.append(label);

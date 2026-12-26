@@ -265,6 +265,26 @@ function mibValue(bytes) {
 }
 
 /**
+ * Resolves once nothing is being pressed and that press's click has landed.
+ *
+ * A field reports its change on the press that leaves it, before the release.
+ * A window opened at that moment can cover the tab being pressed, and the tab
+ * then never gets its click.
+ */
+function afterPress() {
+    const view = globalThis.window;
+    if (!view?.addEventListener || !document.querySelector(':active')) return Promise.resolve();
+    return new Promise((resolve) => {
+        const events = ['pointerup', 'mouseup', 'pointercancel', 'keyup', 'blur'];
+        const done = () => {
+            for (const event of events) view.removeEventListener(event, done, true);
+            setTimeout(resolve, 0);
+        };
+        for (const event of events) view.addEventListener(event, done, true);
+    });
+}
+
+/**
  * Save each file-policy field as soon as the user leaves it, like the rest of
  * Settings. Leaving includes switching tabs and closing the deck: disposing
  * commits whatever is still in a field.
@@ -272,7 +292,9 @@ function mibValue(bytes) {
  * A field is { input, key, label, read(), show(value), approve? }. `read`
  * returns the stored form, or null when the entry cannot be used, in which
  * case the saved value comes back and the user is told. `approve(next,
- * current)` may ask first; the cap is then enforced on approval.
+ * current)` may ask first; the cap is then enforced on approval. `scope` lists
+ * the rules that question described: if one changes before the write, the old
+ * answer no longer counts and the question is asked again.
  */
 function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Saved.' }) {
     const edited = new Set();
@@ -310,10 +332,12 @@ function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Sa
         const read = filesApi(grid)?.getDownloadCachePolicy;
         if (typeof read === 'function') show(field, (await read())?.[field.key]);
     };
-    const store = (field, next, enforceCap = false) => enqueue(async () => {
+    // `isApproved` runs inside the queue, after every earlier write has landed.
+    const store = (field, next, { enforceCap = false, isApproved = null } = {}) => enqueue(async () => {
         try {
             const api = policyApi();
             const current = await api.getDownloadCachePolicy() || {};
+            if (isApproved && !isApproved(api, current)) return;
             if (next !== current[field.key]) {
                 await api.setDownloadCachePolicy({ ...current, [field.key]: next }, { enforceCap });
                 say(savedMessage);
@@ -330,16 +354,29 @@ function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Sa
     const ask = async (field, next) => {
         pending++;
         try {
-            const current = await policyApi().getDownloadCachePolicy() || {};
-            if (next === current[field.key]) {
-                show(field, next);
-                return;
-            }
-            const answer = await field.approve(next, current);
-            const latest = await policyApi().getDownloadCachePolicy() || {};
-            if (answer && latest[field.key] === current[field.key]) {
-                await store(field, next, answer === 'enforce');
-                return;
+            await afterPress();
+            // The question outlives the pane on purpose: leaving the tab is what
+            // commits the field, so it often opens just as the pane goes away.
+            for (;;) {
+                const api = policyApi();
+                const current = await api.getDownloadCachePolicy() || {};
+                if (next === current[field.key]) {
+                    show(field, next);
+                    return;
+                }
+                const answer = await field.approve(next, current);
+                // An answer belongs to the file service that was asked about.
+                if (!answer || filesApi(grid) !== api) break;
+                let stale = false;
+                await store(field, next, {
+                    enforceCap: answer === 'enforce',
+                    isApproved: (live, latest) => {
+                        stale = live !== api || [field.key, ...field.scope]
+                            .some((key) => latest[key] !== current[key]);
+                        return !stale;
+                    }
+                });
+                if (!stale) return;
             }
             await restoreSaved(field);
             say(`${field.label} was not changed.`, { important: true });
@@ -374,17 +411,24 @@ function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Sa
         busy: () => edited.size > 0 || pending > 0,
         idle: () => tail,
         /** Store several values at once, replacing anything being typed. */
-        write: (patch) => enqueue(async () => {
-            const api = policyApi();
-            const current = await api.getDownloadCachePolicy() || {};
-            await api.setDownloadCachePolicy({ ...current, ...patch }, { enforceCap: false });
-            for (const field of fields) {
-                if (!(field.key in patch)) continue;
-                edited.delete(field);
-                field.show(patch[field.key]);
-            }
-            say(savedMessage);
-        }),
+        write: (patch) => {
+            const replaced = fields.filter((field) => field.key in patch);
+            // Only what was typed before the request is replaced. An edit made
+            // while this write is still running is newer and stays.
+            for (const field of replaced) edited.delete(field);
+            return enqueue(async () => {
+                try {
+                    const api = policyApi();
+                    const current = await api.getDownloadCachePolicy() || {};
+                    await api.setDownloadCachePolicy({ ...current, ...patch }, { enforceCap: false });
+                    for (const field of replaced) show(field, patch[field.key]);
+                    say(savedMessage);
+                } catch (error) {
+                    for (const field of replaced) await restoreSaved(field);
+                    throw error;
+                }
+            });
+        },
         dispose: () => {
             if (disposed) return;
             disposed = true;
@@ -1436,6 +1480,7 @@ function createStorageRulesPane(grid, notify) {
             { input: cap, key: 'remoteCacheCapBytes', label: 'Remote cache cap',
                 read: () => policyNumber(cap, { unit: GIB }),
                 show: showScaled(cap, GIB),
+                scope: ['cleanupAfterDays'],
                 // Lowering the cap deletes cached files straight away, so it is
                 // the one field here that asks. Zero means no cap at all.
                 approve: async (next, current) => {

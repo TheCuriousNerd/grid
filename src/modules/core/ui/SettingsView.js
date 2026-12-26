@@ -414,17 +414,25 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             paint(value);
             grid.modules.emit('settings:changed', { key, value });
         };
-        // Dragging previews in the live view; letting go saves.
-        slider.addEventListener('input', () => apply(normalizeLookSensitivity(slider.value)));
-        slider.addEventListener('change', async () => {
-            const value = normalizeLookSensitivity(slider.value);
-            await write(key, value);
+        // Dragging previews in the live view; letting go saves. A pane taken
+        // away mid-drag saves too, or the camera would keep an unsaved speed.
+        let previewing = false;
+        slider.addEventListener('input', () => {
+            previewing = true;
+            apply(normalizeLookSensitivity(slider.value));
+        });
+        use(() => {
+            if (previewing) void write(key, normalizeLookSensitivity(slider.value));
+        });
+        // Paint before writing: by the time a write lands, another drag may
+        // have moved the slider on.
+        const commit = (value) => {
+            previewing = false;
             apply(value);
-        });
-        reset.addEventListener('click', async () => {
-            await write(key, DEFAULT_LOOK_SENSITIVITY);
-            apply(DEFAULT_LOOK_SENSITIVITY);
-        });
+            return write(key, value);
+        };
+        slider.addEventListener('change', () => commit(normalizeLookSensitivity(slider.value)));
+        reset.addEventListener('click', () => commit(DEFAULT_LOOK_SENSITIVITY));
         paint(normalizeLookSensitivity(settings[key]));
         controls.append(slider, output, reset);
         row.append(controls);
@@ -1042,6 +1050,9 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
                 const ui = grid.modules.get('core.ui')?.api;
                 if (resetBtn.disabled || !ui?.confirm) return;
                 resetBtn.disabled = true;
+                const asked = grid.modules.get('core.input')?.api;
+                const layoutOf = (api) => JSON.stringify(api?.getBindings?.());
+                const layout = layoutOf(asked);
                 const accepted = await ui.confirm({
                     title: 'Reset all keybinds?',
                     message: 'Every action goes back to its original key. Keys you changed, added or cleared will be lost.',
@@ -1049,10 +1060,16 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
                     signal: controller.signal
                 });
                 resetBtn.disabled = false;
-                // core.input may have been replaced while the question was open.
+                if (!accepted || controller.signal.aborted) return;
+                // The answer was about the layout on screen, not one that
+                // changed or was reloaded while the question was open.
                 const live = grid.modules.get('core.input')?.api;
-                if (!accepted || controller.signal.aborted || !live?.resetBindings) return;
-                live.resetBindings();
+                if (live !== asked || layoutOf(live) !== layout) {
+                    say('The keybinds changed while you were deciding, so they were not reset.', 3500);
+                    render();
+                    return;
+                }
+                live?.resetBindings?.();
                 say('Keybindings reset to defaults', 2500);
                 render();
             };

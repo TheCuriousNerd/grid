@@ -8562,10 +8562,22 @@ test('Keybinds shows readable names and asks before resetting the layout', async
     assert.deepEqual(harness.bindingCalls, []);
 
     done = click();
+    answer(true);
+    await done;
+    assert.deepEqual(harness.bindingCalls, [{ op: 'reset' }]);
+
+    done = click();
+    harness.inputApi.getBindings = () => [{ key: 'KeyX', action: 'rotateLeft' }];
+    answer(true);
+    await done;
+    assert.equal(harness.bindingCalls.length, 1, 'a layout changed meanwhile is kept');
+    assert.match(harness.notifications.at(-1), /were not reset/);
+
+    done = click();
     harness.swapInput('reloaded');
     answer(true);
     await done;
-    assert.deepEqual(harness.bindingCalls, [{ op: 'reset', tag: 'reloaded' }]);
+    assert.equal(harness.bindingCalls.length, 1, 'the answer does not carry over to a reloaded module');
 
     done = click();
     pane._dispose();
@@ -8593,7 +8605,29 @@ test('Look speed previews while dragging, saves on release, and can be reset', a
     assert.equal(reset.disabled, true);
     const invert = pane.querySelector('[data-setting-key="invertLookY"]');
     assert.equal(invert.checked, false);
+    // A slow save must not pull back a drag that started after it.
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    slider.value = '2.5';
+    slider.dispatch('input');
+    slider.dispatch('change');
+    slider.value = '0.7';
+    slider.dispatch('input');
+    finish();
+    await flush();
+    assert.equal(slider.value, '0.7');
+    assert.equal(harness.events.at(-1).payload.value, 0.7, 'the camera keeps the newer speed too');
+    storage.setUserSetting = save;
+
+    const writes = harness.writes.length;
+    slider.value = '1.5';
+    slider.dispatch('input');
     pane._dispose();
+    await flush();
+    assert.deepEqual(harness.writes.slice(writes), [{ key: 'lookSensitivity', value: 1.5 }],
+        'closing the pane mid-drag keeps the previewed speed');
 });
 
 test('Escape menu names the keys the current layout uses', (t) => {
@@ -8859,4 +8893,37 @@ test('Settings search names every control on the Privacy and Storage Rules pages
 
     assert.equal(searchSettings(harness.grid, 'stun')[0].label, 'STUN');
     assert.equal(searchSettings(harness.grid, 'automatic update checks')[0].label, 'Automatic update checks');
+});
+
+
+test('A reopened avatar limits pane keeps what the closing one is still saving', async (t) => {
+    const harness = settingsHarness(t);
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    const field = (pane, name) => pane.querySelectorAll('input').find((input) => input.getAttribute('aria-label') === name);
+    const first = createAvatarLimitSettings(harness.grid);
+    await first._ready;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    const size = field(first, 'Other people’s avatars: File size (MiB)');
+    size.value = '20';
+    size.dispatch('input');
+    first._dispose();
+    await flush();
+
+    const second = createAvatarLimitSettings(harness.grid);
+    await second._ready;
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '32', 'opened before the save landed');
+    const edge = field(second, 'Other people’s avatars: Maximum texture edge (px)');
+    edge.value = '1024';
+    edge.dispatch('input');
+    edge.dispatch('change');
+    storage.setUserSetting = save;
+    finish();
+    await flush();
+    const { remote } = (await storage.getUserSettings())[AVATAR_LIMITS_SETTING];
+    assert.equal(remote.bytes, 20 * 1024 * 1024);
+    assert.equal(remote.textureDimension, 1024);
+    assert.equal(field(second, 'Other people’s avatars: File size (MiB)').value, '20', 'and the open pane catches up');
+    second._dispose();
 });
