@@ -8604,6 +8604,22 @@ test('Look speed previews while dragging, saves on release, and can be reset', a
     assert.equal(reset.disabled, true);
     const invert = pane.querySelector('[data-setting-key="invertLookY"]');
     assert.equal(invert.checked, false);
+    // A slow save must not pull back a drag that started after it.
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.setUserSetting;
+    let finish;
+    storage.setUserSetting = (...args) => new Promise((resolve) => { finish = () => resolve(save(...args)); });
+    slider.value = '2.5';
+    slider.dispatch('input');
+    slider.dispatch('change');
+    slider.value = '0.7';
+    slider.dispatch('input');
+    finish();
+    await flush();
+    assert.equal(slider.value, '0.7');
+    assert.equal(harness.events.at(-1).payload.value, 0.7, 'the camera keeps the newer speed too');
+    storage.setUserSetting = save;
+
     const writes = harness.writes.length;
     slider.value = '1.5';
     slider.dispatch('input');

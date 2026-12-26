@@ -384,16 +384,15 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         use(() => {
             if (previewing) void write(key, normalizeLookSensitivity(slider.value));
         });
-        slider.addEventListener('change', async () => {
+        // Paint before writing: by the time a write lands, another drag may
+        // have moved the slider on.
+        const commit = (value) => {
             previewing = false;
-            const value = normalizeLookSensitivity(slider.value);
-            await write(key, value);
             apply(value);
-        });
-        reset.addEventListener('click', async () => {
-            await write(key, DEFAULT_LOOK_SENSITIVITY);
-            apply(DEFAULT_LOOK_SENSITIVITY);
-        });
+            return write(key, value);
+        };
+        slider.addEventListener('change', () => commit(normalizeLookSensitivity(slider.value)));
+        reset.addEventListener('click', () => commit(DEFAULT_LOOK_SENSITIVITY));
         paint(normalizeLookSensitivity(settings[key]));
         controls.append(slider, output, reset);
         row.append(controls);
