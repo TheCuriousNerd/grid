@@ -390,6 +390,25 @@ async function editorWith({ db = database(), storage = memory() } = {}) {
     return { editor, trash, notices, storage, db, window };
 }
 
+test('a detached window can take workspaces whose own window was closed', async () => {
+    for (const bring of [
+        (editor, win) => editor._copies(win),
+        (editor, win) => editor.reopen(DRAFTS_ID, win)
+    ]) {
+        const { editor, window } = await editorWith();
+        const other = editor.store.add('grid', 'Notes');
+        const side = window();
+        editor.move(other.id, side);
+        const { main } = editor;
+        editor.windowClosed(main);
+        side.show(null);
+        bring(editor, side);
+        assert.equal(side.session?.id, DRAFTS_ID);
+        assert.deepEqual(editor.recordsFor(side).map((record) => record.id).sort(), [DRAFTS_ID, other.id].sort(),
+            'it has a tab there');
+    }
+});
+
 test('text typed while something moves to Trash is never thrown away', async () => {
     const { handle, session, trash } = await openFolder((folder) => folder.put('d/a.js', 'one'));
     const file = await session.openPath('d/a.js');

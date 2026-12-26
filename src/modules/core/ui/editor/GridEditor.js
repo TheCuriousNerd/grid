@@ -332,8 +332,10 @@ export class GridEditor {
             this.open();
             win = this.main;
         }
-        if (record.open) {
-            win = this.placed.get(id) ?? this.main ?? win;
+        // Open, but in no window, once the main window was closed around it.
+        const holder = record.open ? this.placed.get(id) ?? this.main : null;
+        if (holder) {
+            win = holder;
             win.win.activate();
         } else {
             record.open = true;
@@ -357,12 +359,14 @@ export class GridEditor {
     move(id, win, beforeId = null) {
         const record = this.store.get(id);
         if (!record || id === beforeId) return;
+        // None once the main window was closed around it.
         const from = this.placed.get(id) ?? this.main;
         const records = this.store.records.filter((entry) => entry !== record);
         const at = beforeId ? records.findIndex((entry) => entry.id === beforeId) : records.length;
         records.splice(at < 0 ? records.length : at, 0, record);
         this.store.records = records;
-        if (from !== win) {
+        if (!from) this._place(id, win);
+        else if (from !== win) {
             // Leave the old window first: a session draws in one place only.
             this.placed.set(id, win);
             const left = this.recordsFor(from);
