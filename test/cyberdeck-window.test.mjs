@@ -8806,3 +8806,45 @@ test('Focusing settings search disarms a key slot, so typing cannot rebind it', 
     assert.deepEqual(harness.bindingCalls, []);
     view._disposeSettingsView();
 });
+
+
+test('Settings search names every control on the Privacy and Storage Rules pages', async (t) => {
+    const { listSettings, searchSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const { renderPrivacy } = await import('../src/modules/core/ui/PrivacyPane.js');
+    const { createDataManagerView } = await import('../src/modules/core/ui/FileDataView.js');
+    const { normalizePrivacy } = await import('../src/modules/core/users/Privacy.js');
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(label, value) {
+        const option = globalThis.document.createElement('option');
+        option.textContent = label;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    const harness = settingsHarness(t);
+    const get = harness.grid.modules.get.bind(harness.grid.modules);
+    harness.grid.modules.get = (id) => id === 'core.users'
+        ? { ...get(id), privacy: { settings: normalizePrivacy(), accepted: new Set() } }
+        : id === 'core.update' ? { api: { isAutoCheckEnabled: () => true } } : get(id);
+    const known = listSettings(harness.grid);
+    const missing = (tab, labels) => labels.filter((label) =>
+        !known.some((entry) => entry.tab === tab && entry.label === label));
+
+    const privacyPane = harness.document.createElement('div');
+    renderPrivacy(harness.grid, privacyPane);
+    const privacyLabels = privacyPane.querySelectorAll('[data-privacy]').map((input) => input.parentNode.children[0].textContent);
+    assert.ok(privacyLabels.length >= 20);
+    assert.deepEqual(missing('privacy', privacyLabels), []);
+
+    const data = createDataManagerView(harness.grid, { initialTab: 'storage-rules' });
+    const dataLabels = data.querySelectorAll('.file-data-policy-label').map((label) => label.textContent);
+    assert.equal(dataLabels.length, 6);
+    assert.deepEqual(missing('data', dataLabels), []);
+    data._disposeFileDataView();
+
+    assert.equal(searchSettings(harness.grid, 'stun')[0].label, 'STUN');
+    assert.equal(searchSettings(harness.grid, 'automatic update checks')[0].label, 'Automatic update checks');
+});

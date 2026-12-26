@@ -11,6 +11,7 @@
  */
 import { actionLabel } from './ActionLabels.js';
 import { searchHelpPages } from './HelpSearch.js';
+import { isStandaloneRuntime } from '../../../core/serverEndpoint.js';
 
 const general = { tab: 'settings', view: 'general', where: 'General' };
 const ui = { tab: 'settings', view: 'ui:general', where: 'UI' };
@@ -83,6 +84,11 @@ const BUILT_IN = [
     [privacy, 'Privacy & Permissions', 'Preset', 'private balanced social', 'Privacy preset'],
     [privacy, 'Privacy & Permissions', 'Local discovery', 'discoverable visible hidden nearby'],
     [privacy, 'Privacy & Permissions', 'Do Not Disturb', 'dnd notifications silence mute'],
+    [privacy, 'Profile & presence', 'Display name', 'who can see visibility public hidden', 'Display name visibility'],
+    [privacy, 'Profile & presence', 'Avatar', 'who can see visibility public hidden', 'Avatar visibility'],
+    [privacy, 'Profile & presence', 'Biography', 'who can see visibility bio about', 'Biography visibility'],
+    [privacy, 'Profile & presence', 'Website', 'link url homepage profile'],
+    [privacy, 'Profile & presence', 'Website visibility', 'who can see link public hidden'],
     [privacy, 'Profile & presence', 'Share position and movement', 'presence pose'],
     [privacy, 'Profile & presence', 'Share gaze', 'eyes look presence'],
     [privacy, 'Communication', 'Direct messages', 'chat dm who can'],
@@ -90,8 +96,12 @@ const BUILT_IN = [
     [privacy, 'Communication', 'Party invitations', 'who can invite'],
     [privacy, 'Communication', 'Voice calls', 'who can call'],
     [privacy, 'Websites in spaces', 'External content', 'web pages embeds block'],
+    [privacy, 'Websites in spaces', 'Trust an origin', 'allow site web embeds trusted'],
     [privacy, 'Sharing', 'Upload limit (KiB/s)', 'bandwidth speed network'],
     [privacy, 'Sharing', 'Redistribute cached files', 'seed share upload'],
+    [privacy, 'External services', 'STUN', 'voice calls network connection google ip address'],
+    [privacy, 'External services', 'Custom STUN address', 'server network voice calls'],
+    [privacy, 'External services', 'Automatic update checks', 'version upgrade github'],
     [storage, 'Local imports', 'Reference large files', 'disk space copy original'],
     [storage, 'Local imports', 'Reference threshold (GiB)', 'large files'],
     [storage, 'Automatic downloads', 'Auto-download', 'files never always'],
@@ -106,7 +116,10 @@ export function listSettings(grid) {
     const desktop = globalThis.window?.gridDesktop;
     const entries = BUILT_IN
         .filter(([place, , label]) => (label !== 'Hide menu bar' || desktop?.windows?.canHideMenuBar)
-            && (place !== permissions || desktop?.systemPermissions))
+            && (place !== permissions || desktop?.systemPermissions)
+            && (!['Local discovery', 'Automatic update checks'].includes(label) || !isStandaloneRuntime())
+            && (label !== 'Automatic update checks'
+                || grid.modules.get('core.update')?.api?.isAutoCheckEnabled))
         .map(([place, section, label, words, name]) => ({
             tab: place.tab,
             view: place.view,
