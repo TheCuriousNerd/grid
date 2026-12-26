@@ -323,6 +323,10 @@ class FakeDocument {
         };
         return find(this.head) || find(this.body);
     }
+
+    querySelector(selector) {
+        return this.head.querySelector(selector) || this.body.querySelector(selector);
+    }
 }
 
 function createHarness(t, { userSettings = null } = {}) {
@@ -4198,6 +4202,53 @@ test('Storage rules save on leaving a field and ask only before lowering the cac
     await h.settle();
     assert.equal(h.questions.length, 3);
     assert.equal(h.policy().remoteCacheCapBytes, 2 * GIB);
+});
+
+test('The cache cap question waits for the press that left the field to finish', async (t) => {
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(label, value) {
+        const option = globalThis.document.createElement('option');
+        option.textContent = label;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    const h = policyPaneHarness(t, (grid, notify) => createDataManagerView(grid, { initialTab: 'storage-rules', notify }), {
+        ...PREVIEW_POLICY, autoDownload: 'always', autoDownloadMaxBytes: 25 * MIB, remoteCacheCapBytes: 5 * GIB,
+        cleanupAfterDays: 30, referenceLargeLocalFiles: false, localReferenceThresholdBytes: GIB
+    });
+    await h.settle();
+    const listeners = new Map();
+    const { addEventListener, removeEventListener } = globalThis.window;
+    const querySelector = globalThis.document.querySelector;
+    globalThis.window.addEventListener = (type, listener) => listeners.set(type, listener);
+    globalThis.window.removeEventListener = (type) => listeners.delete(type);
+    globalThis.document.querySelector = (selector) => selector === ':active' ? {} : null;
+    const restore = () => {
+        globalThis.window.addEventListener = addEventListener;
+        globalThis.window.removeEventListener = removeEventListener;
+        globalThis.document.querySelector = querySelector;
+    };
+    try {
+        const [, , cap] = h.all('file-data-input');
+        h.type(cap, '3');
+        h.leave(cap);
+        h.view._disposeFileDataView();
+        await h.settle();
+        assert.equal(h.questions.length, 0, 'nothing opens over the tab while it is pressed');
+        listeners.get('pointerup')();
+        assert.equal(h.questions.length, 0, 'the click still comes first');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await h.settle();
+        assert.equal(h.questions.length, 1);
+        assert.equal(h.policy().remoteCacheCapBytes, 3 * GIB);
+        assert.equal(listeners.size, 0, 'no listener is left behind');
+    } finally {
+        restore();
+    }
 });
 
 test('A cache cap answer counts only for the cleanup age and file service it described', async (t) => {

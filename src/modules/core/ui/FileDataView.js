@@ -265,6 +265,26 @@ function mibValue(bytes) {
 }
 
 /**
+ * Resolves once nothing is being pressed and that press's click has landed.
+ *
+ * A field reports its change on the press that leaves it, before the release.
+ * A window opened at that moment can cover the tab being pressed, and the tab
+ * then never gets its click.
+ */
+function afterPress() {
+    const view = globalThis.window;
+    if (!view?.addEventListener || !document.querySelector(':active')) return Promise.resolve();
+    return new Promise((resolve) => {
+        const events = ['pointerup', 'mouseup', 'pointercancel', 'keyup', 'blur'];
+        const done = () => {
+            for (const event of events) view.removeEventListener(event, done, true);
+            setTimeout(resolve, 0);
+        };
+        for (const event of events) view.addEventListener(event, done, true);
+    });
+}
+
+/**
  * Save each file-policy field as soon as the user leaves it, like the rest of
  * Settings. Leaving includes switching tabs and closing the deck: disposing
  * commits whatever is still in a field.
@@ -334,6 +354,7 @@ function createPolicyAutosave(grid, { fields, status, notify, savedMessage = 'Sa
     const ask = async (field, next) => {
         pending++;
         try {
+            await afterPress();
             // The question outlives the pane on purpose: leaving the tab is what
             // commits the field, so it often opens just as the pane goes away.
             for (;;) {
