@@ -8690,6 +8690,18 @@ test('Settings search covers the open pane, opens results, and hands other tabs 
     view.querySelector('.cyb-settings-result').dispatch('click');
     assert.deepEqual(elsewhere.map(({ tab, label }) => [tab, label]), [['avatar', 'Field of view']]);
 
+    const selected = () => view.querySelectorAll('.cyb-subtab').find((tab) => tab.getAttribute('aria-selected') === 'true');
+    for (const choose of [
+        () => selected().dispatch('keydown', { key: 'Home' }),
+        () => view.querySelectorAll('.cyb-subtab')[1].dispatch('click')
+    ]) {
+        type('shadow');
+        choose();
+        assert.equal(body.hidden, false, 'choosing a tab shows it');
+        assert.equal(field.value, '');
+    }
+    assert.equal(selected().textContent, 'Keybinds');
+
     type('nothing matches');
     assert.match(view.querySelector('.cyb-settings-results').children[0].textContent, /No settings match/);
     field.dispatch('keydown', { key: 'Escape' });

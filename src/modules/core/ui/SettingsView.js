@@ -176,17 +176,20 @@ export function createSettingsView(grid, {
         if (!(current === 'ui' || current.startsWith('ui:'))) onTabChange?.(current);
     };
 
+    // By mouse or keyboard, choosing a tab ends the search covering it.
+    const selectTab = (id) => {
+        search.field.value = '';
+        search.update();
+        render(id);
+    };
+
     for (const [id, label] of SETTINGS_TABS) {
         const tab = document.createElement('button');
         tab.type = 'button';
         tab.className = 'cyb-subtab';
         tab.setAttribute('role', 'tab');
         tab.textContent = label;
-        tab.addEventListener('click', () => {
-            search.field.value = '';
-            search.update();
-            render(id);
-        });
+        tab.addEventListener('click', () => selectTab(id));
         tab.addEventListener('keydown', (event) => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
@@ -196,7 +199,7 @@ export function createSettingsView(grid, {
                     : (index + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_TABS.length)
                         % SETTINGS_TABS.length;
             const nextId = SETTINGS_TABS[nextIndex][0];
-            render(nextId);
+            selectTab(nextId);
             buttons.get(nextId)?.focus();
         });
         buttons.set(id, tab);
