@@ -50,6 +50,7 @@ import {
     ensureSettingsStyles,
     removeSettingsStyles
 } from './SettingsView.js';
+import { revealSetting } from './SettingsSearch.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import {
     captureTabStripOffset,
@@ -1359,6 +1360,18 @@ export class CyberdeckWindow {
                 if (active || !this._refreshDeferred) return;
                 this._refreshDeferred = false;
                 this._refreshAll();
+            },
+            query: root._cyb.settingsQuery || '',
+            onQueryChange: (query) => { root._cyb.settingsQuery = query; },
+            onOpenElsewhere: (entry) => {
+                root._cyb.tab = entry.tab;
+                const viewKey = { data: 'dataTab', system: 'systemTab', avatar: 'avatarTab' }[entry.tab];
+                if (viewKey && entry.view) root._cyb[viewKey] = entry.view;
+                this._render(root);
+                const opened = root.querySelector('.cyb-pane');
+                // Stop looking if the user has already moved on.
+                void revealSetting(() => root._cyb.tab === entry.tab && opened?.isConnected
+                    ? root.querySelector('.cyb-pane') : null, entry, { signal: this.grid.ctx?.signal });
             },
             notify: (message, duration) => this._notify(message, duration)
         }));

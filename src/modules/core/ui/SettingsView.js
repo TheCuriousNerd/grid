@@ -33,6 +33,7 @@ import { createHardwarePane } from './SoundSettings.js';
 import { createPermissionsPane } from './PermissionsSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
+import { createSettingsSearch, revealSetting } from './SettingsSearch.js';
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
@@ -116,11 +117,15 @@ export function createSettingsView(grid, {
     initialTab = 'general',
     onTabChange = null,
     onCaptureChange = null,
-    notify = null
+    notify = null,
+    query = '',
+    onQueryChange = null,
+    onOpenElsewhere = null
 } = {}) {
     ensureSettingsStyles();
     const root = document.createElement('div');
     root.className = 'cyb-settings';
+    const controller = new AbortController();
     // Older placed Cyberdecks serialized `sound`; treat it as the renamed tab
     // and report the canonical id so the next persistence pass migrates it.
     const normalizeTab = (id) => id === 'previews' ? 'graphics' : id === 'sound'
@@ -171,13 +176,20 @@ export function createSettingsView(grid, {
         if (!(current === 'ui' || current.startsWith('ui:'))) onTabChange?.(current);
     };
 
+    // By mouse or keyboard, choosing a tab ends the search covering it.
+    const selectTab = (id) => {
+        search.field.value = '';
+        search.update();
+        render(id);
+    };
+
     for (const [id, label] of SETTINGS_TABS) {
         const tab = document.createElement('button');
         tab.type = 'button';
         tab.className = 'cyb-subtab';
         tab.setAttribute('role', 'tab');
         tab.textContent = label;
-        tab.addEventListener('click', () => render(id));
+        tab.addEventListener('click', () => selectTab(id));
         tab.addEventListener('keydown', (event) => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
@@ -187,7 +199,7 @@ export function createSettingsView(grid, {
                     : (index + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_TABS.length)
                         % SETTINGS_TABS.length;
             const nextId = SETTINGS_TABS[nextIndex][0];
-            render(nextId);
+            selectTab(nextId);
             buttons.get(nextId)?.focus();
         });
         buttons.set(id, tab);
@@ -195,9 +207,37 @@ export function createSettingsView(grid, {
     }
 
     enableTabStripWheelScroll(strip);
-    root.append(strip, body);
-    root._disposeSettingsView = () => pane?._dispose?.();
+    const search = createSettingsSearch(grid, {
+        query,
+        onQueryChange,
+        // A key slot waiting for its key would take the first letter typed.
+        onFocus: () => activeCapture?.(),
+        // The open pane is only covered, so clearing the search returns to it
+        // exactly as it was.
+        onToggle: (searching) => { body.hidden = searching; },
+        onOpen: (entry) => {
+            if (entry.tab !== 'settings') {
+                onOpenElsewhere?.(entry);
+                return;
+            }
+            render(entry.view);
+            // Sections above the row are still arriving; scrolling before they
+            // land would leave it off screen.
+            void Promise.resolve(root._settingsReady).catch(() => {}).then(() =>
+                revealSetting(() => body, entry, { signal: controller.signal }));
+        }
+    });
+    // Search and tabs stay in reach however far the pane is scrolled.
+    const top = document.createElement('div');
+    top.className = 'cyb-sticky-top';
+    top.append(search.field, strip);
+    root.append(top, search.results, body);
+    root._disposeSettingsView = () => {
+        controller.abort();
+        pane?._dispose?.();
+    };
     render(current);
+    search.update();
     return root;
 }
 
@@ -1111,6 +1151,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
             actionEl.className = 'cyb-keybind-action';
             actionEl.textContent = actionLabel(action);
             actionEl.title = action;
+            actionEl.dataset.action = action;
             if (keys.length === 0) {
                 const note = document.createElement('span');
                 note.className = 'cyb-keybind-note';
@@ -1456,7 +1497,7 @@ export function createSystemPane(grid, {
     root.className = 'cyb-settings cyb-system-view';
 
     const strip = document.createElement('div');
-    strip.className = 'cyb-subtabs cyb-system-subtabs';
+    strip.className = 'cyb-subtabs cyb-system-subtabs cyb-sticky-top';
     strip.setAttribute('role', 'tablist');
     strip.setAttribute('aria-label', 'System maintenance views');
     const body = document.createElement('div');
@@ -1626,6 +1667,27 @@ export function ensureSettingsStyles() {
         }
         .cyb-subtab.active { color:#fff;background:rgba(99,102,241,.28);border-color:#6366f1; }
         .cyb-subtab-body { min-width:0; }
+        .cyb-subtab-body[hidden], .cyb-settings-results[hidden] { display:none; }
+        .cyb-sticky-top { position:sticky;top:0;z-index:2;background:rgb(20,20,30); }
+        .cyb-settings > .cyb-sticky-top:not(.cyb-subtabs) {
+            display:flex;flex-direction:column;gap:8px;
+            margin:0 -12px;padding:2px 12px 8px;border-bottom:1px solid rgba(255,255,255,.08);
+        }
+        .cyb-settings-search {
+            width:100%;box-sizing:border-box;padding:7px 10px;font:inherit;font-size:12px;
+            color:#eee;color-scheme:dark;background:#171923;border:1px solid #3f3f46;border-radius:6px;
+        }
+        .cyb-settings-search:focus-visible { outline:2px solid #6366f1;outline-offset:1px; }
+        .cyb-settings-results { display:flex;flex-direction:column;gap:6px; }
+        .cyb-settings-result {
+            display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+            padding:10px 12px;border:1px solid transparent;border-radius:8px;cursor:pointer;
+            background:rgba(0,0,0,.3);color:#eee;font:inherit;text-align:left;
+        }
+        .cyb-settings-result:hover, .cyb-settings-result:focus-visible { border-color:#6366f1;outline:none; }
+        .cyb-settings-result-where { font-size:11px;color:rgba(255,255,255,.55); }
+        .cyb-settings-section, [data-settings-section] { scroll-margin-top:92px; }
+        .cyb-setting-found { box-shadow:0 0 0 2px #818cf8;border-radius:8px;transition:box-shadow .3s; }
 
         .cyb-settings-pane { display:flex;flex-direction:column;gap:18px; }
         .cyb-settings-section { display:flex;flex-direction:column;gap:8px; }
