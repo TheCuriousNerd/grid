@@ -99,6 +99,19 @@ export class PrefabHistoryManager {
         return this.store.dropLayer(definitionId);
     }
 
+    // What Trash keeps with a deleted Prefab, and puts back with it.
+    capture(definitionId) {
+        return this.store.captureHistory(definitionId);
+    }
+
+    matches(definitionId, saved) {
+        return this.store.matchesHistory(definitionId, saved);
+    }
+
+    restore(definitionId, saved) {
+        return this.store.restoreHistory(definitionId, saved);
+    }
+
     listIncoming() {
         return this.store.listIncoming();
     }

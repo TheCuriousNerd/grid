@@ -22,6 +22,7 @@ import {
     resolveMerge,
     threeWayMergeTrees
 } from '../src/modules/core/spaces/LayerHistoryMerge.js';
+import { TrashManager } from '../src/modules/core/storage/TrashManager.js';
 import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import {
@@ -791,6 +792,213 @@ test('dropping a layer releases only the objects nothing else references', async
     assert.ok(retained.has(other.hash), 'the surviving layer\'s commit stays reachable');
     const otherTree = (await harness.manager.readLayerCommit(other.hash)).tree;
     assert.ok(retained.has(otherTree));
+});
+
+// Give the harness a real Trash, and the clean-up that follows a delete: every
+// stored object no saved document names is erased.
+async function withTrash(harness) {
+    const storage = harness.grid.modules.get('core.storage').api;
+    const trash = new TrashManager(harness.grid, Object.assign(storage, {
+        async storeBlob(blob) {
+            const text = await blob.text();
+            const hash = createHash('sha256').update(text).digest('hex');
+            harness.blobs.set(hash, text);
+            return { hash };
+        }
+    }));
+    storage.trash = trash;
+    const spaces = harness.grid.modules.get('core.spaces').api;
+    spaces.restoreTrashItem = (...args) => harness.manager.restoreTrashItem(...args);
+    await trash.load();
+    await harness.manager.layerHistory.load();
+    return {
+        trash,
+        cleanUp() {
+            const kept = JSON.stringify([...harness.documents.values()]);
+            for (const hash of harness.blobs.keys()) {
+                if (!kept.includes(`"hash":"${hash}"`)) harness.blobs.delete(hash);
+            }
+        },
+        // What a restart sees: only what was saved.
+        async reload() {
+            harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+            await harness.manager.layerHistory.load();
+        }
+    };
+}
+
+// Layer 3 with two versions, a second branch and a checkpoint.
+async function layerWithHistory(harness) {
+    const { manager } = harness;
+    manager.layerInfo.set(3, { id: 3, name: 'Tower', owner: OWNER_KEY, spaceId: 'home', created: 1 });
+    manager.layers.set(3, null);
+    harness.addEntity(makeEntity('tower-1', 'core:cube', { color: 'red' }), { layerId: 3 });
+    const first = await manager.commitLayer(3, { message: 'red' });
+    await manager.createLayerBranch(3, 'idea');
+    harness.entities.get('tower-1').data.color = 'blue';
+    const second = await manager.commitLayer(3, { message: 'blue' });
+    harness.entities.get('tower-1').data.color = 'green';
+    await manager._commitLayerNow(3, { checkpoint: true });
+    return { first: first.hash, second: second.hash };
+}
+
+test('a deleted layer comes back from Trash with its whole version history', async () => {
+    const harness = createHarness();
+    const { trash, cleanUp, reload } = await withTrash(harness);
+    const { first, second } = await layerWithHistory(harness);
+    const { manager } = harness;
+    const before = manager.layerHistory.getLayerRefs(3);
+    assert.equal(before.checkpoints.length, 1);
+
+    assert.equal(await manager.deleteLayer(3), true);
+    assert.equal(manager.layerHistory.getLayerRefs(3), null, 'it is no longer the history of any layer');
+    cleanUp();
+    await reload();
+
+    await trash.restore(trash.list()[0].id);
+    cleanUp();
+    await reload();
+    assert.deepEqual(manager.layerHistory.getLayerRefs(3), before);
+    assert.deepEqual((await manager.listLayerCommits(3)).map((commit) => commit.hash), [second, first]);
+    for (const hash of [first, second, before.checkpoints[0].commit]) {
+        assert.ok(await manager.layerHistory.materialize(hash), 'every version can still be opened');
+        assert.equal(manager.layerHistory.getCommitSignature(hash), harness.signatureFor(hash));
+    }
+    assert.deepEqual(trash.list(), []);
+});
+
+test('emptying Trash lets a deleted layer’s history be cleaned up', async () => {
+    const harness = createHarness();
+    const { trash, cleanUp } = await withTrash(harness);
+    const { first } = await layerWithHistory(harness);
+    await harness.manager.deleteLayer(3);
+    cleanUp();
+    assert.ok(harness.blobs.has(first));
+    await trash.empty(trash.list().map((item) => item.id));
+    cleanUp();
+    assert.equal(harness.blobs.size, 0);
+});
+
+test('a layer whose number was taken comes back under another one with its history', async () => {
+    const harness = createHarness();
+    const { trash, cleanUp } = await withTrash(harness);
+    const { first, second } = await layerWithHistory(harness);
+    const { manager } = harness;
+    await manager.deleteLayer(3);
+    manager.layerInfo.set(3, { id: 3, name: 'Newer', owner: OWNER_KEY, spaceId: null, created: 2 });
+    cleanUp();
+    await trash.restore(trash.list()[0].id);
+
+    const id = [...manager.layerInfo.values()].find((info) => info.name === 'Tower').id;
+    assert.notEqual(id, 3);
+    assert.equal(manager.layerHistory.getLayerRefs(3), null);
+    assert.deepEqual((await manager.listLayerCommits(id)).map((commit) => commit.hash), [second, first]);
+    assert.equal(manager.persistedState.layers[id].entities[0].id, 'tower-1',
+        'objects keep the ids their versions know them by');
+});
+
+test('objects that must change id on restore stay linked to their versions', async () => {
+    const harness = createHarness();
+    const { trash } = await withTrash(harness);
+    await layerWithHistory(harness);
+    const { manager } = harness;
+    await manager.deleteLayer(3);
+    harness.addEntity(makeEntity('tower-1'));
+    await trash.restore(trash.list()[0].id);
+    const id = manager.persistedState.layers[3].entities[0].id;
+    assert.notEqual(id, 'tower-1');
+    assert.deepEqual(manager.layerHistory.getLayerRefs(3).remap, { 'tower-1': id });
+});
+
+test('a delete or restore that cannot be saved never separates a layer from its history', async () => {
+    const harness = createHarness();
+    const { trash } = await withTrash(harness);
+    await layerWithHistory(harness);
+    const { manager } = harness;
+    manager.loadLayerRuntime = async () => true;
+    const before = manager.layerHistory.getLayerRefs(3);
+    const storage = harness.grid.modules.get('core.storage').api;
+    const { saveFile } = storage;
+    const failOn = (match) => {
+        storage.saveFile = async (name, content) => (match(name)
+            ? { error: 'disk full' }
+            : await saveFile(name, content));
+    };
+
+    failOn((name) => name === 'space_state.json');
+    await assert.rejects(manager.deleteLayer(3), /disk full/);
+    assert.deepEqual(manager.layerHistory.getLayerRefs(3), before);
+    assert.deepEqual(trash.list(), []);
+
+    storage.saveFile = saveFile;
+    assert.equal(await manager.deleteLayer(3), true);
+    const [item] = trash.list();
+
+    failOn((name) => name === manager.layerHistory.filename());
+    await assert.rejects(trash.restore(item.id), /disk full/);
+    assert.equal(manager.layerInfo.has(3), false, 'no layer without its history');
+
+    failOn((name) => name === 'space_state.json');
+    await assert.rejects(trash.restore(item.id), /disk full/);
+    assert.equal(manager.layerInfo.has(3), false);
+    assert.equal(manager.layerHistory.getLayerRefs(3), null, 'no history without its layer');
+    assert.equal(trash.list().length, 1);
+
+    storage.saveFile = saveFile;
+    await trash.restore(item.id);
+    assert.deepEqual(manager.layerHistory.getLayerRefs(3), before);
+});
+
+test('a version recorded while a layer moves to Trash is not left behind', async () => {
+    const harness = createHarness();
+    const { trash } = await withTrash(harness);
+    await layerWithHistory(harness);
+    const { manager } = harness;
+    manager.loadLayerRuntime = async () => true;
+    const storage = harness.grid.modules.get('core.storage').api;
+    const { storeBlob } = storage;
+    storage.storeBlob = async (blob) => {
+        await manager.layerHistory.createBranch(3, 'late');
+        return await storeBlob(blob);
+    };
+    await assert.rejects(manager.deleteLayer(3), /changed while it was moving to Trash/);
+    assert.ok(manager.layerInfo.has(3));
+    assert.ok(manager.layerHistory.getLayerRefs(3).branches.late);
+    assert.deepEqual(trash.list(), []);
+});
+
+test('a layer with damaged or newer history can still be deleted and restored', async () => {
+    const damaged = createHarness();
+    const first = await withTrash(damaged);
+    const versions = await layerWithHistory(damaged);
+    const before = damaged.manager.layerHistory.getLayerRefs(3);
+    damaged.blobs.delete(versions.first);
+    await first.reload();
+    assert.equal(await damaged.manager.deleteLayer(3), true);
+    first.cleanUp();
+    await first.trash.restore(first.trash.list()[0].id);
+    assert.deepEqual(damaged.manager.layerHistory.getLayerRefs(3), before);
+    assert.ok(await damaged.manager.readLayerCommit(versions.second), 'what was readable still is');
+
+    const newer = createHarness();
+    const second = await withTrash(newer);
+    await layerWithHistory(newer);
+    newer.manager.layerHistory.newerFormat = ['index 2'];
+    const stored = clone(newer.historyDocument());
+    assert.equal(await newer.manager.deleteLayer(3), true);
+    await second.trash.restore(second.trash.list()[0].id);
+    assert.ok(newer.manager.layerInfo.has(3));
+    assert.deepEqual(newer.historyDocument(), stored, 'newer history is never rewritten');
+});
+
+test('a new layer never takes a number that still has someone else’s history', async () => {
+    const harness = createHarness();
+    await withTrash(harness);
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const version = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    await harness.manager.layerHistory.adoptHistory(0, { commit: version.hash });
+    assert.notEqual(await harness.manager.createLayer({ name: 'New' }), 0);
 });
 
 test('deleting a layer while its first commit is in flight leaves no history behind', async () => {

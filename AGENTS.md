@@ -157,7 +157,7 @@ npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:avatars    # VRM avatars, identity disc formats, Identity Disk Builder
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
 npm run test:desktops   # OS screen/window sharing
-npm run test:editor     # Built-in Grid Editor
+npm run test:editor     # Built-in Grid Editor, workspaces, and folders on this computer
 npm run test:build-mac  # macOS packaging/signing path guards
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
@@ -1577,6 +1577,12 @@ aimed at Inventory must never fall through to the world. `files/ComputerFiles.js
 owns drop snapshots and the system picker; open the picker synchronously from
 the click. After bytes are stored, `core.files` emits `files:storage-changed` on
 the module bus so catalog views refresh.
+
+Deleting something the user made goes through `core.storage.api.trash.discard`,
+which checks a full copy before it calls the caller's `remove`. The owning module
+exposes `restoreTrashItem`. Grid Editor never writes to a real folder except from
+an explicit save or file action. Read [docs/GRID_EDITOR.md](docs/GRID_EDITOR.md)
+before changing either.
 
 Everything placed in front of the user goes through `planBatchPlacement`
 (`entities/BatchPlacement.js`): rows run across the viewer's sight line and a

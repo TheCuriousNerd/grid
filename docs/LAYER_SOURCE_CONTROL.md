@@ -164,6 +164,15 @@ of the next. Segments are written before the index that names them, and a
 replaced one is blanked afterwards, so a crash can only list too much. Dropping
 history recomputes the closure into one new segment.
 
+Deleting a layer or Prefab moves its history to Trash with it. The Trash payload
+holds `{ entry, retain, signatures }`: the refs, every object they reach, and the
+authors' signatures, so the objects survive blob GC while only Trash names them.
+Restoring puts all of it back under the same history id; deleting the Trash item,
+or its 30 days ending, lets the objects go. The delete is saved before the refs
+are dropped, and a restore saves the refs before the layer, so a crash can only
+leave history listed twice. Damaged history does not block a delete. History
+written by a newer build is left in its own document throughout.
+
 Files named `layer_history_*` and `prefab_history_*` come from an unreleased
 draft of this format. They are not read or changed.
 
@@ -490,8 +499,7 @@ after the ring has dropped it.
 
 Recording hooks `_changed(definition, message)`, which runs once per mutation
 after the definition reaches its final state, so the ring and the commit log
-stay in step. Deleting a Prefab drops its refs, letting its objects become
-collectible.
+stay in step. Deleting a Prefab moves its history to Trash with it.
 
 **Variants merge from their base.** A variant does not hold its own nodes — its
 content is a list of overrides against a base pinned at `baseRevision`, which

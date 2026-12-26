@@ -8,6 +8,7 @@ import { SpaceMap } from './SpaceMap.js';
 import { LayerHistoryWindow } from './LayerHistoryWindow.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
+import { TrashWindow } from './TrashWindow.js';
 import { AvatarEmotesWindow } from './AvatarEmotesWindow.js';
 import { BroadcastPanel } from './BroadcastPanel.js';
 import { removeAvatarFromCyberdeck } from './AvatarPickerState.js';
@@ -220,6 +221,8 @@ const CoreUI = {
         this.discBuilder.init();
         this.avatarEmotes = new AvatarEmotesWindow(grid, this.windowManager);
         this.avatarEmotes.init(ctx);
+        this.trashWindow = new TrashWindow(grid, this.windowManager);
+        this.trashWindow.init();
         this.gridEditor = new GridEditor(grid, this.windowManager, this.worldInteractions);
         this.gridEditor.restore(ctx?.previousState?.editorState);
         this.broadcastPanel = new BroadcastPanel(grid, this.windowManager);
@@ -277,6 +280,10 @@ const CoreUI = {
         register('editor', () => grid.modules.get('core.ui')?.api?.openGridEditor?.(),
             'Open Grid Editor for local code drafts', {
                 usage: 'editor', examples: ['editor'], category: 'Windows'
+            });
+        register('trash', () => grid.modules.get('core.ui')?.api?.openTrash?.(),
+            'Open Trash to restore deleted items', {
+                usage: 'trash', examples: ['trash'], category: 'Windows'
             });
         register('broadcast', () => grid.modules.get('core.ui')?.api?.openBroadcast?.(),
             'Open saved cameras and display-capture output', {
@@ -445,7 +452,7 @@ const CoreUI = {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.gridEditor, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.gridEditor, this.trashWindow, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -475,6 +482,7 @@ const CoreUI = {
         this.spaceMap = this.mobileKeyboardWidget = this.flatlandWidget = null;
         this.layerHistoryWindow = null;
         this.gridEditor = null;
+        this.trashWindow = null;
         this.windowLaunchers = null;
         this.pushToTalkWidget = null;
         this.fpsCounter = null;
@@ -505,8 +513,12 @@ const CoreUI = {
         confirm(options) {
             return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
         },
-        showNotification(text, duration) {
-            if (!this.grid?.modules?.get?.('core.users')?.privacy?.settings.dnd) this.manager.showNotification(text, duration);
+        openTrash() { return this.trashWindow?.open(); },
+        // Trash hands back what Grid Editor put there.
+        restoreTrashItem(item, payload) { return this.gridEditor?.restoreTrashItem(item, payload) ?? null; },
+        // `action` is an optional { label, onClick } button, such as Undo.
+        showNotification(text, duration, action) {
+            if (!this.grid?.modules?.get?.('core.users')?.privacy?.settings.dnd) this.manager.showNotification(text, duration, action);
         },
 
         addElement(element) {

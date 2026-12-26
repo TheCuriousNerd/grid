@@ -67,6 +67,7 @@ import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
 import { createBroadcastOutputManager } from './broadcast-output.js';
 import { installMainWindowOpenHandler } from './main-window-open.js';
+import { registerFolderAccess } from './folder-access.js';
 import { gridApplicationMenuTemplate, registerGridWindowControls } from './grid-window-controls.js';
 
 assertPatchedRuntime();
@@ -586,6 +587,19 @@ ipcMain.handle('grid:release-update', async (event, payload = {}) => {
 });
 
 app.whenReady().then(async () => {
+    registerFolderAccess({
+        ipcMain,
+        session: session.defaultSession,
+        dialog,
+        auth: authorizedGridWindow,
+        isGridContents: (contents) => gridWindows.has(BrowserWindow.fromWebContents(contents)),
+        windowFor: (contents) => BrowserWindow.fromWebContents(contents),
+        // A leading dot keeps this out of the storage API, so nothing in the page
+        // can answer the question by writing the file.
+        preferencesPath: path.join(dataDir, '.folder-access.json'),
+        home: app.getPath('home'),
+        dataDir
+    });
     try {
         // Vite owns renderer assets during `npm run electron`, so add-on
         // discovery must use the matching source modules instead of any stale

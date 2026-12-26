@@ -66,6 +66,7 @@ export default {
         this.api.canCaptureEntity = this.api.canCaptureEntity.bind(this);
         for (const method of [
             'openPrefabs',
+            'restoreTrashItem',
             'createPrefab',
             'buildPrefabRecords',
             'instantiatePrefab',
@@ -301,6 +302,13 @@ export default {
 
         async renamePrefab(prefabId, name) {
             return await this.templateManager?.rename(prefabId, name);
+        },
+
+        // Trash hands back what this module put there.
+        async restoreTrashItem(item, payload) {
+            return item.kind === 'prefab'
+                ? await this.templateManager?.restoreTrashItem(item, payload)
+                : await this.manager?.restoreTrashItem(item, payload);
         },
 
         async removePrefab(prefabId) {

@@ -5,6 +5,7 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
+import { restoredName } from '../storage/restoredName.js';
 import {
     PREFAB_LINK_VERSION,
     PREFAB_MAX_NESTING_DEPTH,
@@ -1497,8 +1498,84 @@ export class ObjectTemplateManager {
     }
 
     async remove(id) {
-        const index = this.templates.findIndex((template) => template.id === id);
-        if (index < 0) return false;
+        const prefab = this._removablePrefab(id);
+        if (!prefab) return false;
+        const trash = this.grid.modules.get('core.storage')?.api?.trash;
+        const remove = async () => {
+            if (this._removablePrefab(id) !== prefab) return false;
+            const { templates } = this;
+            const index = templates.indexOf(prefab);
+            templates.splice(index, 1);
+            try {
+                await this._changed(null, '', { throwOnFailure: !!trash });
+            } catch (error) {
+                // Another profile's library may have been loaded meanwhile.
+                if (this.templates === templates) {
+                    templates.splice(index, 0, prefab);
+                    await this._changed();
+                }
+                throw error;
+            }
+            await this._dropHistory(id);
+            return true;
+        };
+        if (!trash) return await remove();
+        const history = await this.history?.capture?.(id) || null;
+        const payload = { prefab: cloneJSON(prefab), history };
+        return await trash.discard({
+            module: 'core.inventory',
+            kind: 'prefab',
+            name: prefab.name,
+            from: 'Prefabs',
+            icon: 'grid:cube',
+            payload
+        }, async () => {
+            const recorded = await this.history?.matches?.(id, history) ?? true;
+            if (!recorded || JSON.stringify(cloneJSON(prefab)) !== JSON.stringify(payload.prefab)) {
+                throw new Error('The Prefab changed while it was moving to Trash. Try again.');
+            }
+            return await remove();
+        });
+    }
+
+    // Its objects can be cleaned up once neither another definition nor Trash
+    // names them. The Prefab is already gone by now, so a failure here only
+    // wastes space.
+    async _dropHistory(id) {
+        try {
+            await this.history?.drop?.(id);
+        } catch (error) {
+            console.warn(`[Prefabs] Could not drop ${id} history:`, error);
+        }
+    }
+
+    async restoreTrashItem(item, payload) {
+        const prefab = item.kind === 'prefab' ? normalizeAnyPrefab(payload?.prefab) : null;
+        if (!prefab) return null;
+        if (this.get(prefab.id)) throw new Error('This Prefab is already in the library');
+        if (payload.history) {
+            if (!this.history) throw new Error('Version history is not running, so this stays in Trash');
+            await this.history.restore(prefab.id, payload.history);
+            if (this.get(prefab.id)) throw new Error('This Prefab is already in the library');
+        }
+        const named = (name) => this.templates.some((entry) => entry.name === name);
+        if (named(prefab.name)) prefab.name = restoredName(prefab.name, named);
+        this.templates.push(prefab);
+        try {
+            await this._changed(null, '', { throwOnFailure: true });
+        } catch (error) {
+            this.templates = this.templates.filter((entry) => entry !== prefab);
+            this._notifyChanged();
+            await this._dropHistory(prefab.id);
+            throw error;
+        }
+        return { message: `Restored the Prefab “${prefab.name}”` };
+    }
+
+    // Null when it is not in the library; throws while something still uses it.
+    _removablePrefab(id) {
+        const prefab = this.templates.find((template) => template.id === id);
+        if (!prefab) return null;
         const dependents = this._definitionDependents(id);
         if (dependents.length) {
             throw new Error(
@@ -1512,18 +1589,7 @@ export class ObjectTemplateManager {
                 `Unpack or delete ${liveInstances.length} linked instance${liveInstances.length === 1 ? '' : 's'} before deleting this definition`
             );
         }
-        this.templates.splice(index, 1);
-        await this._changed();
-        // Forgetting the refs is what lets a deleted Prefab's history objects
-        // become collectible; anything another definition shares stays. The
-        // Prefab is already gone by now, so a refs write that fails is a
-        // retention leak to log, not a deletion to report as failed.
-        try {
-            await this.history?.drop?.(id);
-        } catch (error) {
-            console.warn(`[Prefabs] Could not drop ${id} history:`, error);
-        }
-        return true;
+        return prefab;
     }
 
     collectHashes(into = new Set()) {

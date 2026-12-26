@@ -79,6 +79,23 @@ test('storeBlob content-addresses and dedupes', async () => {
     assert.equal(await new Response(await store.loadBlob(expected)).text(), content);
 });
 
+test('a stored file is read from storage, not from the file it came from', async () => {
+    // IndexedDB copies the bytes. A File from a folder stops working once the
+    // person deletes or changes the original.
+    class CopyingDriver extends MemoryGridStoreDriver {
+        async put(name, key, value) {
+            await super.put(name, key, name === 'blobs' ? new Blob([await value.arrayBuffer()]) : value);
+        }
+    }
+    const store = new LocalGridStore(new CopyingDriver());
+    await store.open();
+    const original = blobOf('still here');
+    const { hash } = await store.storeBlob(original);
+    original.arrayBuffer = original.text = async () => { throw new Error('NotFoundError'); };
+    assert.notEqual(await store.loadBlob(hash), original);
+    assert.equal(await (await store.loadBlob(hash)).text(), 'still here');
+});
+
 test('saveBlob verifies the declared hash', async () => {
     const store = await makeStore();
     const content = 'verified bytes';

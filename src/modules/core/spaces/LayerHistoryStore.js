@@ -1840,13 +1840,100 @@ export class LayerHistoryStore {
         });
     }
 
+    // --- Trash ------------------------------------------------------------
+
+    // Everything needed to put one history back later. `retain` is what keeps
+    // its objects from being cleaned up while only Trash names them. Null when
+    // there is none, or when it cannot be read: then it stays where it is.
+    captureHistory(layerId) {
+        return this._enqueueWrite(async () => {
+            if (!this.loaded && !this.unreadable) await this.load();
+            const entry = this.refs.layers[layerId];
+            if (!entry) return null;
+            let retain;
+            try {
+                retain = await this._collectReachable([entry], []);
+            } catch (error) {
+                // Damaged history must not make its layer impossible to
+                // delete, so keep everything that might belong to it.
+                console.warn(`[Spaces] Part of the history of ${layerId} could not be read:`, error);
+                retain = this._retain;
+            }
+            return {
+                entry: structuredClone(entry),
+                retain: [...retain].map((hash) => ({ hash })),
+                signatures: Object.fromEntries(
+                    [...this._signatures].filter(([hash]) => retain.has(hash))
+                )
+            };
+        });
+    }
+
+    // Whether a captured history is still exactly the current one, once
+    // everything already being written has landed.
+    async matchesHistory(layerId, saved) {
+        await this._writeQueue;
+        return this._isSameEntry(layerId, saved?.entry);
+    }
+
+    _isSameEntry(layerId, entry) {
+        const comparable = (value) => (value ? JSON.stringify(this._normalizeLayerEntry(value)) : null);
+        return comparable(this.refs.layers[layerId]) === comparable(entry);
+    }
+
+    // `idMap` lists objects that had to change id on the way back.
+    restoreHistory(layerId, saved, { idMap = null } = {}) {
+        const entry = saved?.entry && this._normalizeLayerEntry(saved.entry);
+        if (!entry) return Promise.resolve(false);
+        return this._enqueueWrite(async () => {
+            if (this.normalizeKey(layerId) === null) throw new Error('Malformed history key');
+            if (!this.loaded && !this.unreadable) await this.load();
+            // Still here when the delete could not remove it.
+            if (!idMap?.size && this._isSameEntry(layerId, entry)) return true;
+            this._assertWritable();
+            if (idMap?.size) {
+                const earlier = Object.entries(entry.remap || {})
+                    .map(([from, to]) => [from, idMap.get(to) || to]);
+                entry.remap = { ...Object.fromEntries(idMap), ...Object.fromEntries(earlier) };
+            }
+            const previousEntry = this.refs.layers[layerId];
+            const previousRetain = this._retain;
+            const previousSignatures = this._signatures;
+            this.refs.layers[layerId] = entry;
+            // Added to rather than recomputed: history that was already
+            // damaged comes back as it was instead of being refused.
+            this._retain = new Set(previousRetain);
+            for (const { hash } of Array.isArray(saved.retain) ? saved.retain : []) {
+                if (isHistoryHash(hash)) this._retain.add(hash);
+            }
+            this._signatures = new Map([
+                ...Object.entries(saved.signatures || {}).filter(([hash, signature]) =>
+                    this._retain.has(hash) && typeof signature === 'string'),
+                ...previousSignatures
+            ]);
+            try {
+                await this._persistRefs();
+            } catch (error) {
+                if (previousEntry) this.refs.layers[layerId] = previousEntry;
+                else delete this.refs.layers[layerId];
+                this._retain = previousRetain;
+                this._signatures = previousSignatures;
+                throw error;
+            }
+            return true;
+        });
+    }
+
     // Full reachability walk: refs -> commits -> trees -> entity blobs ->
     // asset hashes. Fails closed, because a partial answer used as a keep-list
     // would delete live bytes.
-    async _collectReachable() {
+    async _collectReachable(
+        entries = Object.values(this.refs.layers || {}),
+        incoming = this.refs.incoming || []
+    ) {
         const retain = new Set();
         const pending = [];
-        for (const entry of Object.values(this.refs.layers || {})) {
+        for (const entry of entries) {
             if (isHistoryHash(entry?.head)) pending.push(entry.head);
             for (const hash of Object.values(entry?.branches || {})) {
                 if (isHistoryHash(hash)) pending.push(hash);
@@ -1856,7 +1943,7 @@ export class LayerHistoryStore {
 
         // An imported proposal is a ref too: without this, blob GC would
         // collect a package the moment it landed and before it was reviewed.
-        for (const entry of this.refs.incoming || []) {
+        for (const entry of incoming) {
             if (isHistoryHash(entry?.head)) pending.push(entry.head);
         }
 

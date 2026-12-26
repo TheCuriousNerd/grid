@@ -259,14 +259,14 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     const layerId = parseLayerId(args[1]);
                     const layer = requireLayer(api, layerId);
                     if (args.length === 2) {
-                        throw new Error(`Deleting '${layer.name}' cannot be undone. Re-run: layer delete ${layerId} --yes`);
+                        throw new Error(`This moves '${layer.name}' to Trash. Re-run: layer delete ${layerId} --yes`);
                     }
                     if (args.length !== 3 || args[2] !== '--yes') {
                         throw new Error('Usage: layer delete <id> --yes');
                     }
                     const deleted = await api.deleteLayer?.(layerId);
                     if (deleted !== true) throw new Error(`Could not delete layer ${layerId}. It may be active or protected.`);
-                    log(`Deleted ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    log(`Moved ${layer.name || `Layer ${layerId}`} (${layerId}) to Trash.`, 'success');
                     break;
                 }
                 case 'history': {
@@ -658,6 +658,7 @@ export default {
         this.api.setWorldSavePreview = this.api.setWorldSavePreview.bind(this);
         this.api.clearWorldSavePreview = this.api.clearWorldSavePreview.bind(this);
         this.api.deleteWorldSave = this.api.deleteWorldSave.bind(this);
+        this.api.restoreTrashItem = this.api.restoreTrashItem.bind(this);
         this.api.canRestoreWorldSave = this.api.canRestoreWorldSave.bind(this);
         this.api.restoreWorldSave = this.api.restoreWorldSave.bind(this);
         this.api.getLayerHistory = this.api.getLayerHistory.bind(this);
@@ -954,6 +955,10 @@ export default {
 
         async clearWorldSavePreview(saveId) {
             return await this.manager.clearWorldSavePreview(saveId);
+        },
+
+        async restoreTrashItem(item, payload) {
+            return await this.manager.restoreTrashItem(item, payload);
         },
 
         async deleteWorldSave(saveId) {

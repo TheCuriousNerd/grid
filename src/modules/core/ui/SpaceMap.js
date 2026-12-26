@@ -1226,9 +1226,11 @@ export class SpaceMap {
                         }, 2500);
                         return;
                     }
-                    const ok = await spacesModule.api.deleteLayer(layer.id);
-                    if (!ok) {
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.('Could not delete layer', 2500);
+                    const failure = await spacesModule.api.deleteLayer(layer.id)
+                        .then((ok) => (ok ? null : 'Could not delete layer'), (error) =>
+                            `Nothing was deleted. ${error?.message || 'The layer could not be saved'}`);
+                    if (failure) {
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(failure, 5000);
                     }
                     this._refreshAll();
                 };
@@ -2192,7 +2194,7 @@ export class SpaceMap {
                     deleteBtn.dataset.armed = '1';
                     deleteBtn.textContent = 'Confirm?';
                     deleteBtn.setAttribute('aria-label', `Confirm deleting ${save.name}`);
-                    announce(`Press again to permanently delete ${save.name}.`);
+                    announce(`Press again to move ${save.name} to Trash.`);
                     deleteBtn._armTimer = setTimeout(() => {
                         delete deleteBtn.dataset.armed;
                         deleteBtn.textContent = 'Delete';

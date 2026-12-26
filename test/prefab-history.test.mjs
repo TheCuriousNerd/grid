@@ -13,6 +13,7 @@ import {
     mergePrefabDefinitions,
     prefabHistoryRecord
 } from '../src/modules/core/inventory/PrefabHistory.js';
+import { TrashManager } from '../src/modules/core/storage/TrashManager.js';
 import { PrefabHistoryManager } from '../src/modules/core/inventory/PrefabHistoryManager.js';
 
 const OWNER_KEY = 'owner-key-1234567890';
@@ -637,4 +638,56 @@ test('a Prefab backup restores as itself for its owner and as a copy for anyone 
     const copy = await other.history.adoptImported(received.head);
     assert.deepEqual([copy.ok, copy.editable], [true, true]);
     assert.notEqual(copy.definitionId, created.id);
+});
+
+test('a deleted Prefab comes back from Trash with its versions', async () => {
+    const { harness, manager, history } = await createManager();
+    const storage = harness.modules.get('core.storage').api;
+    Object.assign(storage, {
+        async storeBlob(blob) {
+            const text = await blob.text();
+            const hash = createHash('sha256').update(text).digest('hex');
+            harness.blobs.set(hash, text);
+            return { hash };
+        }
+    });
+    storage.trash = new TrashManager(harness.grid, storage);
+    await storage.trash.load();
+    harness.modules.set('core.inventory', {
+        api: { restoreTrashItem: (...args) => manager.restoreTrashItem(...args) }
+    });
+    const cleanUp = () => {
+        const kept = JSON.stringify([...harness.documents.values()]);
+        for (const hash of harness.blobs.keys()) {
+            if (!kept.includes(`"hash":"${hash}"`)) harness.blobs.delete(hash);
+        }
+    };
+
+    const created = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, created.id);
+    const before = history.getRefs(created.id);
+    const versions = await history.listCommits(created.id);
+    assert.ok(versions.length > 1);
+
+    const { saveFile } = storage;
+    storage.saveFile = async (name, value) => (name.startsWith('object_templates')
+        ? { error: 'disk full' }
+        : await saveFile(name, value));
+    await assert.rejects(manager.remove(created.id));
+    assert.ok(manager.get(created.id), 'a failed delete keeps the Prefab');
+    assert.deepEqual(history.getRefs(created.id), before, 'and its versions');
+    storage.saveFile = saveFile;
+
+    assert.equal(await manager.remove(created.id), true);
+    assert.equal(history.getRefs(created.id), null);
+    cleanUp();
+    await storage.trash.restore(storage.trash.list()[0].id);
+    assert.deepEqual(history.getRefs(created.id), before);
+    assert.deepEqual(await history.listCommits(created.id), versions);
+    assert.ok(await history.definitionAt(versions.at(-1).hash), 'the first version can still be opened');
+
+    await manager.remove(created.id);
+    await storage.trash.empty(storage.trash.list().map((item) => item.id));
+    cleanUp();
+    assert.equal(harness.blobs.size, 0, 'emptying Trash frees everything');
 });
