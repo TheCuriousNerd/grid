@@ -5,6 +5,7 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
+import { restoredName } from '../storage/restoredName.js';
 import {
     PREFAB_LINK_VERSION,
     PREFAB_MAX_NESTING_DEPTH,
@@ -1487,8 +1488,53 @@ export class ObjectTemplateManager {
     }
 
     async remove(id) {
-        const index = this.templates.findIndex((template) => template.id === id);
-        if (index < 0) return false;
+        const prefab = this._removablePrefab(id);
+        if (!prefab) return false;
+        const trash = this.grid.modules.get('core.storage')?.api?.trash;
+        const remove = async () => {
+            if (this._removablePrefab(id) !== prefab) return false;
+            this.templates.splice(this.templates.indexOf(prefab), 1);
+            await this._changed();
+            return true;
+        };
+        if (!trash) return await remove();
+        const payload = { prefab: cloneJSON(prefab) };
+        return await trash.discard({
+            module: 'core.inventory',
+            kind: 'prefab',
+            name: prefab.name,
+            from: 'Prefabs',
+            icon: 'grid:cube',
+            payload
+        }, async () => {
+            if (JSON.stringify(cloneJSON(prefab)) !== JSON.stringify(payload.prefab)) {
+                throw new Error('The Prefab changed while it was moving to Trash. Try again.');
+            }
+            return await remove();
+        });
+    }
+
+    async restoreTrashItem(item, payload) {
+        const prefab = item.kind === 'prefab' ? normalizeAnyPrefab(payload?.prefab) : null;
+        if (!prefab) return null;
+        if (this.get(prefab.id)) throw new Error('This Prefab is already in the library');
+        const named = (name) => this.templates.some((entry) => entry.name === name);
+        if (named(prefab.name)) prefab.name = restoredName(prefab.name, named);
+        this.templates.push(prefab);
+        try {
+            await this._changed({ throwOnFailure: true });
+        } catch (error) {
+            this.templates = this.templates.filter((entry) => entry !== prefab);
+            this._notifyChanged();
+            throw error;
+        }
+        return { message: `Restored the Prefab “${prefab.name}”` };
+    }
+
+    // Null when it is not in the library; throws while something still uses it.
+    _removablePrefab(id) {
+        const prefab = this.templates.find((template) => template.id === id);
+        if (!prefab) return null;
         const dependents = this._definitionDependents(id);
         if (dependents.length) {
             throw new Error(
@@ -1502,9 +1548,7 @@ export class ObjectTemplateManager {
                 `Unpack or delete ${liveInstances.length} linked instance${liveInstances.length === 1 ? '' : 's'} before deleting this definition`
             );
         }
-        this.templates.splice(index, 1);
-        await this._changed();
-        return true;
+        return prefab;
     }
 
     collectHashes(into = new Set()) {

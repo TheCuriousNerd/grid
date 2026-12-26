@@ -1,351 +1,525 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
-import { DRAFT_KEY, fileName, languageFor, newDraft, restoreDrafts, draftState, MAX_BYTES } from './workspace.js';
-import { mountMonaco } from './monaco.js';
-import { readDocument, mountPreview, largePreview } from './previews.js';
-import { bindEditorDrops } from './drops.js';
-import css from './styles.js';
+import { restoreDrafts } from './workspace.js';
+import { DRAFTS_ID, FolderDatabase, WorkspaceStore } from './WorkspaceStore.js';
+import { FolderFiles, checkName, encodeText } from './FolderFiles.js';
+import { FolderSession, GridSession } from './EditorSession.js';
+import { EditorWindow } from './EditorWindow.js';
+import { largePreview, readDocument } from './previews.js';
+import { restoredName } from '../../storage/restoredName.js';
+import { editorDatabaseName } from '../../../../core/editorDatabase.js';
 
+const GRID_PORT = '312';
+
+/**
+ * The Grid Editor: workspaces, the sessions behind them and the windows that
+ * show them. An open workspace is shown in exactly one window; those not moved
+ * out are in the main one.
+ */
 export class GridEditor {
     constructor(grid, manager, viewers) {
-        this.viewers = viewers;
         this.grid = grid;
         this.manager = manager;
+        this.viewers = viewers;
+        this.store = null;
+        this.sessions = new Map();
+        this.windows = new Set();
+        this.main = null;
+        this.placed = new Map(); // workspace id -> the extra window it is in
+        this.closed = [];
+        this.carried = null;
+        this.folderError = null;
+        this._destroyed = false;
+    }
+
+    get ui() { return this.grid.modules.get('core.ui')?.api; }
+    trash = () => {
+        const trash = this.grid.modules.get('core.storage')?.api?.trash;
+        if (!trash) throw new Error('Trash is unavailable, so nothing was deleted.');
+        return trash;
+    };
+
+    // --- Lifecycle ---
+
+    _load() {
+        if (this.store) return;
+        const { grid } = this;
+        const namespace = grid.modules.get('core.storage')?.manager?.namespace || 'grid';
+        this.store = new WorkspaceStore(grid.storage, new FolderDatabase(editorDatabaseName(namespace)));
+        this.store.load();
+        this._flush = () => { for (const session of this.sessions.values()) void session.keep(); };
+        window.addEventListener('pagehide', this._flush);
+        this._look = () => {
+            for (const win of this.windows) if (win.session?.connected) void win.session.sync();
+        };
+        window.addEventListener('focus', this._look);
+        this._ready = this.store.loadFolders().catch((error) => {
+            console.warn('[Grid Editor] Folders could not be loaded:', error);
+            this.store.folderData = new Map();
+            this.folderError = 'This browser could not read the folders you opened before.';
+        }).then(() => {
+            if (this._destroyed) return;
+            for (const [id, state] of Object.entries(this.carried?.folders || {})) {
+                const folder = this.store.folderData.get(id);
+                if (folder) folder.state = state;
+            }
+            for (const win of this.windows) win.show(this.store.get(win.activeId)?.open ? win.activeId : null);
+            this._connectShown();
+        });
     }
 
     captureState() {
-        return { open: !!this.win, drafts: this.drafts, session: this.session?.() };
+        if (!this.store) return this.carried;
+        for (const session of this.sessions.values()) void session.keep();
+        const grids = {};
+        for (const [id, session] of this.sessions) {
+            if (session.record.kind === 'grid') {
+                grids[id] = { data: session.data, tabs: session.tabs, active: session.active };
+            }
+        }
+        return {
+            open: !!this.main,
+            activeId: this.main?.activeId ?? this.store.active,
+            // The names an older core.ui reads if it is reloaded into.
+            drafts: grids[DRAFTS_ID]?.data,
+            grids,
+            folders: Object.fromEntries([...this.store.folderData || []].map(([id, folder]) => [id, folder.state])),
+            windows: [...this.windows].filter((win) => win !== this.main).map((win) => ({
+                activeId: win.activeId,
+                ids: this.recordsFor(win).map((record) => record.id),
+                x: parseFloat(win.win.el.style.left) || 0,
+                y: parseFloat(win.win.el.style.top) || 0
+            }))
+        };
     }
 
     restore(state) {
-        this.drafts = state?.drafts;
-        if (state?.open) this.open(null, state.session);
+        if (!state) return;
+        this.carried = state.grids ? state : {
+            ...state, grids: state.drafts ? { [DRAFTS_ID]: { data: state.drafts } } : {}
+        };
+        if (!state.open && !state.windows?.length) return;
+        this._load();
+        for (const { ids, activeId, x, y } of state.windows || []) {
+            const win = this._window({ x, y, activeId });
+            for (const id of ids) if (this.store.get(id)?.open) this.placed.set(id, win);
+            win.show(activeId);
+        }
+        if (state.open) this._openMain(state.activeId);
     }
 
-    destroy() { this.win?.close(); }
+    destroy() {
+        this._destroyed = true;
+        for (const win of [...this.windows]) win.win.close();
+        window.removeEventListener('pagehide', this._flush);
+        window.removeEventListener('focus', this._look);
+        for (const session of this.sessions.values()) session.destroy();
+        this.sessions.clear();
+        void this.store?.folders.close();
+    }
 
-    open(target, session) {
-        if (this.win) {
-            this.win.activate();
-            if (target) this.openTarget(target);
-            return this.win;
+    // --- Windows ---
+
+    open(target) {
+        this._load();
+        if (this.main) this.main.win.activate();
+        else {
+            this._openMain(this.store.active);
+            this._connectShown(true);
         }
-        const grid = this.grid;
-        const state = this.drafts ??= restoreDrafts(grid.storage.get(DRAFT_KEY));
-        const controller = new AbortController();
-        const { signal } = controller;
-        const inventory = () => grid.modules.get('core.inventory')?.api;
-        const ui = () => grid.modules.get('core.ui')?.api;
-        const viewers = this.viewers;
-        const tabs = session?.tabs ?? state.tabs.map(name => state.files.find(file => file.name === name));
-        let active, disposePreview, plain = false;
-        let editor, timer;
-        this.session = () => ({ tabs, active });
-        let browsing = false;
-        const folder = [];
-        function element(parent, tag, className = '', text = '') {
-            const node = document.createElement(tag);
-            node.className = className;
-            node.textContent = text;
-            parent.appendChild(node);
-            return node;
-        }
-        function message(text, error = false) {
-            if (!signal.aborted) {
-                status.dataset.error = String(error);
-                status.textContent = text;
-            }
-        }
-        function showError(error) { message(error.message || 'Operation failed', true); }
-        function button(parent, label, action) {
-            const node = element(parent, 'button', '', label);
-            node.type = 'button';
-            node.onclick = async () => {
-                try { await action(); } catch (error) { showError(error); }
-            };
-            return node;
-        }
-        function save() {
-            Object.assign(state, draftState(state.files, tabs, active));
-            if (signal.aborted) return false;
-            clearTimeout(timer);
-            timer = null;
-            try {
-                if (new Blob([JSON.stringify(state)]).size > 2 * MAX_BYTES) {
-                    throw new Error('Drafts exceed 1 MiB. Download a copy before leaving.');
+        if (target) void this.main.openTargets([target]);
+        return this.main.win;
+    }
+
+    _openMain(activeId) {
+        this.main = this._window({ activeId });
+        const mine = this.recordsFor(this.main);
+        this.main.show(mine.some((record) => record.id === activeId) ? activeId : mine[0]?.id ?? null);
+    }
+
+    _window(options) {
+        const win = new EditorWindow(this, options);
+        this.windows.add(win);
+        return win;
+    }
+
+    recordsFor(win) {
+        return this.store.open().filter((record) => (this.placed.get(record.id) ?? this.main) === win);
+    }
+
+    renderAll() { for (const win of this.windows) win.render(); }
+
+    // An extra window's workspaces go back to the main one, still open.
+    windowClosed(win) {
+        const ids = this.recordsFor(win).map((record) => record.id);
+        for (const id of ids) {
+            const session = this.sessions.get(id);
+            Promise.resolve(session?.keep()).then((kept) => {
+                if (kept === false) {
+                    this.ui?.showNotification?.('Some unsaved text is in memory only. Reopen Grid Editor to save it.', 7000);
                 }
-                grid.storage.set(DRAFT_KEY, state);
-                message(active?.kind ? 'Read-only preview' : active ? 'Saved to this profile' : 'No open tabs');
-            } catch (error) {
-                message('Unsaved • ' + error.message, true);
-                return false;
+            });
+            this.placed.delete(id);
+        }
+        this.windows.delete(win);
+        if (win === this.main) {
+            this.store.active = win.activeId;
+            this.main = null;
+        }
+        if (!this._destroyed) {
+            this.store.save();
+            this.main?.show(this.main.activeId ?? ids[0] ?? null);
+        }
+    }
+
+    // --- Sessions ---
+
+    session(id) {
+        const existing = this.sessions.get(id);
+        if (existing) return existing;
+        const record = this.store.get(id);
+        if (!record) return null;
+        let session;
+        if (record.kind === 'grid') {
+            const carried = this.carried?.grids?.[id];
+            session = new GridSession(record, this.store, { trash: this.trash, state: carried?.data && !carried.tabs
+                ? restoreDrafts(carried.data) : carried?.data });
+            if (carried?.tabs) Object.assign(session, { tabs: carried.tabs, active: carried.active });
+        } else {
+            const folder = this.store.folderData?.get(id);
+            if (!folder) return null;
+            session = new FolderSession(record, this.store, {
+                trash: this.trash, folder: new FolderFiles(folder.handle), state: folder.state
+            });
+        }
+        this.sessions.set(id, session);
+        return session;
+    }
+
+    unsaved(record) { return this.sessions.get(record.id)?.unsaved ?? record.unsaved; }
+
+    // Without a click a browser may only answer from memory. With one, ask
+    // again only when the person switched the desktop question off.
+    async _connect(win, fromClick) {
+        const { session } = win;
+        if (session?.record.kind !== 'folder' || session.connected) return;
+        try {
+            if (await win.connect(false) || !fromClick) return;
+            const folders = globalThis.window?.gridDesktop?.folders;
+            if (folders && (await folders.status()).ask === false) await win.connect(true);
+        } catch (error) {
+            console.warn('[Grid Editor] Could not reconnect a folder:', error);
+            win.fail(error?.name === 'NotFoundError'
+                ? new Error('This folder was moved, renamed or deleted. Open it again from its new place.') : error);
+        }
+    }
+
+    _connectShown(fromClick = false) { for (const win of this.windows) void this._connect(win, fromClick); }
+
+    // --- Workspace actions ---
+
+    activate(id, win, { fromClick = false } = {}) {
+        const record = this.store.get(id);
+        if (!record) return;
+        record.usedAt = Date.now();
+        win.show(id);
+        if (win === this.main) this.store.active = id;
+        this.store.save();
+        void this._connect(win, fromClick);
+    }
+
+    newWorkspace(win) {
+        const names = new Set(this.store.records.map((record) => record.name));
+        let name = 'Untitled';
+        for (let count = 2; names.has(name); count++) name = `Untitled ${count}`;
+        const record = this.store.add('grid', name);
+        this._place(record.id, win);
+        this.activate(record.id, win);
+        win.workspaces.rename(record.id);
+    }
+
+    async openFolder(win) {
+        const handle = await showDirectoryPicker({ id: 'grid-editor', mode: 'readwrite' });
+        await this.addFolder(handle, win);
+    }
+
+    async addFolder(handle, win) {
+        if (handle?.kind !== 'directory') throw new Error('This browser cannot open that folder.');
+        await this._ready;
+        for (const [id, folder] of this.store.folderData) {
+            if (!await folder.handle.isSameEntry(handle)) continue;
+            // Forgotten earlier but still named by Trash: it is wanted again.
+            if (!this.store.get(id)) {
+                this.store._removed.delete(id);
+                this.store.records.push({ id, kind: 'folder', name: handle.name, open: false, usedAt: 0, unsaved: 0 });
+                await this.store.saveFolder({ ...folder, hidden: false });
             }
-            return true;
+            this.reopen(id, win);
+            await win.connect(true);
+            return;
         }
-        function changed(text) {
-            if (!active || active.kind || signal.aborted) return;
-            active.text = text;
-            message('Saving…');
-            clearTimeout(timer);
-            timer = setTimeout(save, 400);
+        const files = new FolderFiles(handle);
+        if (!await files.permitted(true)) throw new Error('Grid was not allowed to use this folder.');
+        const record = this.store.add('folder', handle.name);
+        try {
+            await this.store.saveFolder({ id: record.id, name: record.name, handle, state: {} });
+        } catch (error) {
+            console.warn('[Grid Editor] Could not remember the folder:', error);
+            this.ui?.showNotification?.('This browser cannot remember the folder, so you will have to open it again next time.', 7000);
         }
-        function renderTabs() {
-            strip.replaceChildren();
-            for (const file of tabs) {
-                const row = element(strip, 'div', 'ge-tab');
-                row.dataset.active = String(active === file);
-                const tab = button(row, file.name, () => { select(file); strip.querySelector('[aria-selected=true]').focus(); });
-                tab.title = file.name + (file.kind ? ' • Preview' : ' • Draft');
-                tab.setAttribute('role', 'tab');
-                tab.setAttribute('aria-selected', String(active === file));
-                tab.tabIndex = active === file ? 0 : -1;
-                tab.onkeydown = event => {
-                    const i = tabs.indexOf(file);
-                    const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[event.key];
-                    if (typeof next !== 'number') return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    select(tabs[(next + tabs.length) % tabs.length]);
-                    strip.querySelector('[aria-selected=true]').focus();
-                };
-                const close = button(row, '×', () => closeTab(file));
-                close.title = 'Close ' + file.name + (file.kind ? ' preview' : ' tab • Keep draft');
-                close.setAttribute('aria-label', 'Close ' + file.name);
-                row.onauxclick = event => { if (event.button === 1) closeTab(file); };
-                if (active === file) row.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+        this._place(record.id, win);
+        this.activate(record.id, win);
+    }
+
+    rename(id, name) {
+        const record = this.store.get(id);
+        if (!record || !name) return;
+        record.name = name.slice(0, 60);
+        this.store.save();
+        this.sessions.get(id)?.keepSoon();
+    }
+
+    // Closing never asks and never loses anything: it only leaves the strip.
+    close(id) {
+        const record = this.store.get(id);
+        const win = this.placed.get(id) ?? this.main;
+        const order = win ? this.recordsFor(win) : [];
+        const at = order.indexOf(record);
+        const session = this.sessions.get(id);
+        if (session) {
+            record.unsaved = session.unsaved;
+            const kept = session.keep();
+            this.carried = this.carried && { ...this.carried, grids: { ...this.carried.grids, [id]: undefined } };
+            if (kept === false) {
+                this.ui?.showNotification?.('This workspace could not be saved, so it stays open. Download its files first.', 7000);
+                return;
             }
         }
-        function closeTab(file) {
-            const index = tabs.indexOf(file);
-            if (index < 0) return;
-            tabs.splice(index, 1);
-            if (!file.kind) editor?.remove(file);
-            if (active === file) select(tabs[index] ?? tabs.at(-1));
-            else { renderTabs(); save(); }
+        record.open = false;
+        record.usedAt = Date.now();
+        this.placed.delete(id);
+        this.closed = [...this.closed.filter((entry) => entry !== id), id];
+        const next = order[at + 1] ?? order[at - 1] ?? null;
+        if (win?.activeId === id) win.show(next?.id ?? null);
+        if (session) win?.release(session);
+        session?.destroy();
+        this.sessions.delete(id);
+        if (this.main) this.store.active = this.main.activeId;
+        this.store.save();
+        if (win && win !== this.main && !this.recordsFor(win).length) win.win.close();
+        this.renderAll();
+        this.ui?.showNotification?.(`Closed “${record.name}”. Its files and unsaved text are kept.`, 6000, {
+            label: 'Undo', onClick: () => this.reopen(id, this.windows.has(win) ? win : null, { fromClick: true })
+        });
+    }
+
+    reopen(id, win, options) {
+        const record = this.store.get(id);
+        if (!record) return;
+        if (!win) {
+            this.open();
+            win = this.main;
         }
-        function select(file) {
-            if (file && !tabs.includes(file)) tabs.push(file);
-            if (file !== active) {
-                disposePreview?.();
-                disposePreview = null;
+        if (record.open) {
+            win = this.placed.get(id) ?? this.main ?? win;
+            win.win.activate();
+        } else {
+            record.open = true;
+            this._place(id, win);
+        }
+        this.closed = this.closed.filter((entry) => entry !== id);
+        this.activate(id, win, options);
+    }
+
+    reopenLast(win) {
+        const id = this.closed.filter((entry) => this.store.get(entry)).at(-1);
+        if (id) this.reopen(id, win, { fromClick: true });
+        else win.message('No closed workspace to reopen');
+    }
+
+    _place(id, win) {
+        if (win === this.main) this.placed.delete(id);
+        else this.placed.set(id, win);
+    }
+
+    move(id, win, beforeId = null) {
+        const record = this.store.get(id);
+        if (!record || id === beforeId) return;
+        const from = this.placed.get(id) ?? this.main;
+        const records = this.store.records.filter((entry) => entry !== record);
+        const at = beforeId ? records.findIndex((entry) => entry.id === beforeId) : records.length;
+        records.splice(at < 0 ? records.length : at, 0, record);
+        this.store.records = records;
+        if (from !== win) {
+            // Leave the old window first: a session draws in one place only.
+            this.placed.set(id, win);
+            const left = this.recordsFor(from);
+            if (from.activeId === id) from.show(left[0]?.id ?? null);
+            if (this.sessions.has(id)) from.release(this.sessions.get(id));
+            this._place(id, win);
+            if (!left.length && from !== this.main) from.win.close();
+        }
+        this.activate(id, win);
+        this.renderAll();
+    }
+
+    detach(id, { x, y } = {}) {
+        const from = this.placed.get(id) ?? this.main;
+        if (from !== this.main && this.recordsFor(from).length === 1) return;
+        const box = from.win.el.getBoundingClientRect();
+        const win = this._window({ x: x ?? box.left + 40, y: y ?? box.top + 40, activeId: null });
+        this.move(id, win);
+        win.win.activate();
+    }
+
+    moveToMain(id) {
+        this.open();
+        this.move(id, this.main);
+    }
+
+    // --- Leaving Grid, or coming into it ---
+
+    async saveToFolder(id, win) {
+        const session = this.session(id);
+        const handle = await showDirectoryPicker({ id: 'grid-editor', mode: 'readwrite' });
+        const folder = new FolderFiles(handle);
+        if (!await folder.permitted(true)) throw new Error('Grid was not allowed to use this folder.');
+        const files = session.files.map(({ name, text }) => ({ name, text }));
+        for (const { name } of files) {
+            checkName(name);
+            if (await folder.exists(name)) {
+                throw new Error(`“${handle.name}” already contains “${name}”. Nothing was saved. Choose an empty folder.`);
             }
-            active = file;
-            const draft = !!file && !file.kind;
-            header.hidden = saveButton.hidden = !draft;
-            frame.hidden = !draft || plain;
-            fallback.hidden = !draft || !plain;
-            download.disabled = !file || !!file.streamOnly && !file.downloadUrl;
-            copy.disabled = !file || !!file.streamOnly;
-            copy.title = file?.streamOnly ? 'Large files cannot be copied in the editor' : '';
-            empty.hidden = !!file;
-            position.textContent = language.textContent = '';
-            if (draft) {
-                name.value = file.name;
-                const lang = languageFor(file.name);
-                language.textContent = lang === 'plaintext' ? 'Plain text' : lang;
-                if (editor) editor.select(file, lang);
-                else fallback.value = file.text;
-            } else if (file) {
-                language.textContent = file.kind.toUpperCase() + ' · ' + (file.blob?.size ?? file.size).toLocaleString() + ' bytes';
-                disposePreview ??= mountPreview(work, file, viewers);
-            }
-            renderTabs();
-            renderSide();
-            save();
         }
-        function add(name, text) {
-            const file = newDraft(state.files, name, text);
-            state.files.push(file);
-            browsing = false;
-            select(file);
-            editor?.focus();
-        }
-        async function copyIn(blob, meta) {
-            const file = await readDocument(blob, meta);
-            if (signal.aborted) return;
-            if (file.kind) select(file);
-            else add(file.name, file.text);
-        }
-        async function openTarget({ record, localFile, entityId }) {
-            const meta = record
-                ? inventory()?.getItems(record.path).find(item => item.cid === record.cid && !item.isDirectory && item.itemType !== 'module')
-                : localFile || grid.modules.get('core.entities')?.api?.get(entityId)?.data;
+        for (const { name, text } of files) await folder.write(name, encodeText({ text }));
+        await this.addFolder(handle, win);
+        this.ui?.showNotification?.(`Saved ${files.length} file${files.length === 1 ? '' : 's'} to “${handle.name}”. `
+            + `The copy inside Grid is still in “${session.record.name}”.`, 7000);
+    }
+
+    async discardWorkspace(id) {
+        const record = this.store.get(id);
+        if (!record || record.kind !== 'grid' || id === DRAFTS_ID) return;
+        const session = this.session(id);
+        session.keep();
+        const { files, tabs, active } = this.store.text(id);
+        await this.trash().discard({
+            module: 'core.ui', kind: 'workspace', name: record.name, from: 'Grid Editor', ref: id, icon: 'grid:folder',
+            payload: { name: record.name, state: { files, tabs, active } }
+        }, async () => {
+            if (session.failed || JSON.stringify(this.store.text(id)) !== JSON.stringify({ files, tabs, active })) return false;
+            const win = record.open ? this.placed.get(id) ?? this.main : null;
+            record.open = false;
+            if (win?.activeId === id) win.show(this.recordsFor(win)[0]?.id ?? null);
+            win?.release(session);
+            session.destroy();
+            this.sessions.delete(id);
+            this.placed.delete(id);
+            this.store.remove(id);
+        });
+        this.renderAll();
+    }
+
+    // Only Grid's memory of the folder goes. Its files are not touched.
+    async forgetFolder(id, win) {
+        const record = this.store.get(id);
+        const unsaved = record && this.unsaved(record);
+        if (!record || unsaved && !await this.ui?.confirm?.({
+            title: 'Forget this folder?', confirmLabel: 'Forget folder', signal: win.signal,
+            message: `“${record.name}” has unsaved text in ${unsaved} file${unsaved === 1 ? '' : 's'}. `
+                + 'Forgetting the folder loses that text. The files on your computer stay as they are.'
+        })) return;
+        const keepHandle = this.trash().list().some((item) => item.module === 'core.ui' && item.ref === id);
+        this.sessions.get(id)?.destroy();
+        this.sessions.delete(id);
+        await this.store.removeFolder(id, { keepHandle });
+        this.renderAll();
+    }
+
+    // Copies always land in a workspace kept in Grid. Dropping something on a
+    // real folder must not write to it.
+    async openTarget({ file, record, localFile, entityId }, win) {
+        const { modules } = this.grid;
+        let blob = file;
+        let meta = file;
+        if (!file) {
+            meta = record
+                ? modules.get('core.inventory')?.api?.getItems(record.path)
+                    .find((item) => item.cid === record.cid && !item.isDirectory && item.itemType !== 'module')
+                : localFile || modules.get('core.entities')?.api?.get(entityId)?.data;
             if (!meta?.name) throw new Error('File unavailable.');
-            const files = () => grid.modules.get('core.files')?.api;
+            const files = () => modules.get('core.files')?.api;
             const id = entityId ?? null;
             const size = await files()?.getAuthoritativeFileSize(id, meta) ?? meta.size;
-            if (signal.aborted) return;
+            if (win.signal.aborted) return;
             if (size >= 256 * 1024 * 1024) {
-                select(largePreview(meta, size, files()));
+                this._copies(win).select(largePreview(meta, size, files()));
+                win.render();
                 return;
             }
-            const blob = await files()?.ensureBlob(id, meta);
-            if (!signal.aborted) await copyIn(blob, meta);
+            blob = await files()?.ensureBlob(id, meta);
         }
-        this.openTarget = target => openTarget(target).catch(showError);
-        function renderSide() {
-            side.replaceChildren();
-            element(side, 'h3', '', browsing ? 'Inventory' : 'Drafts');
-            if (!browsing) {
-                for (const file of state.files) {
-                    const row = button(side, file.name, () => { select(file); editor?.focus(); });
-                    row.title = file.name;
-                    row.setAttribute('aria-current', String(active === file));
-                }
-                return;
-            }
-            button(side, '← Drafts', () => { browsing = false; renderSide(); });
-            if (folder.length) button(side, '↑ Parent folder', () => { folder.pop(); renderSide(); });
-            const items = (inventory()?.getItems(folder) || []).filter(f => f.itemType !== 'module');
-            if (!items.length) element(side, 'p', '', 'No files here');
-            for (const item of items) {
-                button(side, (item.isDirectory ? '▸ ' : '') + item.name, async () => {
-                    if (item.isDirectory) { folder.push(item.cid); renderSide(); return; }
-                    await openTarget({ record: { path: [...folder], cid: item.cid } });
-                });
-            }
-        }
+        const opened = await readDocument(blob, meta);
+        if (win.signal.aborted) return;
+        const session = this._copies(win);
+        if (opened.kind) session.select(opened);
+        else session.add(opened.name, opened.text);
+        win.browsing = false;
+        win.render();
+        win.code?.focus();
+    }
 
-        const root = document.createElement('div');
-        root.className = 'grid-editor';
-        element(root, 'style', '', css);
-        const tools = element(root, 'div', 'ge-tools');
-        button(tools, '+ New', () => { add(); name.focus(); name.select(); });
-        const input = element(tools, 'input');
-        input.hidden = true;
-        input.type = 'file';
-        input.multiple = true;
-        async function openFiles(targets) {
-            let failure;
-            for (const target of targets) {
-                if (signal.aborted) return;
-                try {
-                    if (target.file) await copyIn(target.file, target.file);
-                    else await openTarget(target);
-                } catch (error) { failure = error; }
-            }
-            if (failure) showError(failure);
+    _copies(win) {
+        if (win.session?.record.kind !== 'grid') {
+            const drafts = this.store.get(DRAFTS_ID);
+            if (!drafts.open) drafts.open = true;
+            const holder = this.placed.get(DRAFTS_ID) ?? this.main;
+            if (holder !== win) this.move(DRAFTS_ID, win);
+            else this.activate(DRAFTS_ID, win);
         }
-        input.onchange = () => {
-            const files = Array.from(input.files, file => ({ file }));
-            input.value = '';
-            void openFiles(files);
-        };
-        button(tools, 'Open file', () => input.click());
-        button(tools, 'Inventory', () => { browsing = !browsing; folder.length = 0; renderSide(); });
-        const download = button(tools, 'Download', () => {
-            const link = document.createElement('a');
-            link.download = active.name;
-            const url = active.downloadUrl || URL.createObjectURL(active.blob || new Blob([active.text], { type: 'text/plain;charset=utf-8' }));
-            link.href = url;
-            link.click();
-            if (!active.downloadUrl) setTimeout(() => URL.revokeObjectURL(url), 1000);
-        });
-        const copy = button(tools, 'Copy to Inventory', async () => {
-            const file = new File([active.blob ?? active.text], active.name, { type: active.mimeType || 'text/plain' });
-            const result = await inventory()?.addFile(file, []);
-            if (signal.aborted) return;
-            if (!result) throw new Error('Could not save the Inventory copy.');
-            if (browsing) renderSide();
-            ui()?.showNotification?.('Copied ' + file.name + ' to Inventory');
-        });
-        copy.className = 'ge-save';
+        return win.session;
+    }
 
-        const main = element(root, 'div', 'ge-main');
-        const side = element(main, 'div', 'ge-side');
-        const work = element(main, 'div', 'ge-work');
-        const strip = element(work, 'div', 'ge-tabs');
-        strip.addEventListener('wheel', event => {
-            if (event.deltaX || event.ctrlKey || strip.scrollWidth <= strip.clientWidth) return;
-            event.preventDefault();
-            event.stopPropagation();
-            strip.scrollLeft += event.deltaY;
-        }, { passive: false, signal });
-        strip.setAttribute('role', 'tablist');
-        strip.setAttribute('aria-label', 'Open files');
-        const empty = element(work, 'div', 'ge-empty', 'Drop files here, choose a draft or create a new one.');
-        const header = element(work, 'div', 'ge-head');
-        const name = element(header, 'input');
-        name.setAttribute('aria-label', 'Draft file name');
-        name.maxLength = 100;
-        name.onkeydown = event => {
-            if (event.key === 'Enter') name.blur();
-            if (event.key === 'Escape') { name.value = active.name; name.blur(); }
-        };
-        name.onchange = () => {
+    async restoreTrashItem(item, payload) {
+        this._load();
+        await this._ready;
+        if (item.kind === 'workspace') {
+            const names = (name) => this.store.records.some((record) => record.name === name);
+            const record = this.store.add('grid', names(payload.name) ? restoredName(payload.name, names) : payload.name);
+            record.open = false;
             try {
-                const next = fileName(name.value, state.files, active);
-                if (next !== active.name) {
-                    editor?.remove(active);
-                    active.name = next;
-                    select(active);
-                }
-            } catch (error) { name.value = active.name; showError(error); }
-        };
-        button(header, 'Delete draft…', async () => {
-            const target = active;
-            const yes = await ui().confirm({
-                title: 'Delete draft?', message: 'Delete the saved draft “' + target.name + '” from this profile? The original file and Inventory copies stay intact.',
-                confirmLabel: 'Delete draft', signal
-            });
-            if (!yes || signal.aborted || !state.files.includes(target)) return;
-            state.files.splice(state.files.indexOf(target), 1);
-            closeTab(target);
-            renderSide();
-        });
-        const frame = element(work, 'iframe');
-        frame.title = 'Grid Editor code';
-        const fallback = element(work, 'textarea');
-        fallback.setAttribute('aria-label', 'Plain text editor');
-        fallback.hidden = true;
-        fallback.oninput = () => changed(fallback.value);
-        fallback.onkeydown = event => {
-            if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-                event.preventDefault();
-                save();
+                this.store.saveText(record.id, payload.state);
+            } catch (error) {
+                this.store.remove(record.id);
+                throw error;
             }
-        };
-        const footer = element(root, 'div', 'ge-footer');
-        const status = element(footer, 'span', 'ge-status', 'Loading editor…');
-        status.setAttribute('role', 'status');
-        const language = element(footer, 'span');
-        const position = element(footer, 'span');
-        const saveButton = button(footer, 'Save draft', save);
-        const width = Math.min(960, window.innerWidth - 20);
-        const height = Math.min(650, window.innerHeight - 20);
-        this.win = this.manager.create({
-            title: 'Grid Editor', width, height, minWidth: 280, minHeight: 240,
-            x: (window.innerWidth - width) / 2, y: (window.innerHeight - height) / 2,
-            content: root, contentPadding: false, placeable: false,
-            onVisibilityChange: visible => { if (!visible) work.querySelector('audio,video')?.pause(); },
-            onDispose: () => {
-                disposePreview?.();
-                this.openTarget = this.session = null;
-                if (!save()) ui()?.showNotification?.('Drafts remain in memory only. Reopen Grid Editor to download them.');
-                controller.abort();
-                this.win = null;
-            }
-        });
-        const isFile = id => grid.modules.get('core.entities')?.api?.get(id)?.type === 'core:file';
-        bindEditorDrops(this.win, root, frame, signal, isFile, openFiles, showError);
-        window.addEventListener('pagehide', save, { signal });
-        const move = pos => { if (pos && active && !active.kind) position.textContent = 'Ln ' + pos.lineNumber + ', Col ' + pos.column; };
-        select(session?.active ?? tabs.find(file => file.name === state.active));
-        if (target) this.openTarget(target);
-        void mountMonaco(frame, signal, changed, move, save).then(instance => {
-            if (!instance || signal.aborted) return;
-            editor = instance;
-            if (active && !active.kind) editor.select(active, languageFor(active.name));
-        }).catch(error => {
-            if (signal.aborted) return;
-            console.error('[Grid Editor] Monaco unavailable', error);
-            editor = null;
-            frame.hidden = true;
-            plain = true;
-            if (!active || active.kind) return;
-            fallback.hidden = false;
-            fallback.value = active.text;
-            message('Plain text mode • Monaco unavailable', true);
-        });
-        return this.win;
+            this.store.save();
+            this.reopen(record.id, this.main);
+            return { message: `Restored the workspace “${record.name}”` };
+        }
+        if (item.kind === 'draft') {
+            const id = this.store.get(payload.workspace)?.kind === 'grid' ? payload.workspace : DRAFTS_ID;
+            const file = this.session(id).restore(payload);
+            return { message: `Restored “${file.name}” to ${this.store.get(id).name}` };
+        }
+        if (item.kind !== 'folder-item') return null;
+        const folder = this.store.folderData.get(payload.workspace);
+        if (!folder) {
+            throw new Error(`Grid no longer knows the folder “${payload.folder}”. Open it in Grid Editor and try again`);
+        }
+        const { loadBlob } = this.grid.modules.get('core.storage').api;
+        const record = this.store.get(payload.workspace);
+        const session = record ? this.session(record.id) : new FolderSession(
+            { id: folder.id, kind: 'folder', name: folder.name, unsaved: 0 },
+            this.store, { trash: this.trash, folder: new FolderFiles(folder.handle), state: folder.state });
+        const path = await session.restore(payload, loadBlob);
+        if (!record) session.destroy();
+        return { message: `Restored “${path}” to the folder “${folder.name}”` };
+    }
+
+    // Browsers keep folders per address, and Grid's port is part of it.
+    portNotice() {
+        const { port } = globalThis.location || {};
+        if (!globalThis.window?.gridDesktop || !port || port === GRID_PORT || this.store.folderData?.size) return null;
+        return `Grid is on port ${port} because ${GRID_PORT} was busy. Folders opened there are not listed here.`;
     }
 }

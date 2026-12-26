@@ -16,8 +16,8 @@ export function largePreview({ name, mimeType, hash }, size, files) {
     return { ...file, kind: 'unsupported', reason: 'This file is too large to preview here.' };
 }
 
-export async function readDocument(blob, { name, mimeType, modelUpAxis }) {
-    if (!blob) throw new Error('File unavailable. Download it in Grid first.');
+// The viewer a file opens in, or null when it should be read as text.
+export function mediaPreview(blob, { name, mimeType, modelUpAxis }) {
     const type = resolveMimeType(mimeType || blob.type, name);
     const file = { name, mimeType: type, blob, modelUpAxis };
     if (is3DModelType(type, name)) return { ...file, kind: 'model' };
@@ -29,6 +29,15 @@ export async function readDocument(blob, { name, mimeType, modelUpAxis }) {
         }
         return { ...file, kind };
     }
+    return null;
+}
+
+export async function readDocument(blob, meta) {
+    if (!blob) throw new Error('File unavailable. Download it in Grid first.');
+    const media = mediaPreview(blob, meta);
+    if (media) return media;
+    const { name, modelUpAxis } = meta;
+    const file = { name, mimeType: resolveMimeType(meta.mimeType || blob.type, name), blob, modelUpAxis };
     try {
         return { name, text: await importText(blob) };
     } catch (error) {
@@ -55,6 +64,14 @@ export function mountPreview(host, file, viewers) {
     }
     if (file.kind === 'unsupported') {
         unavailable(file.reason);
+    } else if (file.kind === 'text') {
+        pane.classList.add('ge-reading');
+        const note = document.createElement('p');
+        note.textContent = file.reason;
+        const text = document.createElement('pre');
+        text.tabIndex = 0;
+        text.textContent = file.text;
+        pane.append(note, text);
     } else if (file.kind === 'model' || file.kind === 'pdf') {
         pane.textContent = 'Loading preview…';
         viewers.mountEditorPreview(pane, file, signal).catch(() =>

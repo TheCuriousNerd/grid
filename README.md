@@ -79,9 +79,10 @@ before letting others edit. Share a browser panel or [screen](docs/SCREEN_SHARIN
 from the desktop app.
 
 **Edit.** Open Grid Editor from Escape, the Cyberdeck or the `editor` console
-command. Drop files onto it to open tabs. Monaco runs locally. Text changes
-stay in unencrypted profile drafts until you explicitly export a copy.
-Closing a tab preserves its draft. **Delete draft…** removes the draft only.
+command. Keep several workspaces open as tabs. Drafts save by themselves in
+your profile. **Open Folder…** edits real files on your computer, which change
+only when you press Save. Deleted files go to Grid's own [Trash](docs/GRID_EDITOR.md).
+Monaco runs locally.
 Images, audio, video, PDFs and 3D models have read-only previews where supported.
 Opening a draft does not run its code. No VS Code Server is required.
 
