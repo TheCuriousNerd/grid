@@ -1634,6 +1634,7 @@ export function ensureSettingsStyles() {
         }
         .cyb-settings-result:hover, .cyb-settings-result:focus-visible { border-color:#6366f1;outline:none; }
         .cyb-settings-result-where { font-size:11px;color:rgba(255,255,255,.55); }
+        .cyb-settings-section, [data-settings-section] { scroll-margin-top:92px; }
         .cyb-setting-found { box-shadow:0 0 0 2px #818cf8;border-radius:8px;transition:box-shadow .3s; }
 
         .cyb-settings-pane { display:flex;flex-direction:column;gap:18px; }

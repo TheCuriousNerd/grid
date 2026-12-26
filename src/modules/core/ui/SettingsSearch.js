@@ -139,7 +139,7 @@ export function listSettings(grid) {
                 : ['settings', 'modules', 'Settings › Module Settings'];
         entries.push({
             tab: place[0], view: place[1], title: section.label, where: place[2], section: null,
-            label: section.label, detail: section.description, keywords: []
+            label: section.label, sectionId: section.id, detail: section.description, keywords: []
         });
     }
     return entries.map((entry, order) => ({ ...entry, order }));
@@ -155,7 +155,13 @@ export function searchSettings(grid, query, limit = 12) {
  * ("Microphone" is both a device and a switch), so the last heading above it
  * decides. Without a match on the heading the first label still wins.
  */
-export function findSettingRow(root, { label, section, action }) {
+export function findSettingRow(root, { label, section, action, sectionId }) {
+    if (sectionId) {
+        // The heading carries the module's icon, so match the id instead.
+        const node = [...root.querySelectorAll('[data-settings-section]')]
+            .find((item) => item.dataset.settingsSection === sectionId);
+        return node ? node.closest?.('.cyb-settings-section') || node : null;
+    }
     if (action) {
         const node = [...root.querySelectorAll('.cyb-keybind-action')].find((item) => item.dataset.action === action);
         return node ? rowOf(node) : null;
@@ -193,7 +199,8 @@ export async function revealSetting(getRoot, entry, { signal, attempts = 40, wai
         const root = getRoot();
         const row = root && findSettingRow(root, entry);
         if (row) {
-            row.scrollIntoView?.({ block: 'center' });
+            // A section can be taller than the window, so show where it starts.
+            row.scrollIntoView?.({ block: entry.sectionId ? 'start' : 'center' });
             row.classList.add('cyb-setting-found');
             const control = row.querySelector?.('input, select, button');
             if (control && !control.disabled) control.focus?.({ preventScroll: true });

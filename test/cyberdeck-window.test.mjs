@@ -8760,3 +8760,23 @@ test('UI Reset All covers every preference the page shows', async (t) => {
     assert.deepEqual(harness.writes.map(({ key }) => key).sort(), shown.sort());
     pane._dispose();
 });
+
+
+test('Settings search finds a module section behind its icon and heading', async (t) => {
+    const { findSettingRow, listSettings } = await import('../src/modules/core/ui/SettingsSearch.js');
+    const harness = settingsHarness(t);
+    const registry = new SettingsRegistry(harness.grid);
+    harness.grid._settingsRegistry = registry;
+    for (const [id, icon] of [['ext.demo:first', '👋'], ['ext.demo:second', 'grid:settings']]) {
+        registry.registerSection({ id, label: 'Demo options', icon, render: () => {} }, { owner: 'ext.demo' });
+    }
+    const pane = createModuleSettingsPane(harness.grid);
+    const entries = listSettings(harness.grid).filter(({ sectionId }) => sectionId?.startsWith('ext.demo:'));
+    assert.equal(entries.length, 2);
+    for (const entry of entries) {
+        const row = findSettingRow(pane, entry);
+        assert.ok(row, entry.sectionId);
+        assert.equal(row.querySelector('[data-settings-section]').dataset.settingsSection, entry.sectionId);
+    }
+    pane._dispose?.();
+});
