@@ -10,6 +10,7 @@ import {
     resolveMimeType
 } from '../files/FileTypeSupport.js';
 import { planBatchPlacement } from '../entities/BatchPlacement.js';
+import { restoredName } from '../storage/restoredName.js';
 import { normalizeFolderColor } from './FolderColor.js';
 import {
     applySpawnData,
@@ -90,16 +91,22 @@ export class InventoryManager {
         return `inventory_${safe}.json`;
     }
 
+    // Resolves false when the write did not land.
     async _save() {
         // Serialize saves so rapid mutations can't interleave file writes.
-        this._saving = this._saving.then(() =>
-            this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), {
+        const write = this._saving.then(async () => {
+            const result = await this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), {
                 version: 1,
                 prefs: this.prefs,
                 items: this.items
-            })
-        ).catch((e) => console.warn('[Inventory] Save failed:', e));
-        await this._saving;
+            });
+            return !!result && !result.error;
+        }).catch((e) => {
+            console.warn('[Inventory] Save failed:', e);
+            return false;
+        });
+        this._saving = write;
+        return await write;
     }
 
     _changed() {
@@ -500,6 +507,86 @@ export class InventoryManager {
             removed += (await this.removeItems(group.cids, group.path)).length;
         }
         return removed;
+    }
+
+    // Delete the way the Inventory window does: into Trash, one entry per
+    // item, so a mistaken group delete can be put back piece by piece.
+    async trashRecords(records) {
+        const trash = this.grid.modules.get('core.storage')?.api?.trash;
+        if (!trash) return await this.removeRecords(records);
+        const chosen = [];
+        for (const { path, cids } of this._groupByPath(records)) {
+            const children = this.resolveFolder(path)?.children || [];
+            for (const cid of cids) {
+                const index = children.findIndex((child) => child.cid === cid);
+                if (index < 0) continue;
+                const meta = structuredClone(children[index]);
+                const from = this.listPath(path).map((crumb) => crumb.name).join(' / ');
+                chosen.push({
+                    record: { cid, path },
+                    entry: {
+                        module: 'core.inventory',
+                        kind: 'inventory-item',
+                        name: meta.name,
+                        from,
+                        size: meta.size,
+                        icon: meta.isDirectory ? 'grid:folder' : 'grid:file',
+                        payload: { meta, index, path }
+                    }
+                });
+            }
+        }
+        if (!chosen.length) return 0;
+        await trash.discard(chosen.map(({ entry }) => entry), async () => {
+            // The copy took a moment. Anything edited or moved meanwhile is
+            // no longer what was copied, so nothing is removed.
+            for (const { record, entry } of chosen) {
+                const live = this.resolveFolder(record.path)?.children?.find((child) => child.cid === record.cid);
+                if (JSON.stringify(live) !== JSON.stringify(entry.payload.meta)) {
+                    throw new Error('Inventory changed while this was moving to Trash. Try again.');
+                }
+            }
+            await this._removeSaved(chosen.map(({ record }) => record));
+            return true;
+        });
+        return chosen.length;
+    }
+
+    // One save for all of them, and everything back in place if it fails.
+    async _removeSaved(records) {
+        const removed = [];
+        for (const { cid, path } of records) {
+            const { children } = this.resolveFolder(path);
+            removed.push({ children, cid });
+        }
+        for (const entry of removed) {
+            entry.index = entry.children.findIndex((child) => child.cid === entry.cid);
+            [entry.meta] = entry.children.splice(entry.index, 1);
+        }
+        if (await this._changed()) return;
+        for (const { children, index, meta } of removed.reverse()) children.splice(index, 0, meta);
+        // A later save may already have been written without them.
+        await this._changed();
+        throw new Error('Inventory could not be saved, so nothing was deleted');
+    }
+
+    async restoreTrashItem(item, payload) {
+        const meta = structuredClone(payload?.meta);
+        if (item.kind !== 'inventory-item' || !meta?.cid) return null;
+        const path = this.nearestValidPath(payload.path || []);
+        const folder = this.resolveFolder(path);
+        const taken = (list) => (list || []).some((child) => child.cid === meta.cid || taken(child.children));
+        if (taken(this.items)) meta.cid = crypto.randomUUID();
+        const named = (name) => folder.children.some((child) => child.name === name);
+        if (named(meta.name)) meta.name = restoredName(meta.name, named, { keepExtension: !meta.isDirectory });
+        folder.children.splice(Math.min(payload.index ?? Infinity, folder.children.length), 0, meta);
+        if (!await this._changed()) {
+            const at = folder.children.indexOf(meta);
+            if (at >= 0) folder.children.splice(at, 1);
+            this.grid.modules.emit('inventory:changed', {});
+            throw new Error('Inventory could not be saved');
+        }
+        return { message: `Restored “${meta.name}” to ${folder.name}` };
     }
 
     async placeRecords(records, position = null, opts = {}) {

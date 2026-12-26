@@ -1,4 +1,5 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { editorDatabaseName } from '../core/editorDatabase.js';
 import { argon2id } from 'hash-wasm';
 
 import { normalizeAvatarModel } from '../../shared/avatar-model.js';
@@ -1125,6 +1126,9 @@ export class ProfileManager {
             }
         }
         for (const key of keys) this.storage.removeItem(key);
+        for (const prefix of prefixes) {
+            globalThis.indexedDB?.deleteDatabase(editorDatabaseName(prefix.slice(0, -1)));
+        }
     }
 
     _legacyPreferenceNamespaceBelongsTo(descriptor) {

@@ -4527,6 +4527,36 @@ test('current module artifacts require a signed destination-bound capability', a
     }), false);
 });
 
+test('a visitor cannot fetch a file that is only in Trash', async (t) => {
+    const hash = 'c'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };
+    const data = { hash, name: 'secret.txt', owner: 'local-key', shareCapability: {
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+        signature: 'signed', signer: 'local-key'
+    } };
+    const storage = makeStorage();
+    storage.blobs.set(hash, new Uint8Array([1]));
+    const { readFile } = storage.api;
+    storage.api.readFile = async (name, ...rest) => name === 'trash.json' ? { version: 1, items: [
+        { id: 'one', module: 'core.spaces', kind: 'layer', name: 'Old', payload: { entities: [{ type: 'core:file', data }] } }
+    ] } : await readFile?.call(storage.api, name, ...rest);
+    const setup = (entity) => {
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'), storage, userKey: 'local-key', entity,
+            cryptoApi: { async verify() { return true; } }
+        }));
+        t.after(() => manager.destroy());
+        return manager;
+    };
+    const placed = setup({ id: 'placed', type: 'core:file', data });
+    assert.equal(await placed._authorizeUploadHash(hash, 'visitor-key', binding), true, 'shared while it is placed');
+    const trashed = setup(null);
+    for (const space of [binding, { ...binding, layerId: 1 }, { type: 'plaza' }, { ...binding, ownerPublicKey: 'visitor-key' }]) {
+        assert.equal(await trashed._authorizeUploadHash(hash, 'visitor-key', space), false);
+    }
+});
+
 test('persisted inactive object and space component assets remain authorizable', async (t) => {
     const objectHash = 'd'.repeat(64);
     const spaceHash = 'e'.repeat(64);

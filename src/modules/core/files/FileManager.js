@@ -5906,6 +5906,16 @@ export class FileManager {
         walkInventory(inventory?.items || []);
 
         const storage = this.grid.modules.get('core.storage')?.api;
+        for (const item of storage?.trash?.list?.() || []) {
+            if (!this._valueContainsFileHash(item, hash)) continue;
+            add({
+                kind: 'trash',
+                objectId: item.id,
+                objectName: item.name,
+                label: `Trash — ${item.name}`,
+                key: `trash:${item.id}`
+            });
+        }
         const filenames = await storage?.listFiles?.() || [];
         for (const filename of filenames.filter((name) =>
             /^object_templates_[A-Za-z0-9]*\.json$/.test(name)
@@ -6211,7 +6221,7 @@ export class FileManager {
                 ? `Remove ${names} from Grid?`
                 : `Delete Grid's local copy of ${names}?`;
         const scopeText = scope === 'inventory'
-            ? 'Placed objects and local file data will stay where they are.'
+            ? 'It moves to Trash, where you can restore it for 30 days. Placed objects and local file data stay where they are.'
             : scope === 'missing'
                 ? 'Matching Inventory entries, removable space objects, Prefabs, world-save records, and Grid-managed local data will be removed. Unsupported asset attachments stay in place and remain missing. This never deletes the original file outside Grid.'
                 : 'This never deletes the original file outside Grid. The usages below will become missing until the file is recovered or downloaded again.';
@@ -7139,7 +7149,7 @@ export class FileManager {
 
         const filenames = await storage?.listFiles?.() || [];
         const manifestFiles = filenames.filter((name) =>
-            name === 'space_state.json' || name === 'plaza_state.json' ||
+            name === 'space_state.json' || name === 'plaza_state.json' || name === 'trash.json' ||
             /^inventory_[A-Za-z0-9]*\.json$/.test(name) ||
             /^object_templates_[A-Za-z0-9]*\.json$/.test(name) ||
             /^world_saves_[A-Za-z0-9]*\.json$/.test(name));

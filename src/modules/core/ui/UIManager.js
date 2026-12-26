@@ -59,7 +59,7 @@ export class UIManager {
         }
     }
 
-    showNotification(text, duration = 3000) {
+    showNotification(text, duration = 3000, action = null) {
         console.log('UIManager: showNotification called', text);
         const note = document.createElement('div');
         note.textContent = text;
@@ -72,6 +72,19 @@ export class UIManager {
         note.style.pointerEvents = 'auto';
         note.style.opacity = '0';
         note.style.transition = 'opacity 0.3s';
+        note.setAttribute?.('role', 'status');
+        if (typeof action?.onClick === 'function') {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = action.label;
+            button.style.cssText = 'margin-left:14px;padding:4px 12px;font:inherit;font-weight:700;cursor:pointer;'
+                + 'color:#c7ccff;background:transparent;border:1px solid #616cc2;border-radius:4px;';
+            button.addEventListener('click', () => {
+                note.remove();
+                action.onClick();
+            });
+            note.appendChild(button);
+        }
 
         this.notifications.appendChild(note);
 

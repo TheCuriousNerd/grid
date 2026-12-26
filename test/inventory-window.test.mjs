@@ -1395,7 +1395,7 @@ test('every tab keeps sort and view in one menu, leaving search and its actions'
     await openLocalTab(harness);
     const { root } = harness;
     for (const [{ search, menu }, buttons] of [
-        [root._invToolbar, 3], [root._localToolbar, 2], [root._templatePane._templateToolbar, 1]
+        [root._invToolbar, 4], [root._localToolbar, 2], [root._templatePane._templateToolbar, 1]
     ]) {
         const row = search.parentNode.children;
         assert.equal(row[0], search);

@@ -1280,7 +1280,7 @@ const BUILT_IN_HELP_PAGES = [
             spawn defaults, Access policy, and Components. These settings affect future placements; leaving
             a transform axis blank preserves the Prefab's ordinary placement on that axis.</p>
             <p>Select several cards and the right-click menu places the whole group — plain or linked — or
-            deletes it after a confirmation step. One Prefab failing to place never stops the rest.</p>
+            moves it to Trash after a confirmation step. One Prefab failing to place never stops the rest.</p>
             <p><strong>Place Linked</strong> creates a <strong>Linked Prefab Instance</strong> that tracks the
             definition and its revision. Local edits become inspectable property or structural
             <strong>Overrides</strong>. Right-click any linked member to inspect them, <strong>Apply</strong>
@@ -1774,30 +1774,42 @@ const BUILT_IN_HELP_PAGES = [
         id: 'grid-editor',
         icon: 'grid:code',
         title: 'Grid Editor',
-        blurb: 'Edit local drafts and preview media, PDFs and models in tabs.',
-        keywords: ['monaco', 'typescript', 'javascript', 'editor', 'code', 'draft'],
+        blurb: 'Edit drafts and folders on this computer, and restore from Trash.',
+        keywords: ['workspace', 'folder', 'trash', 'restore', 'undelete', 'monaco', 'typescript', 'javascript', 'editor', 'code', 'draft'],
         html: `
             <h3>Open the editor</h3>
             <p>Press Escape and choose <strong>Open Grid Editor</strong>, expand the Cyberdeck
             launcher group, or type <code>editor</code> in the console. The editor stays on your desktop.</p>
-            <h3>Files and tabs</h3>
-            <p>Drag files from your desktop, the world, Inventory, Local Files or the Objects list
-            into the editor. Each opens in its own tab. Originals stay where they are.</p>
-            <p>Select multiple files with <strong>Open file</strong> or right-click a local file in a space
-            or Inventory and choose <strong>Open in Grid Editor</strong>. Switch tabs to compare files.
-            Images, videos, audio, PDFs and 3D models open as temporary previews. Drag a model to rotate
-            it and scroll to zoom. If a preview fails, you can still download the original.</p>
-            <p>Close a tab with × to keep its draft in the sidebar. <strong>Delete draft…</strong> asks
-            before deleting the profile copy. Original files and Inventory copies stay intact.</p>
-            <h3>Work with drafts</h3>
-            <p>Choose <strong>+ New</strong> or <strong>Open file</strong>. Change the filename above
-            the code to pick a language, such as <code>.ts</code> or <code>.js</code>. Changes save
-            automatically in this profile on this device. Ctrl/Cmd+S saves the draft immediately.</p>
-            <p>Use <strong>Inventory</strong> to browse folders and open a copy. <strong>Copy to Inventory</strong>
-            creates a new file in the root. <strong>Download</strong> exports a copy. Your original file
-            stays unchanged. Opening a draft never installs or runs it.</p>
-            <p>Open UTF-8 text up to 512 KiB. Keep up to 32 drafts within 1 MiB of profile storage.
-            If saving fails, download your changes before leaving. Drafts are unencrypted.</p>
+            <h3>Workspaces</h3>
+            <p>Each tab along the top is a workspace. Press <strong>+</strong> for
+            <strong>New Workspace</strong>, <strong>Open Folder…</strong> and closed workspaces.
+            Double-click a tab to rename it and drag it to change the order. Drag it out of the window to
+            give it its own window, or onto another editor window to move it there.</p>
+            <p>× closes a workspace and keeps its files and unsaved text. Choose <strong>Undo</strong>, or
+            press Ctrl/Cmd+Shift+T to reopen the last one.</p>
+            <h3>Folders on this computer</h3>
+            <p><strong>Open Folder…</strong> works on real files. It needs the desktop app, Chrome or Edge.
+            You can also drop a folder on the editor. Files change only when you press
+            <strong>Save</strong> (Ctrl/Cmd+S) or <strong>Save All</strong> (Ctrl/Cmd+Alt+S). A dot marks
+            unsaved text. <strong>Find File</strong> is Ctrl/Cmd+P. Right-click a file for more actions.</p>
+            <p>If another program changed the file, Grid saves nothing and lets you compare first.
+            After a restart, press <strong>Reconnect</strong> to use the folder again. In the desktop app,
+            <strong>Cyberdeck → Settings → UI → General → Grid Editor</strong> can stop that question. Installed modules
+            could then use those folders without you being asked.</p>
+            <h3>Workspaces kept in Grid</h3>
+            <p>Drafts and new workspaces save by themselves in this profile on this device. Choose
+            <strong>+ New</strong>, or drop files from your desktop, the world, Inventory or the Objects list.
+            Grid opens a copy, and the original stays unchanged. Change the filename above the code to pick a
+            language, such as <code>.ts</code> or <code>.js</code>.</p>
+            <p>Images, videos, audio, PDFs and 3D models open as previews. <strong>Copy to Inventory</strong> and
+            <strong>Download</strong> export a copy. Right-click a workspace and choose
+            <strong>Save to Folder…</strong> to turn it into real files. Opening a file never runs it.</p>
+            <p>A workspace holds up to 32 files and 1 MiB. Text is stored unencrypted.</p>
+            <h3>Trash</h3>
+            <p>Deleted files, drafts, workspaces, Inventory items, prefabs, world saves and layers go to Grid’s
+            <strong>Trash</strong> for 30 days. Choose <strong>Undo</strong> right away, or open Trash from the
+            editor, Inventory or the <code>trash</code> command and restore them later. This is not your
+            computer’s Trash. <strong>Empty Trash</strong> deletes for good.</p>
         `
     },
     {

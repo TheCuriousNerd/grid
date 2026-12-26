@@ -41,6 +41,7 @@ export const WINDOW_LAUNCHERS = Object.freeze([
         key: 'inventory', label: 'Inventory', icon: 'backpack', action: 'toggleInventory',
         slot: { corner: 'bottom-right', axis: 'vertical', index: 2 }
     },
+    { key: 'trash', label: 'Trash', icon: 'delete', uiAPI: 'openTrash', groupUnder: 'inventory' },
     { key: 'network', label: 'Network', icon: 'network', action: 'toggleNetworkPanel', groupUnder: 'cyberdeck' },
     {
         key: 'space-map', label: 'Space Map', icon: 'world', action: 'toggleSpaceMap',
@@ -80,7 +81,7 @@ export const WINDOW_LAUNCHERS = Object.freeze([
  * layout the corner model was built for: a column and a row growing inward
  * from the bottom-right, alongside the chat and microphone circles; Help and
  * Screen Share down the top right; Console in the bottom-left corner. Windows
- * that belong together travel as groups behind one face — Objects behind
+ * that belong together travel as groups behind one face — Objects and Trash behind
  * Inventory, Network, Web Browser, Grid Editor and Broadcast behind the Cyberdeck, Party behind
  * Friends — so the screen of doors stays compact.
  *

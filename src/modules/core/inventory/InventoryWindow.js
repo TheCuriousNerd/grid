@@ -1174,9 +1174,20 @@ export class InventoryWindow {
                 setView: (value) => this.manager.setPref('view', value)
             });
         });
-        bar.append(search, newFolderBtn, this._makeAddFilesButton(root), menu);
+        bar.append(search, newFolderBtn, this._makeAddFilesButton(root), this._makeTrashButton(), menu);
         root._invToolbar = { search, menu };
         return bar;
+    }
+
+    _makeTrashButton() {
+        const button = document.createElement('button');
+        button.className = 'ginv-btn';
+        button.type = 'button';
+        setGridIcon(button, 'delete', { size: 17 });
+        button.setAttribute('aria-label', 'Open Trash');
+        button.title = 'Open Trash';
+        button.addEventListener('click', () => this.grid.modules.get('core.ui')?.api?.openTrash?.());
+        return button;
     }
 
     _clearSearch(root) {
@@ -2397,9 +2408,12 @@ export class InventoryWindow {
                                 ?.confirmFileDeletion?.(files, { scope: 'inventory' });
                             if (!review?.confirmed) return;
                         }
-                        const removed = await this.manager.removeRecords(selected);
-                        ui?.api?.showNotification?.(
-                            `Deleted ${removed} item${removed === 1 ? '' : 's'} from inventory`, 2500);
+                        try {
+                            await this.manager.trashRecords(selected);
+                        } catch (error) {
+                            ui?.api?.showNotification?.(
+                                `Nothing was deleted. ${error?.message || 'Trash is unavailable'}`, 5000);
+                        }
                     }
                 }]
             }
