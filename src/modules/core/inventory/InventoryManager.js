@@ -171,6 +171,7 @@ export class InventoryManager {
     }
 
     async addFile(file, path = [], options = {}) {
+        const isCurrent = this._importContext();
         const stored = await this.grid.modules.get('core.files')?.api?.storeFile?.(file, options);
         if (!stored?.hash) return null;
         const meta = {
@@ -179,14 +180,36 @@ export class InventoryManager {
             isDirectory: false,
             addedAt: Date.now()
         };
-        // The folder may have been moved or deleted while a large file stored.
-        const added = await this.addItems([meta], this.nearestValidPath(path));
-        return added ? meta : null;
+        return await this._addStoredItem(meta, path, isCurrent) ? meta : null;
+    }
+
+    // Whether this manager still owns the Inventory it had when an import
+    // began. Storing bytes can take minutes; a reload or profile switch in the
+    // meantime must not let a retired manager write to its successor's store.
+    _importContext() {
+        const filename = this._storeFilename();
+        return () => this.loaded !== false && this._storeFilename() === filename;
+    }
+
+    // Returns false, leaving nothing behind, when the item could not be saved.
+    async _addStoredItem(meta, path, isCurrent) {
+        try {
+            // The folder may have been moved or deleted while a large file
+            // stored, so find where it goes only when writing.
+            await this._recordStoredItem(meta, () => this.nearestValidPath(path), () => {
+                if (!isCurrent()) throw new Error('Inventory changed during the import');
+            });
+            return true;
+        } catch (error) {
+            console.warn(`[Inventory] Could not add ${meta.name}:`, error?.message || error);
+            return false;
+        }
     }
 
     // Store a folder from the user's computer, subfolders included. Returns
     // { meta, stats } or null when nothing was added.
     async addDirectory(entry, path = []) {
+        const isCurrent = this._importContext();
         let meta = null;
         const result = await this.grid.modules.get('core.files')?.api
             ?.storeDirectory?.(entry, async ({ name, children }) => {
@@ -198,7 +221,7 @@ export class InventoryManager {
                     addedAt: Date.now(),
                     children
                 };
-                return await this.addItems([meta], this.nearestValidPath(path));
+                return await this._addStoredItem(meta, path, isCurrent);
             });
         return result ? { meta, stats: result.stats } : null;
     }
@@ -226,8 +249,20 @@ export class InventoryManager {
         check();
         if (!stored?.hash) throw new Error('Asset import did not store a file');
         const meta = { ...stored, cid: crypto.randomUUID(), isDirectory: false, addedAt: Date.now() };
+        return await this._recordStoredItem(meta, () => path, check);
+    }
+
+    // Add one item whose bytes are already stored, showing it only once it is
+    // saved. `check` throws when the caller's context is gone; `pathNow` names
+    // the folder at the moment of writing. A failed save leaves no trace.
+    async _recordStoredItem(meta, pathNow, check) {
+        const items = this.items;
+        const filename = this._storeFilename();
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const saveFile = storage?.saveFile;
         const operation = this._saving.catch(() => {}).then(async () => {
             check();
+            const path = pathNow();
             const folder = this.resolveFolder(path);
             if (!folder) throw new Error('The Inventory folder no longer exists');
             const snapshot = () => JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items }));
@@ -403,10 +438,9 @@ export class InventoryManager {
         const moving = source.children.filter((c) => wanted.has(c.cid));
         if (!moving.length) return 0;
 
-        source.children = source.children.filter((c) => !wanted.has(c.cid));
-        // resolveFolder returned the root wrapper for [] — write back through
-        // the real array reference in that case.
-        if (!fromPath.length) this.items = source.children;
+        // In place: an import being saved holds on to these same arrays.
+        source.children.splice(0, source.children.length,
+            ...source.children.filter((c) => !wanted.has(c.cid)));
         target.children.push(...moving);
         await this._changed();
         return moving.length;

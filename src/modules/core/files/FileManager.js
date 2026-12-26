@@ -844,7 +844,8 @@ export class FileManager {
             referenceCaptureKey
         });
         const hash = typeof stored === 'string' ? stored : stored?.hash;
-        if (!hash || this._destroyed) return null;
+        // A reload retires this manager, but the caller still wants its file.
+        if (!hash || (this._destroyed && !this._reloading)) return null;
         this._emit('storage-changed', { reason: 'stored', hashes: [hash] });
 
         const mimeType = resolveMimeType(file.type, file.name);
@@ -887,7 +888,10 @@ export class FileManager {
                 completedByPath: work.completedByPath,
                 rollbackCandidates: work.rollbackCandidates
             });
-            if (this._destroyed) return null;
+            // A core.files reload retires this manager but not the import: the
+            // bytes are shared and the replacement protects them (it adopts
+            // _directoryStores). Only a real unload aborts.
+            if (this._lifecycleAbort.signal.aborted) return null;
             committed = await commit({ name: entry.name, children }) !== false;
             if (!committed) return null;
             this._emit('storage-changed', {
@@ -897,8 +901,11 @@ export class FileManager {
             return { name: entry.name, children, stats };
         } finally {
             this._directoryStores.delete(work);
-            if (!committed && work.rollbackCandidates.length && !this._destroyed) {
-                void this._runBlobGC(work.rollbackCandidates)
+            if (!committed && work.rollbackCandidates.length) {
+                // Ask the live manager after a reload: only it knows what has
+                // been added since.
+                const live = this.grid.modules.get('core.files')?.manager || this;
+                void live._runBlobGC(work.rollbackCandidates)
                     .catch((error) => console.warn('[Files] Directory rollback failed:', error));
             }
         }

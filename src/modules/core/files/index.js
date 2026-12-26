@@ -196,6 +196,11 @@ export default {
             if (previous.blobsByHash) this.manager.blobsByHash = previous.blobsByHash;
             if (previous.metrics) this.manager.metrics = previous.metrics;
             if (previous.policy) this.manager.policy = previous.policy;
+            // Folder imports in flight finish on the manager that began them;
+            // sharing the set keeps their bytes safe from this one's cleanup.
+            if (previous.directoryStores instanceof Set) {
+                this.manager._directoryStores = previous.directoryStores;
+            }
             if (previous.localIngests instanceof Map) {
                 // Keep the exact records: they own the active AbortController,
                 // raw storage/directory Promise, progress state, and rollback
@@ -474,6 +479,7 @@ export default {
                 metrics: this.manager.metrics,
                 policy: this.manager.policy,
                 localIngests: this.manager.localIngests,
+                directoryStores: this.manager._directoryStores,
                 pendingDirectorySpawns: this.manager.pendingDirectorySpawns,
                 autoDownloadQueue: [...this.manager.autoDownloadQueue.values()]
                     .map((queued) => ({ ...queued })),

@@ -5,7 +5,6 @@
 // so a group looks the same wherever it came from.
 export const BATCH_PLACEMENT_SPACING = 1.2;
 export const BATCH_PLACEMENT_COLUMNS = 4;
-const MAX_SHIFT_ROWS = 6;
 
 function placementAxes(grid) {
     const pose = grid?.modules?.get?.('core.scene')?.api
@@ -66,14 +65,19 @@ export function planBatchPlacement(grid, base, count = 1, { multiplier } = {}) {
         };
     });
 
-    const occupied = placedPositions(grid);
+    const occupied = placedPositions(grid).filter((position) =>
+        Math.abs(position.y - origin.y) < spacing);
     const isFree = (spots) => spots.every((spot) => occupied.every((position) =>
         Math.hypot(position.x - spot.x, position.y - spot.y, position.z - spot.z)
             >= spacing * 0.75));
     // Nearest sideways gap first, then a row further along. Half steps let an
     // even-sized group sit flush beside an odd one.
     const maxShift = Math.max(2, columns);
-    for (let row = 0; row < MAX_SHIFT_ROWS; row++) {
+    // One item can block at most two rows, so this many always reaches a free
+    // one however crowded the spot is.
+    const groupRows = Math.ceil(total / BATCH_PLACEMENT_COLUMNS);
+    const lastRow = occupied.length * (groupRows + 1);
+    for (let row = 0; row <= lastRow; row++) {
         for (let step = 0; step <= maxShift; step += 0.5) {
             for (const shift of step ? [step, -step] : [0]) {
                 const spots = layout(shift, row);

@@ -51,7 +51,7 @@ test('a group lines up across the view whichever way the user faces', () => {
 test('placing again from the same spot never stacks on what is already there', () => {
     const entities = [];
     const grid = makeGrid({ entities });
-    for (let index = 0; index < 12; index++) {
+    for (let index = 0; index < 60; index++) {
         const [spot] = planBatchPlacement(grid, { x: 0, y: 1, z: 0 }, 1);
         for (const { position } of entities) {
             assert.ok(Math.hypot(position.x - spot.x, position.z - spot.z) > 0.5);
@@ -180,11 +180,13 @@ test('adding computer files stores them and never spawns anything', async () => 
     };
     const grid = { modules: {
         emit() {},
-        get: (id) => id === 'core.files' ? { api: files }
+        get: (id) => id === 'core.storage' ? { api: { saveFile: async () => true } }
+            : id === 'core.files' ? { api: files }
             : id === 'core.ui' ? { api: { showNotification: (text) => notices.push(text) } } : null
     } };
     const manager = Object.assign(Object.create(InventoryManager.prototype), {
-        grid, items: [{ cid: 'folder', name: 'Folder', isDirectory: true, children: [] }], _changed: async () => {}
+        grid, items: [{ cid: 'folder', name: 'Folder', isDirectory: true, children: [] }],
+        prefs: {}, loaded: true, _saving: Promise.resolve()
     });
     const win = Object.assign(Object.create(InventoryWindow.prototype), { grid, manager });
     const dropped = {
@@ -226,6 +228,87 @@ test('a stored folder is protected until recorded and rolled back if refused', a
     assert.equal(await manager.storeDirectory(entry, () => false), null);
     assert.equal(rollbacks.length, 1);
     assert.equal(manager._directoryStores.size, 0);
+});
+
+function makeFolderImport({ saveFile = async () => true } = {}) {
+    const hash = 'c'.repeat(64);
+    const rollbacks = [];
+    const modules = { 'core.storage': { api: { saveFile } } };
+    const grid = { modules: { get: (id) => modules[id] || null, emit() {} } };
+    const files = new FileManager(grid);
+    files._runBlobGC = async (candidates) => { rollbacks.push(candidates); };
+    modules['core.files'] = {
+        manager: files,
+        api: { storeDirectory: (...args) => files.storeDirectory(...args) }
+    };
+    let finish;
+    files._ingestDirectoryEntry = (_entry, _stats, options) => new Promise((resolve, reject) => {
+        options.completedByPath.set('/Trip/a.txt', { hash });
+        options.rollbackCandidates.push({ hash, rollbackToken: 'token' });
+        options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+        finish = () => resolve([{ cid: 'a', name: 'a.txt', hash }]);
+    });
+    const inventory = Object.assign(new InventoryManager(grid), { items: [], loaded: true });
+    return {
+        grid, modules, files, inventory, rollbacks,
+        finish: () => finish(),
+        start: () => inventory.addDirectory({ name: 'Trip', isDirectory: true })
+    };
+}
+
+test('a folder import finishes across a core.files reload', async () => {
+    const run = makeFolderImport();
+    const pending = run.start();
+    run.files.destroy({ reloading: true });
+    const replacement = new FileManager(run.grid);
+    replacement._directoryStores = run.files._directoryStores;
+    run.modules['core.files'].manager = replacement;
+    assert.equal(replacement._directoryStores.size, 1, 'the replacement protects the bytes');
+    run.finish();
+    assert.equal((await pending).meta.name, 'Trip');
+    assert.deepEqual(run.inventory.items.map((item) => item.name), ['Trip']);
+    assert.equal(run.rollbacks.length, 0);
+});
+
+test('unloading core.files mid-import gives the bytes back', async () => {
+    const run = makeFolderImport();
+    const pending = run.start();
+    run.files.destroy();
+    await assert.rejects(pending);
+    assert.equal(run.rollbacks.length, 1);
+    assert.deepEqual(run.inventory.items, []);
+});
+
+test('a retired Inventory never writes into its replacement', async () => {
+    let saves = 0;
+    const run = makeFolderImport({ saveFile: async () => { saves++; return true; } });
+    const pending = run.start();
+    run.inventory.destroy();
+    run.finish();
+    assert.equal(await pending, null);
+    assert.deepEqual(run.inventory.items, [], 'the replacement shares this array');
+    assert.equal(saves, 0);
+    assert.equal(run.rollbacks.length, 1);
+});
+
+test('a folder that could not be saved is not reported as added', async () => {
+    const run = makeFolderImport({ saveFile: async () => { throw new Error('disk full'); } });
+    const pending = run.start();
+    run.finish();
+    assert.equal(await pending, null);
+    assert.deepEqual(run.inventory.items, []);
+    assert.equal(run.rollbacks.length, 1);
+});
+
+test('rearranging Inventory during an import does not lose the import', async () => {
+    const run = makeFolderImport();
+    run.inventory.items.push(
+        { cid: 'f', name: 'F', isDirectory: true, children: [] }, { cid: 'x', name: 'x' });
+    const pending = run.start();
+    await run.inventory.moveItems(['x'], [], ['f']);
+    run.finish();
+    assert.ok(await pending);
+    assert.deepEqual(run.inventory.items.map((item) => item.name), ['F', 'Trip']);
 });
 
 test('the picker opens at once and settles on choose or cancel', async () => {
