@@ -769,6 +769,7 @@ export function createNavigationObstacleComponentDefinition() {
         displayName: 'Navigation Obstacle',
         description: 'Makes moving objects find a way around this one.',
         keywords: ['avoid', 'block', 'path'],
+        essentials: ['navigationMesh', 'shape', 'sizeX', 'sizeY', 'sizeZ', 'radius'],
         category: 'Navigation', targets: ['object'], allowMultiple: true,
         defaultProperties: {
             navigationMesh: null, enabled: true, shape: 'box',
@@ -800,6 +801,8 @@ export function createNavigationAgentComponentDefinition() {
         displayName: 'Navigation Agent',
         description: 'Walks the object along a path, around obstacles.',
         keywords: ['walk', 'path', 'npc', 'move', 'follow'],
+        essentials: ['navigationMesh', 'destinationMode', 'targetObject', 'destinationX', 'destinationY',
+            'destinationZ', 'speed', 'stoppingDistance'],
         category: 'Navigation', targets: ['object'], allowMultiple: false,
         defaultProperties: {
             navigationMesh: null, enabled: true, destinationMode: 'none', targetObject: null,
@@ -866,6 +869,7 @@ export function createPerceptionComponentDefinition() {
         displayName: 'AI Perception',
         description: 'Lets this object see and hear nearby people and things.',
         keywords: ['see', 'hear', 'sense', 'detect', 'notice', 'vision'],
+        essentials: ['range', 'fieldOfViewDegrees', 'requireLineOfSight', 'tags'],
         category: 'AI', targets: ['object'], allowMultiple: true,
         defaultProperties: {
             enabled: true, range: 15, minDistance: 0, fieldOfViewDegrees: 120,
@@ -905,6 +909,7 @@ export function createBehaviorTreeComponentDefinition() {
         displayName: 'Behavior Tree / State Graph',
         description: 'Lets an AI plan decide what to do next.',
         keywords: ['ai', 'npc', 'brain', 'enemy', 'decide'],
+        essentials: ['asset', 'blackboard', 'perceptionSensor'],
         category: 'AI', targets: ['object', 'space'], allowMultiple: true,
         defaultProperties: {
             asset: {

@@ -899,6 +899,7 @@ export function createModelAnimationComponentDefinition() {
         displayName: 'Model Animation',
         description: 'Plays the animations that came with a 3D model.',
         keywords: ['walk', 'dance', 'clip', 'animate', 'character'],
+        essentials: ['animationAsset', 'clip', 'autoplay', 'loop', 'speed'],
         category: 'Animation',
         targets: ['object'],
         runtimeScope: 'visible',

@@ -953,6 +953,7 @@ export function createAudioSourceComponentDefinition() {
         displayName: 'Audio Source',
         description: 'Plays a sound or music.',
         keywords: ['sound', 'music', 'audio', 'song', 'noise', 'speaker', 'radio', 'play'],
+        essentials: ['asset', 'volume', 'loop', 'autoplay', 'spatial', 'maxDistance'],
         category: 'Media',
         targets: ['object', 'space'],
         allowMultiple: true,

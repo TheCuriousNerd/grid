@@ -266,6 +266,7 @@ export function createLightComponentDefinition() {
         displayName: 'Light',
         description: 'Shines light from this object.',
         keywords: ['lamp', 'torch', 'shine', 'spotlight', 'bright', 'glow', 'sun'],
+        essentials: ['lightType', 'color', 'intensity', 'distance', 'angle', 'castShadow'],
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',

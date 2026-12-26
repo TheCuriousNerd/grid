@@ -69,6 +69,13 @@ function normalizeKeywords(keywords) {
     return [...new Set(cleaned)].slice(0, 40);
 }
 
+/** Settings shown first, in this order. The rest wait under More settings. */
+function normalizeEssentials(essentials, propertySchema) {
+    if (!Array.isArray(essentials)) return [];
+    return [...new Set(essentials)].filter((key) =>
+        typeof key === 'string' && Object.prototype.hasOwnProperty.call(propertySchema || {}, key));
+}
+
 /**
  * Owner-aware registry for serializable GRID component definitions.
  *
@@ -136,6 +143,7 @@ export class ComponentRegistry {
             type,
             targets,
             keywords: normalizeKeywords(definition.keywords),
+            essentials: normalizeEssentials(definition.essentials, propertySchema),
             runtimeScope: ['active', 'visible', 'background'].includes(definition.runtimeScope)
                 ? definition.runtimeScope
                 : 'active',

@@ -96,6 +96,8 @@ provide:
 - `type` and positive integer `version`
 - `displayName`, `description`, and `category`
 - optional `keywords`: everyday search words, most relevant first
+- optional `essentials`: the property keys shown first, in order; the rest wait
+  under **More settings**
 - `targets`: `object`, `space`, or both
 - `allowMultiple`
 - `defaultProperties`
@@ -1904,7 +1906,15 @@ typing only when its schema sets `livePreview: true`, because a half-typed
 address or name can start a download or break a reference. Focus stays in
 place through the rebuild after a commit, so Tab moves from X to Y to Z.
 
-Each component card has **Copy**, and every object/space component editor has
+A card shows its name, an **On** switch, and a **⋮** menu with **Copy**, **Show
+details** (type, version, ID, and timings), and **Remove**, which asks first
+and can be undone. When a definition lists `essentials`, the card opens with those
+settings and folds the rest into **More settings**. A dot marks changed values
+inside, and the section opens by itself when the component has an error. A
+definition without `essentials` shows every setting, as before. Scheduler
+timings appear on the card only when the component has been stopped or failed.
+
+The **⋮** menu of each card has **Copy**, and every object/space component editor has
 **Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
 the system clipboard when browser permission allows it. Paste accepts only an
 installed component type compatible with the target and current edit
@@ -1912,7 +1922,7 @@ permissions; it prepares referenced assets, enforces `allowMultiple`, creates
 fresh component/action IDs, remaps self-references, and preserves enabled state.
 
 Every editable field with a declared default has a local **Reset** control.
-Slider scrubbing applies a debounced live runtime preview and records one undo
+Slider scrubbing applies a throttled live runtime preview and records one undo
 entry when the scrub completes. Add, paste, remove, reorder, enable, and property
 changes also share the ordinary 100-entry world undo/redo history. Asset slots
 accept compatible drags from Inventory or local Grid storage, and object

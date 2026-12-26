@@ -540,6 +540,8 @@ export class ComponentEditor {
         this._thumbObjectUrls = new Set();
         this._thumbObservers = new Set();
         this._openGroups = new Map();
+        this._detailsOpen = new Set();
+        this._confirmationLifetime = new AbortController();
         this._externalActionTargets = new Set();
         this._actionDrafts = new Map();
         this._gradientSelections = new Map();
@@ -607,7 +609,12 @@ export class ComponentEditor {
             .ce-expand { width:22px;height:22px;padding:0;border:0;background:transparent;color:#cbd5e1;cursor:pointer;font-size:11px; }
             .ce-card-title { min-width:0;flex:1;cursor:pointer; }
             .ce-card-name { display:block;color:#f8fafc;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
-            .ce-card-meta { display:block;color:#64748b;font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+            .ce-more { flex:none;width:26px;height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer; }
+            .ce-more:hover, .ce-more:focus-visible { background:rgba(99,102,241,.24);color:#e0e7ff; }
+            .ce-details { margin:0;display:grid;grid-template-columns:auto 1fr;gap:3px 10px;padding:7px 8px;border-radius:6px;background:rgba(2,6,23,.45);font-size:10px; }
+            .ce-details dt { color:#64748b; }
+            .ce-details dd { margin:0;color:#cbd5e1;overflow-wrap:anywhere;user-select:text; }
+            .ce-group.ce-more-settings > summary { color:#94a3b8;font-size:11px;text-transform:none;letter-spacing:0; }
             .ce-switch { display:inline-flex;align-items:center;gap:4px;color:#94a3b8;font-size:10px; }
             .ce-switch input { accent-color:#6366f1; }
             .ce-card-body { border-top:1px solid rgba(255,255,255,.1);padding:9px;display:flex;flex-direction:column;gap:9px; }
@@ -801,6 +808,7 @@ export class ComponentEditor {
 
     destroy() {
         this._destroyed = true;
+        this._confirmationLifetime.abort();
         this._setEditorFocus(null);
         this._draggedComponentId = null;
         this._disposeThumbnailObservers();
@@ -1479,16 +1487,7 @@ export class ComponentEditor {
         const name = document.createElement('span');
         name.className = 'ce-card-name';
         name.textContent = definition?.displayName || humanize(component.type) || 'Unknown component';
-        const meta = document.createElement('span');
-        meta.className = 'ce-card-meta';
-        const shortId = String(component.id || '').slice(0, 8);
-        meta.textContent = [
-            component.type,
-            `v${component.version ?? definition?.version ?? '?'}`,
-            shortId || null
-        ].filter(Boolean).join(' · ');
-        if (component.id) meta.title = `Component ID: ${component.id}`;
-        title.append(name, meta);
+        title.appendChild(name);
         const toggleExpanded = () => {
             if (expanded) {
                 this.expanded.delete(component.id);
@@ -1530,48 +1529,23 @@ export class ComponentEditor {
         enabledText.textContent = 'On';
         enabled.append(enabledBox, enabledText);
 
-        const copy = document.createElement('button');
-        copy.className = 'ce-btn';
-        copy.type = 'button';
-        copy.textContent = 'Copy';
-        copy.disabled = !stableId;
-        copy.title = stableId
-            ? `Copy ${name.textContent}`
-            : 'Only components with a unique stable ID can be copied.';
-        copy.setAttribute('aria-label', `Copy ${name.textContent}`);
-        copy.addEventListener('click', () => this._copyComponent(component, name.textContent));
-
-        const remove = document.createElement('button');
-        remove.className = 'ce-btn danger';
-        remove.type = 'button';
-        remove.textContent = 'Remove';
-        remove.disabled = !canTarget;
-        remove.setAttribute('aria-label', `Remove ${name.textContent}`);
-        remove.addEventListener('click', () => {
-            if (!remove.dataset.armed) {
-                remove.dataset.armed = '1';
-                remove.textContent = 'Confirm';
-                remove.setAttribute('aria-label', `Confirm removing ${name.textContent}`);
-                const timer = setTimeout(() => {
-                    this._timers.delete(timer);
-                    if (!remove.isConnected) return;
-                    delete remove.dataset.armed;
-                    remove.textContent = 'Remove';
-                    remove.setAttribute('aria-label', `Remove ${name.textContent}`);
-                }, 2500);
-                this._timers.add(timer);
-                return;
-            }
-            this.expanded.delete(component.id);
-            void this._mutate(
-                (expectedRevision) => this._api().removeComponent(
-                    this.target,
-                    component.id,
-                    expectedRevision ? { expectedRevision } : {}
-                ),
-                `Removed ${name.textContent}`);
+        const more = document.createElement('button');
+        more.className = 'ce-more';
+        more.type = 'button';
+        setGridIcon(more, 'more', { size: 16 });
+        more.title = 'Copy, remove, or show details';
+        more.setAttribute('aria-label', `More for ${name.textContent}`);
+        more.setAttribute('aria-haspopup', 'menu');
+        more.addEventListener('click', () => {
+            const rect = more.getBoundingClientRect();
+            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+                rect.left,
+                rect.bottom + 4,
+                this._cardMenuItems(component, { name: name.textContent, stableId, canTarget }),
+                { source: 'component-card' }
+            );
         });
-        head.append(drag, expand, title, enabled, copy, remove);
+        head.append(drag, expand, title, enabled, more);
         card.appendChild(head);
 
         if (!expanded) return card;
@@ -1583,6 +1557,8 @@ export class ComponentEditor {
             description.textContent = definition.description;
             body.appendChild(description);
         }
+
+        if (this._detailsOpen.has(component.id)) body.appendChild(this._buildDetails(component, definition));
 
         if (!definition) {
             body.appendChild(this._message(
@@ -1614,29 +1590,9 @@ export class ComponentEditor {
         for (const message of [...validationMessages(validation), ...statusMessages(runtimeStatus)]) {
             body.appendChild(this._message(message.kind, message.text));
         }
-        try {
-            const profile = this._api().getComponentProfile?.(component.id);
-            if (profile) {
-                const phases = profile.phases?.join(' → ') || 'idle';
-                const average = Number(profile.timing?.averageMs || 0).toFixed(2);
-                const last = Number(profile.timing?.lastMs || 0).toFixed(2);
-                const scheduler = this._message(
-                    profile.status === 'error' || profile.status === 'disabled' ? 'warning' : 'info',
-                    `Scheduler · ${phases} · ${last} ms last / ${average} ms avg · ` +
-                    `${profile.updateCount || 0} runs · ${profile.status || 'ready'}`
-                );
-                scheduler.classList.add('ce-scheduler-profile');
-                scheduler.title = [
-                    `${profile.assetLeases || 0} asset leases`,
-                    `${profile.particles || 0} particles`,
-                    `${profile.drawCalls || 0} draw calls`,
-                    `${profile.events?.queued || 0} queued events`,
-                    `${profile.network?.messages || 0} network messages`
-                ].join(' · ');
-                body.appendChild(scheduler);
-            }
-        } catch {
-            // Profiler presentation is diagnostic-only and must never prevent editing.
+        const profile = this._componentProfile(component);
+        if (['error', 'disabled'].includes(profile?.status) && !this._detailsOpen.has(component.id)) {
+            body.appendChild(this._message('warning', this._profileSummary(profile)));
         }
 
         if (versionMismatch) {
@@ -1665,7 +1621,18 @@ export class ComponentEditor {
             empty.textContent = 'This component has no editable properties.';
             body.appendChild(empty);
         }
-        this._appendFieldSections(body, component, definition, entries, components);
+        const essentials = new Set(definition.essentials || []);
+        const visible = new Map(entries);
+        const rest = entries.filter(([key]) => !essentials.has(key));
+        // One leftover setting is shorter than a heading that hides it.
+        if (!essentials.size || rest.length < 2) {
+            this._appendFieldSections(body, component, definition, entries, components);
+        } else {
+            for (const key of essentials) {
+                if (!visible.has(key)) continue;
+                body.appendChild(this._buildField(component, definition, key, visible.get(key), components));
+            }
+        }
         if (runtimeControls.length) {
             const runtime = document.createElement('div');
             runtime.className = 'ce-runtime-controls';
@@ -1675,8 +1642,121 @@ export class ComponentEditor {
             }
             if (runtime.children.length) body.appendChild(runtime);
         }
+        if (essentials.size && rest.length >= 2) {
+            body.appendChild(this._buildFieldGroup(
+                component,
+                definition,
+                { name: 'More settings', entries: rest },
+                components,
+                { more: true, open: validation?.valid === false }
+            ));
+        }
         card.appendChild(body);
         return card;
+    }
+
+    _cardMenuItems(component, { name, stableId, canTarget }) {
+        const detailsOpen = this._detailsOpen.has(component.id);
+        return [
+            {
+                label: 'Copy',
+                icon: 'grid:copy',
+                disabled: !stableId,
+                action: () => this._copyComponent(component, name)
+            },
+            {
+                label: detailsOpen ? 'Hide details' : 'Show details',
+                icon: 'grid:info',
+                disabled: !stableId,
+                action: () => {
+                    if (detailsOpen) this._detailsOpen.delete(component.id);
+                    else {
+                        this._detailsOpen.add(component.id);
+                        this.expanded.add(component.id);
+                    }
+                    this.render();
+                }
+            },
+            { separator: true },
+            {
+                label: 'Remove',
+                icon: 'grid:delete',
+                disabled: !canTarget,
+                action: () => void this._confirmRemove(component, name)
+            }
+        ];
+    }
+
+    async _confirmRemove(component, name) {
+        const current = () => JSON.stringify(
+            this._components().find((candidate) => candidate.id === component.id) || null);
+        const asked = current();
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `Remove ${name}?`,
+            message: 'Its settings go with it. You can undo this.',
+            confirmLabel: 'Remove',
+            signal: this._confirmationLifetime.signal
+        });
+        // The object can change, or be taken over, while the question is open.
+        const found = current();
+        if (!confirmed || this._destroyed || this.readOnly || found === 'null') return;
+        if (found !== asked) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `${name} changed while you were deciding, so it was not removed.`, 3000);
+            return;
+        }
+        this.expanded.delete(component.id);
+        await this._mutate(
+            (expectedRevision) => this._api().removeComponent(
+                this.target,
+                component.id,
+                expectedRevision ? { expectedRevision } : {}
+            ),
+            `Removed ${name}`
+        );
+    }
+
+    // Diagnostic-only: a profiler failure must never prevent editing.
+    _componentProfile(component) {
+        try {
+            return this._api().getComponentProfile?.(component.id) || null;
+        } catch {
+            return null;
+        }
+    }
+
+    _profileSummary(profile) {
+        const ms = (value) => Number(value || 0).toFixed(2);
+        return `Scheduler · ${profile.phases?.join(' → ') || 'idle'} · ` +
+            `${ms(profile.timing?.lastMs)} ms last / ${ms(profile.timing?.averageMs)} ms avg · ` +
+            `${profile.updateCount || 0} runs · ${profile.status || 'ready'}`;
+    }
+
+    _buildDetails(component, definition) {
+        const list = document.createElement('dl');
+        list.className = 'ce-details';
+        const add = (term, value) => {
+            const dt = document.createElement('dt');
+            dt.textContent = term;
+            const dd = document.createElement('dd');
+            dd.textContent = value;
+            list.append(dt, dd);
+        };
+        add('Type', component.type);
+        add('Version', String(component.version ?? definition?.version ?? '?'));
+        add('ID', component.id);
+        const profile = this._componentProfile(component);
+        if (profile) {
+            add('Running', this._profileSummary(profile));
+            add('In use', [
+                `${profile.assetLeases || 0} asset leases`,
+                `${profile.particles || 0} particles`,
+                `${profile.drawCalls || 0} draw calls`,
+                `${profile.events?.queued || 0} queued events`,
+                `${profile.network?.messages || 0} network messages`
+            ].join(' · '));
+        }
+        return list;
     }
 
     // Fields that declare a `group` render inside one collapsible section per
@@ -1711,8 +1791,8 @@ export class ComponentEditor {
         }
     }
 
-    _buildFieldGroup(component, definition, section, components) {
-        const stateKey = `${component.id}:${section.name}`;
+    _buildFieldGroup(component, definition, section, components, { more = false, open = null } = {}) {
+        const stateKey = `${component.id}:${more ? '\0more' : section.name}`;
         const modified = section.entries.some(([key, schema]) => {
             if (!Object.prototype.hasOwnProperty.call(component.properties || {}, key)) return false;
             const ownedKeys = schema.editor === 'direction3d' && Array.isArray(schema.keys)
@@ -1729,9 +1809,9 @@ export class ComponentEditor {
             });
         });
         const group = document.createElement('details');
-        group.className = 'ce-group';
+        group.className = `ce-group${more ? ' ce-more-settings' : ''}`;
         const stored = this._openGroups.get(stateKey);
-        group.open = stored !== undefined ? stored : modified;
+        group.open = stored ?? open ?? modified;
         const summary = document.createElement('summary');
         const title = document.createElement('span');
         title.textContent = section.name;
@@ -1747,8 +1827,11 @@ export class ComponentEditor {
         }
         const groupBody = document.createElement('div');
         groupBody.className = 'ce-group-body';
-        for (const [key, schema] of section.entries) {
-            groupBody.appendChild(this._buildField(component, definition, key, schema, components));
+        if (more) this._appendFieldSections(groupBody, component, definition, section.entries, components);
+        else {
+            for (const [key, schema] of section.entries) {
+                groupBody.appendChild(this._buildField(component, definition, key, schema, components));
+            }
         }
         group.append(summary, groupBody);
         group.addEventListener('toggle', () => this._openGroups.set(stateKey, group.open));

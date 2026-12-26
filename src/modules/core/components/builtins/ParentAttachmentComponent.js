@@ -630,6 +630,8 @@ export function createParentAttachmentComponentDefinition() {
         displayName: 'Parent / Attachment',
         description: 'Attaches this object to another object or to a model’s bone.',
         keywords: ['follow', 'attach', 'stick', 'child', 'parent'],
+        essentials: ['parentObjectId', 'parentBone', 'localX', 'localY', 'localZ', 'localRotationX',
+            'localRotationY', 'localRotationZ'],
         category: 'Structure',
         targets: ['object'],
         runtimeScope: 'visible',

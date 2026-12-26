@@ -960,6 +960,8 @@ export function createMaterialSurfaceComponentDefinition() {
         displayName: 'Material / Surface',
         description: 'Changes the color, glow, shine, and textures of the object.',
         keywords: ['glow', 'emissive', 'bright', 'color', 'colour', 'texture', 'metal', 'shiny', 'paint', 'wood', 'picture', 'image'],
+        essentials: ['mode', 'shaderPreset', 'overrideBaseColor', 'tint', 'overrideEmissive', 'emissive',
+            'emissiveIntensity', 'opacity', 'albedoMap'],
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',

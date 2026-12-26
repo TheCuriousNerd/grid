@@ -300,6 +300,8 @@ export function createTextSignComponentDefinition() {
         displayName: 'Text / Sign',
         description: 'Shows words on or above this object.',
         keywords: ['sign', 'text', 'label', 'words', 'write', 'title', 'name', 'tooltip'],
+        essentials: ['text', 'fontSize', 'color', 'backgroundColor', 'backgroundOpacity', 'width', 'height',
+            'billboard'],
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',

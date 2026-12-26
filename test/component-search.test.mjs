@@ -18,9 +18,12 @@ const sources = [
     new URL('../src/modules/core/navigation/NavigationComponents.js', import.meta.url)
 ];
 const registry = new ComponentRegistry();
+const builtinDefinitions = [];
 for (const source of sources) {
     for (const [name, create] of Object.entries(await import(source))) {
-        if (/^create\w+ComponentDefinition$/.test(name)) registry.register(create());
+        if (!/^create\w+ComponentDefinition$/.test(name)) continue;
+        builtinDefinitions.push(create());
+        registry.register(create());
     }
 }
 const objects = registry.list('object');
@@ -95,4 +98,13 @@ test('modules can supply keywords, and malformed ones are ignored', () => {
     assert.deepEqual(own.get('mod:none').keywords, []);
     assert.deepEqual(own.get('mod:absent').keywords, []);
     assert.deepEqual(searchComponentDefinitions(own.list(), 'dog').map(({ type }) => type), ['mod:pet']);
+});
+
+test('settings shown first exist, and long components choose them', () => {
+    for (const { type, essentials = [], propertySchema } of builtinDefinitions) {
+        for (const key of essentials) assert.ok(propertySchema[key], `${type}: ${key}`);
+        const visible = Object.values(propertySchema || {}).filter((schema) => schema.editor !== 'hidden');
+        if (visible.length >= 10) assert.ok(essentials.length, `${type} shows ${visible.length} settings at once`);
+        assert.deepEqual(registry.get(type).essentials, essentials);
+    }
 });

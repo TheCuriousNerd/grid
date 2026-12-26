@@ -1325,6 +1325,8 @@ export function createMediaScreenComponentDefinition() {
         displayName: 'Media Screen',
         description: 'Shows a picture, video, PDF, or web page on this object.',
         keywords: ['video', 'picture', 'image', 'photo', 'tv', 'screen', 'gif', 'web', 'pdf'],
+        essentials: ['sourceMode', 'asset', 'url', 'width', 'height', 'fit', 'pdfPage', 'autoplay', 'loop',
+            'muted', 'volume'],
         category: 'Media',
         targets: ['object'],
         runtimeScope: 'visible',

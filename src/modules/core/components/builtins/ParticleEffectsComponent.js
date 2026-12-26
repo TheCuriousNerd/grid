@@ -1929,6 +1929,8 @@ export function createParticleEffectsComponentDefinition() {
         displayName: 'Particle / Effects',
         description: 'Adds smoke, fire, sparks, dust, and similar effects.',
         keywords: ['smoke', 'fire', 'sparkle', 'sparks', 'dust', 'rain', 'snow', 'magic'],
+        essentials: ['autoplay', 'looping', 'rate', 'shape', 'speed', 'lifetime', 'gravity',
+            'colorOverLife', 'sizeOverLife', 'texture'],
         category: 'Effects',
         targets: ['object'],
         runtimeScope: 'visible',

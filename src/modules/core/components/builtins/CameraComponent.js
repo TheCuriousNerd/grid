@@ -527,6 +527,7 @@ export function createCameraComponentDefinition() {
         displayName: 'Camera',
         description: 'Adds a camera shot without changing how you look around.',
         keywords: ['film', 'view', 'shot'],
+        essentials: ['projection', 'fieldOfView', 'orthographicSize', 'activationPolicy', 'showGizmo'],
         category: 'Camera & Animation',
         targets: ['object'],
         allowMultiple: false,
