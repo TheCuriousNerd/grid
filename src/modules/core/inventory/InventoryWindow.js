@@ -2132,12 +2132,17 @@ export class InventoryWindow {
         } catch (err) { /* not ours */ }
         if (!payload?.records?.length) return;
 
+        await this._placeRecords(payload.records, this._keepOnDrop(e),
+            this.manager.dropPosition(e.clientX, e.clientY));
+    }
+
+    // Shared by drag-out and the menu, so both keep or move the stored item by
+    // the same setting and say which happened.
+    async _placeRecords(records, keepStored, position = null) {
         // Placements into a visited layer always keep the item stored —
         // the owner may still deny the optimistic spawn.
-        const keep = this._keepOnDrop(e) || this.manager.isVisiting();
-        const position = this.manager.dropPosition(e.clientX, e.clientY);
-        const spawned = await this.manager.placeRecords(
-            payload.records, position, { keep });
+        const keep = keepStored || this.manager.isVisiting();
+        const spawned = await this.manager.placeRecords(records, position, { keep });
         if (spawned.length) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world` +
@@ -2359,10 +2364,14 @@ export class InventoryWindow {
             });
         }
 
+        // Named for what it does: with copying switched off in Settings the
+        // stored item leaves Inventory.
+        const keep = this.manager.copyOnDragOut || this.manager.isVisiting();
+        const count = multi ? `${selected.length} ` : '';
         items.push({
-            label: multi ? `Place ${selected.length} in World` : 'Place in World',
+            label: keep ? `Place ${count}in World` : `Move ${count}to World`,
             icon: 'grid:world',
-            action: () => this.manager.placeRecords(selected)
+            action: () => this._placeRecords(selected, keep)
         });
 
         if (!multi) {

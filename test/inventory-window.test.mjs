@@ -403,7 +403,7 @@ function createHarness(t, {
 
     const manager = {
         prefs,
-        copyOnDragOut: false,
+        copyOnDragOut: true,
         isVisiting: () => false,
         nearestValidPath: (path) => path,
         listPath: () => [{ name: 'Inventory' }],
@@ -414,8 +414,9 @@ function createHarness(t, {
         setPref: (key, value) => { prefs[key] = value; },
         moveRecords: () => {},
         removeRecords: async (records) => records.length,
-        placeRecords: async (records) => {
+        placeRecords: async (records, _position, opts) => {
             placed.push(...records);
+            placed.lastKeep = opts?.keep;
             return records;
         },
         placeLocalFilesInWorld: async (metas) => {
@@ -1985,4 +1986,21 @@ test('the computer-file highlight survives crossing the list contents', (t) => {
     assert.equal(list.classList.contains('ginv-file-hover'), true);
     harness.window._setComputerDropHover(null);
     assert.equal(list.classList.contains('ginv-file-hover'), false);
+});
+
+test('Place in World keeps the stored item unless copying is switched off', async (t) => {
+    const harness = createHarness(t, { items: [makeItem('c0', 'a.txt')] });
+    const choose = async (label) => {
+        tiles(harness.root)[0].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+        await harness.contextMenus.at(-1).entries.find((entry) => entry.label === label).action();
+        return harness.placed.lastKeep;
+    };
+    assert.equal(await choose('Place in World'), true);
+    assert.match(harness.notifications.at(-1), /kept in inventory/);
+
+    harness.manager.copyOnDragOut = false;
+    assert.equal(await choose('Move to World'), false);
+
+    harness.manager.isVisiting = () => true;
+    assert.equal(await choose('Place in World'), true, 'a visited layer may still refuse the item');
 });

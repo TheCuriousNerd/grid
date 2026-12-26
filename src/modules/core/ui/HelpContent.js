@@ -1256,7 +1256,9 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>“Copy items in and out”</strong> is on by default in
                     <kbd>C</kbd> → Settings → General → Inventory. Turn it off to make a normal drag
                     move in both directions and <kbd>ALT</kbd>-drag copy.</li>
-                <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
+                <li><strong>Place in World</strong> in the right-click menu follows the same preference: it
+                    places a copy and keeps the stored item. With copying off it reads
+                    <strong>Move to World</strong>.</li>
                 <li><strong>Open</strong> — in the right-click menu or by double-clicking a tile — shows a
                     stored text, image, PDF, or model in a managed 2D Grid window, and its cube control can
                     place that view in 3D afterwards. Formats Grid cannot preview offer only

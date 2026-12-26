@@ -3113,6 +3113,7 @@ test('Inventory files and Prefabs expose their stored Properties window from rig
     };
     const inventory = new InventoryWindow(grid, {
         placeRecords() {},
+        isVisiting: () => false,
         openItem() {},
         saveToDisk() {}
     });
