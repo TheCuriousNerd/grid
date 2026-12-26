@@ -810,6 +810,10 @@ class FakeElement {
         return this.attributes.get(name) ?? null;
     }
 
+    removeAttribute(name) {
+        this.attributes.delete(name);
+    }
+
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);

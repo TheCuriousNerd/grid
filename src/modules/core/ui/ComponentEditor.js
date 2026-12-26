@@ -27,6 +27,10 @@ import {
     normalizeComponentReference,
     normalizeComponentSchema
 } from '../components/ComponentSchema.js';
+import {
+    commonComponentDefinitions,
+    searchComponentDefinitions
+} from '../components/ComponentSearch.js';
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { collectAnimationTargetFields } from './AnimationTargetFields.js';
 import { buildTargetPicker, TARGET_PICKER_STYLES } from './TargetPicker.js';
@@ -511,6 +515,7 @@ export class ComponentEditor {
         );
         this.addOpen = viewState?.addOpen === true;
         this.addQuery = typeof viewState?.addQuery === 'string' ? viewState.addQuery : '';
+        this._addActiveType = null;
         this.inlineError = null;
         this.mutationError = null;
         this._destroyed = false;
@@ -558,18 +563,18 @@ export class ComponentEditor {
             .ce-btn:disabled, .ce-field input:disabled, .ce-field select:disabled, .ce-field textarea:disabled { opacity:.45;cursor:not-allowed; }
             .ce-add-panel { padding:9px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(15,23,42,.75); }
             .ce-quick-add { position:relative; }
-            .ce-quick-results { margin-top:5px;padding:5px;border:1px solid rgba(99,102,241,.3);border-radius:8px;background:rgba(15,23,42,.96);max-height:240px;overflow:auto; }
+            .ce-quick-results { margin-top:5px;padding:5px;border:1px solid rgba(99,102,241,.3);border-radius:8px;background:rgba(15,23,42,.96);max-height:300px;overflow:auto; }
             .ce-quick-results[hidden] { display:none; }
             .ce-search, .ce-input, .ce-select, .ce-textarea { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 8px;font:inherit; }
             .ce-textarea { min-height:84px;resize:vertical;line-height:1.35;white-space:pre-wrap; }
             .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus, .ce-color:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
-            .ce-category { margin-top:9px; }
-            .ce-category-title { color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px;font-weight:700;margin:0 0 5px; }
-            .ce-definition { display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px;border-radius:6px; }
-            .ce-definition:hover { background:rgba(255,255,255,.04); }
-            .ce-definition-copy { min-width:0; }
-            .ce-definition-name { color:#f1f5f9;font-weight:600; }
-            .ce-definition-description { color:#94a3b8;font-size:10px;margin-top:2px; }
+            .ce-category-title { color:#94a3b8;font-size:11px;font-weight:600;margin:8px 8px 3px; }
+            .ce-category-title:first-child { margin-top:3px; }
+            .ce-definition { display:block;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer; }
+            .ce-definition.active { background:rgba(99,102,241,.28); }
+            .ce-definition:disabled { opacity:.5;cursor:not-allowed; }
+            .ce-definition-name { display:block;color:#f1f5f9;font-weight:600; }
+            .ce-definition-description { display:block;color:#a7b4c8;font-size:11px;margin-top:1px; }
             .ce-card { border:1px solid rgba(255,255,255,.13);border-radius:9px;background:rgba(15,23,42,.72);overflow:hidden; }
             .ce-card.disabled { opacity:.72; }
             .ce-card.unknown { border-color:rgba(245,158,11,.45); }
@@ -878,11 +883,28 @@ export class ComponentEditor {
         // back once the new cards are in place. Without it a rebuild can drop
         // the reader at the top of a long component list mid-edit.
         const restoreScroll = captureScrollOffsets(this.root);
+        const restoreSearch = this._captureSearchFocus();
         try {
             this._renderContent();
         } finally {
+            restoreSearch();
             restoreScroll();
         }
+    }
+
+    /** Keep someone typing in the add field through an outside refresh. */
+    _captureSearchFocus() {
+        const active = typeof document === 'undefined' ? null : document.activeElement;
+        if (!active?.classList?.contains?.('ce-quick-search') || !this.root?.contains?.(active)) {
+            return () => {};
+        }
+        const { selectionStart, selectionEnd } = active;
+        return () => {
+            const search = this.root?.querySelector?.('.ce-quick-search');
+            if (!search || search.disabled) return;
+            focusWithoutScrolling(search);
+            search.setSelectionRange?.(selectionStart, selectionEnd);
+        };
     }
 
     _renderContent() {
@@ -992,111 +1014,182 @@ export class ComponentEditor {
     }
 
     _buildQuickAdd(definitions, components) {
+        const listId = `ce-quick-results-${this._accessibilityId}`;
         const panel = document.createElement('div');
         panel.className = 'ce-quick-add';
         const search = document.createElement('input');
         search.type = 'search';
-        search.className = 'ce-search';
-        search.placeholder = 'Search and add a component…';
+        search.className = 'ce-search ce-quick-search';
+        search.placeholder = 'Search and add: fall, glow, sound, door…';
         search.value = this.addQuery;
         search.disabled = this.readOnly;
+        search.autocomplete = 'off';
         search.setAttribute('aria-label', `Search components to add to this ${this.targetKind}`);
+        search.setAttribute('role', 'combobox');
+        search.setAttribute('aria-autocomplete', 'list');
+        search.setAttribute('aria-controls', listId);
+        search.setAttribute('aria-expanded', 'false');
         search.addEventListener('keydown', (event) => event.stopPropagation());
         panel.appendChild(search);
 
         const results = document.createElement('div');
         results.className = 'ce-quick-results';
+        results.id = listId;
+        results.setAttribute('role', 'listbox');
+        results.setAttribute('aria-label', 'Components to add');
         results.hidden = true;
+        // Pressing a row must not blur the field first: the common list closes
+        // on blur and would take the row away before its click arrives.
+        results.addEventListener('mousedown', (event) => event.preventDefault());
         panel.appendChild(results);
-        let resultButtons = [];
+
+        let rows = [];
+        let open = false;
+        const highlight = (type, { reveal = false } = {}) => {
+            this._addActiveType = type;
+            search.removeAttribute('aria-activedescendant');
+            for (const { row, definition } of rows) {
+                const active = definition.type === type;
+                row.classList.toggle('active', active);
+                row.setAttribute('aria-selected', String(active));
+                if (!active) continue;
+                search.setAttribute('aria-activedescendant', row.id);
+                if (reveal) row.scrollIntoView?.({ block: 'nearest' });
+            }
+        };
+        const appendRow = (definition) => {
+            const label = definition.displayName || humanize(definition.type);
+            const attached = definition.allowMultiple === false && components.some((component) =>
+                component?.type === definition.type);
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'ce-definition';
+            row.id = `${listId}-${rows.length}`;
+            row.tabIndex = -1;
+            row.dataset.componentType = definition.type;
+            row.disabled = this.readOnly || attached;
+            row.setAttribute('role', 'option');
+            row.title = attached ? 'Only one of these can be on this object.' : `Add ${label}`;
+            const name = document.createElement('span');
+            name.className = 'ce-definition-name';
+            name.textContent = label;
+            const description = document.createElement('span');
+            description.className = 'ce-definition-description';
+            description.textContent = attached
+                ? 'Already added'
+                : definition.description || definition.type;
+            row.append(name, description);
+            row.addEventListener('mouseenter', () => {
+                if (!row.disabled) highlight(definition.type);
+            });
+            row.addEventListener('click', () => {
+                // The new card should be what comes into view, not the list.
+                search.blur?.();
+                void this._mutate(async (expectedRevision) => {
+                    const created = await this._api().addComponent(
+                        this.target,
+                        definition.type,
+                        {},
+                        expectedRevision ? { expectedRevision } : {}
+                    );
+                    if (created?.id) this.expanded.add(created.id);
+                    this.addQuery = '';
+                    return created;
+                }, `Added ${label}`);
+            });
+            rows.push({ row, definition });
+            results.appendChild(row);
+        };
+        const appendTitle = (text) => {
+            const title = document.createElement('div');
+            title.className = 'ce-category-title';
+            title.setAttribute('role', 'presentation');
+            title.textContent = text;
+            results.appendChild(title);
+        };
         const renderResults = () => {
-            const query = search.value.trim().toLocaleLowerCase();
             this.addQuery = search.value;
-            resultButtons = [];
-            if (!search.value) {
-                results.replaceChildren();
-                results.hidden = true;
-                return;
-            }
-            const visible = definitions.filter((definition) => !query || [
-                definition.type,
-                definition.displayName,
-                definition.description,
-                definition.category
-            ].some((value) => String(value || '').toLocaleLowerCase().includes(query)));
-            const groups = new Map();
-            for (const definition of visible) {
-                const category = definition.category || 'General';
-                if (!groups.has(category)) groups.set(category, []);
-                groups.get(category).push(definition);
-            }
+            rows = [];
             results.replaceChildren();
-            results.hidden = false;
-            if (!visible.length) {
+            const visible = !this.readOnly && (open || !!search.value);
+            results.hidden = !visible;
+            search.setAttribute('aria-expanded', String(visible));
+            search.removeAttribute('aria-activedescendant');
+            if (!visible) return;
+            if (search.value.trim()) {
+                for (const definition of searchComponentDefinitions(definitions, search.value)) {
+                    appendRow(definition);
+                }
+            } else if (search.value) {
+                // A space is the long-standing way to browse everything.
+                const groups = new Map();
+                for (const definition of definitions) {
+                    const category = definition.category || 'General';
+                    if (!groups.has(category)) groups.set(category, []);
+                    groups.get(category).push(definition);
+                }
+                for (const [category, entries] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+                    appendTitle(category);
+                    entries.sort((a, b) => (a.displayName || a.type).localeCompare(b.displayName || b.type));
+                    entries.forEach(appendRow);
+                }
+            } else {
+                const common = commonComponentDefinitions(definitions);
+                if (common.length) appendTitle('Common');
+                (common.length ? common : definitions).forEach(appendRow);
+            }
+            if (!rows.length) {
                 const empty = document.createElement('div');
                 empty.className = 'ce-empty';
-                empty.textContent = definitions.length ? 'No matching components.' : 'No components can be attached here.';
+                empty.textContent = definitions.length
+                    ? `Nothing matches “${search.value.trim()}”. Component List shows everything.`
+                    : 'No components can be attached here.';
                 results.appendChild(empty);
                 return;
             }
-            for (const [category, entries] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
-                const group = document.createElement('section');
-                group.className = 'ce-category';
-                const title = document.createElement('h4');
-                title.className = 'ce-category-title';
-                title.textContent = category;
-                group.appendChild(title);
-                entries.sort((a, b) => (a.displayName || a.type).localeCompare(b.displayName || b.type));
-                for (const definition of entries) {
-                    const row = document.createElement('div');
-                    row.className = 'ce-definition';
-                    const copy = document.createElement('div');
-                    copy.className = 'ce-definition-copy';
-                    const name = document.createElement('div');
-                    name.className = 'ce-definition-name';
-                    name.textContent = definition.displayName || humanize(definition.type);
-                    const description = document.createElement('div');
-                    description.className = 'ce-definition-description';
-                    description.textContent = definition.description || definition.type;
-                    copy.append(name, description);
-                    const button = document.createElement('button');
-                    button.className = 'ce-btn';
-                    button.type = 'button';
-                    button.textContent = 'Add';
-                    const alreadyAttached = components.some((component) =>
-                        component?.type === definition.type);
-                    button.disabled = this.readOnly || (definition.allowMultiple === false && alreadyAttached);
-                    button.title = button.disabled && alreadyAttached
-                        ? 'Only one instance of this component is allowed.'
-                        : `Add ${definition.displayName || definition.type}`;
-                    button.addEventListener('click', () => this._mutate(async (expectedRevision) => {
-                        const created = await this._api().addComponent(
-                            this.target,
-                            definition.type,
-                            {},
-                            expectedRevision ? { expectedRevision } : {}
-                        );
-                        if (created?.id) this.expanded.add(created.id);
-                        this.addQuery = '';
-                        return created;
-                    }, `Added ${definition.displayName || humanize(definition.type)}`));
-                    resultButtons.push(button);
-                    row.append(copy, button);
-                    group.appendChild(row);
-                }
-                results.appendChild(group);
-            }
+            const enabled = rows.filter(({ row }) => !row.disabled);
+            const kept = enabled.find(({ definition }) => definition.type === this._addActiveType);
+            highlight((kept || enabled[0])?.definition.type ?? null);
         };
-        search.addEventListener('input', renderResults);
+        search.addEventListener('input', () => {
+            open = true;
+            this._addActiveType = null;
+            renderResults();
+        });
+        search.addEventListener('focus', () => {
+            if (open) return;
+            open = true;
+            renderResults();
+        });
+        search.addEventListener('blur', () => {
+            open = false;
+            if (!search.value) renderResults();
+        });
         search.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') {
-                const first = resultButtons.find((button) => !button.disabled);
-                if (!first) return;
+                const active = rows.find(({ row, definition }) =>
+                    !row.disabled && definition.type === this._addActiveType);
+                if (!active) return;
                 event.preventDefault();
-                first.click();
+                active.row.click();
+            } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                if (!open) {
+                    open = true;
+                    renderResults();
+                    return;
+                }
+                const enabled = rows.filter(({ row }) => !row.disabled);
+                if (!enabled.length) return;
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                const current = enabled.findIndex(({ definition }) =>
+                    definition.type === this._addActiveType);
+                const next = (current + step + enabled.length) % enabled.length;
+                highlight(enabled[next].definition.type, { reveal: true });
             } else if (event.key === 'Escape') {
                 search.value = '';
-                this.addQuery = '';
+                open = false;
+                this._addActiveType = null;
                 renderResults();
             }
         });

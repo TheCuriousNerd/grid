@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { createComponentClipboardPayload } from './ComponentClipboard.js';
 import { cloneJSON } from './ComponentRegistry.js';
+import { searchComponentDefinitions } from './ComponentSearch.js';
 import {
     COMPONENT_TEMPLATE_DRAG_MIME,
     ComponentDraftEditor
@@ -16,17 +17,6 @@ function targetKindFor(definition) {
     return definition?.targets?.includes?.('object')
         ? 'object'
         : definition?.targets?.[0] || 'object';
-}
-
-function matchesQuery(definition, query) {
-    if (!query) return true;
-    return [
-        definition?.type,
-        definition?.displayName,
-        definition?.description,
-        definition?.category,
-        ...(definition?.targets || [])
-    ].some((value) => String(value || '').toLocaleLowerCase().includes(query));
 }
 
 function isExternalOwner(owner) {
@@ -157,7 +147,8 @@ export class ComponentListWindow {
     }
 
     _definitionMatchesQuery(definition, query) {
-        if (matchesQuery(definition, query)) return true;
+        // `object` or `space` on its own lists everything that kind accepts.
+        if (definition?.targets?.includes?.(query)) return true;
         const owner = this._ownerFor(definition?.type);
         return [owner, this._moduleLabel(owner)].some((value) =>
             String(value || '').toLocaleLowerCase().includes(query));
@@ -355,8 +346,11 @@ export class ComponentListWindow {
         }
         const tabDefinitions = allDefinitions.filter((definition) =>
             this._definitionMatchesTab(definition));
+        // Search the whole tab at once: a component that matches every word
+        // rules out the ones that match only some of them.
+        const found = new Set(searchComponentDefinitions(tabDefinitions, query));
         const definitions = tabDefinitions.filter((definition) =>
-            this._definitionMatchesQuery(definition, query));
+            !query || found.has(definition) || this._definitionMatchesQuery(definition, query));
         const sourceLabel = this.activeTab === 'external' ? 'external' : 'built-in';
         state.summary.textContent = query && definitions.length !== tabDefinitions.length
             ? `${definitions.length} of ${tabDefinitions.length} ${sourceLabel} component types`

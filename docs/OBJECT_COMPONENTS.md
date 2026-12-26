@@ -95,6 +95,7 @@ provide:
 
 - `type` and positive integer `version`
 - `displayName`, `description`, and `category`
+- optional `keywords`: everyday search words, most relevant first
 - `targets`: `object`, `space`, or both
 - `allowMultiple`
 - `defaultProperties`
@@ -1870,7 +1871,7 @@ sandbox for a malicious installed module.
 ## Editor
 
 The object inspector includes a Components section. It lists attachments,
-groups and searches available types, expands schema-driven property controls,
+searches available types, expands schema-driven property controls,
 uses the existing file inventory as an asset picker, toggles enabled state, and
 confirms removal. Validation and runtime/asset-loading failures appear on the
 component card. Unknown records remain visible with their properties read-only;
@@ -1882,6 +1883,15 @@ event handlers are invoked, so reordering remains deterministic after save and
 reload. Actions inside one Trigger are awaited sequentially; separate component
 handlers begin in order but may finish independently when they perform
 asynchronous work.
+
+Focusing the add field lists common components for that target. Typing an
+everyday word such as `bounce`, `glow`, or `door` ranks matches by name, then
+by the definition's `keywords`, then by its description; category only orders
+the full list, which a single space shows. The arrow keys move the highlight,
+Enter adds it, and clicking anywhere on a row adds that component. The
+Component List window searches the same words. Write `description` for someone
+who has not read the source: say what the object will do. `keywords` are never
+saved with a component, so they can change at any time.
 
 Each component card has **Copy**, and every object/space component editor has
 **Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
@@ -2107,6 +2117,7 @@ export function createStatusComponentDefinition() {
     version: 1,
     displayName: 'Status',
     description: 'Adds a short status label to an object.',
+    keywords: ['status', 'label', 'badge'],
     category: 'Information',
     targets: ['object'],
     allowMultiple: false,

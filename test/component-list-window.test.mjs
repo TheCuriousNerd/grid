@@ -77,6 +77,10 @@ class FakeElement {
         this.attributes.set(name, String(value));
     }
 
+    removeAttribute(name) {
+        this.attributes.delete(name);
+    }
+
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);
@@ -269,6 +273,30 @@ test('component-list separates built-ins from external modules and nests externa
     assert.equal(list.captureState().activeTab, 'external');
 });
 
+test('Component List search finds what the add field finds', (t) => {
+    installMinimalDOM(t);
+    const registry = new ComponentRegistry();
+    const add = (type, displayName, extra = {}) => registry.register(definition({
+        type, displayName, category: 'Physics', description: '', ...extra
+    }), { owner: 'core.components' });
+    add('core:joint', 'Physics Joint');
+    add('core:body', 'Rigid Body', { keywords: ['fall'] });
+    add('core:model', 'Model', { category: 'Appearance', description: 'Shows a waterfall.' });
+    add('core:sky', 'Sky', { category: 'Space', targets: ['space'] });
+    const list = new ComponentListWindow(gridWithComponents().grid, () => registry);
+    const root = list._buildContent();
+    const search = root.querySelector('.cl-search');
+    const find = (query) => {
+        search.value = query;
+        search.dispatch('input');
+        return root.querySelectorAll('.cl-card').map((card) => card.dataset.componentType);
+    };
+    assert.deepEqual(find('physics joint'), ['core:joint'], 'a full match rules out partial ones');
+    assert.deepEqual(find('fall'), ['core:body'], 'letters inside another word do not count');
+    assert.deepEqual(find('space'), ['core:sky']);
+    assert.equal(find('').length, 4);
+});
+
 test('expanding a card leaves the component list where the user scrolled it', (t) => {
     installMinimalDOM(t);
     const registry = new ComponentRegistry();
@@ -404,9 +432,9 @@ test('component editors expose an immediate search-and-add field', async (t) => 
     search.value = 'motion';
     search.dispatch('input');
     assert.equal(results.hidden, false);
-    const add = results.querySelectorAll('button').find((button) => button.textContent === 'Add');
-    assert.ok(add);
-    add.click();
+    const row = results.querySelector('.ce-definition');
+    assert.ok(row, 'the whole row is the add button');
+    row.click();
     await mutationPromise;
 
     assert.deepEqual(addCall, {
@@ -444,8 +472,57 @@ test('quick add shows all definitions for whitespace and hides them when cleared
     assert.equal(results.querySelectorAll('.ce-definition').length, 1);
     search.value = '';
     search.dispatch('input');
+    search.dispatch('blur');
     assert.equal(results.hidden, true);
     assert.equal(results.children.length, 0);
+});
+
+test('quick add opens on focus and is driven by the arrow keys and Enter', async (t) => {
+    installMinimalDOM(t);
+    const added = [];
+    const { grid } = gridWithComponents({
+        async addComponent(_target, type) {
+            added.push(type);
+            return { id: `added-${type}` };
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    editor._mutate = (operation) => operation(null);
+    const panel = editor._buildQuickAdd([
+        definition({ type: 'light', displayName: 'Light' }),
+        definition({ type: 'rigid-body', displayName: 'Rigid Body', allowMultiple: false }),
+        definition({ type: 'audio-source', displayName: 'Audio Source' }),
+        definition({ type: 'test:rare', displayName: 'Rare' })
+    ], [{ type: 'rigid-body' }]);
+    const search = panel.querySelector('input');
+    const results = panel.querySelector('.ce-quick-results');
+    const types = () => results.querySelectorAll('.ce-definition').map((row) => row.dataset.componentType);
+    const active = () => results.querySelector('.active')?.dataset.componentType;
+
+    search.dispatch('focus');
+    assert.deepEqual(types(), ['rigid-body', 'audio-source', 'light'], 'common components, not a blank box');
+    assert.equal(active(), 'audio-source', 'an already attached single component is skipped');
+
+    search.dispatch('keydown', { key: 'ArrowDown' });
+    assert.equal(active(), 'light');
+    search.dispatch('keydown', { key: 'ArrowDown' });
+    assert.equal(active(), 'audio-source', 'the highlight wraps past the disabled row');
+    search.dispatch('keydown', { key: 'ArrowUp' });
+    search.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(added, ['light']);
+
+    search.dispatch('blur');
+    assert.equal(results.hidden, true, 'the common list closes with the field');
+    search.value = 'rigid';
+    search.dispatch('input');
+    search.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(added, ['light'], 'Enter never adds a second copy');
+    search.dispatch('keydown', { key: 'Escape' });
+    assert.equal(results.hidden, true);
+    assert.equal(editor.addQuery, '');
 });
 
 test('dropping a configured draft uses the normal paste boundary for a compatible target', async () => {

@@ -207,7 +207,8 @@ export function createSpaceRequiredModuleComponentDefinition() {
     return {
         type: 'space-required-module', version: 3,
         displayName: 'Required Module', category: 'Modules',
-        description: 'Requests a module when someone enters this space. Each user reviews the source before keeping it, with temporary space activation.',
+        description: 'Asks people to load a module when they enter this space.',
+        keywords: ['module', 'addon', 'plugin'],
         targets: ['space'], runtimeScope: 'active', allowMultiple: true,
         defaultProperties: { modules: [], kickOnDecline: false, forceEnable: true },
         migrations: {
