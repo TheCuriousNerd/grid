@@ -7483,6 +7483,84 @@ test('media playback speed applies immediately and persists through folder metad
     assert.deepEqual(commits, [media.id, parent.id]);
 });
 
+function duplicateHarness(t) {
+    const h = createHarness(t);
+    const world = new WorldInteractions(h.grid, h.windowManager);
+    h.modulesById.set('core.scene', { scene: new THREE.Scene() });
+    const api = h.modulesById.get('core.entities').api;
+    api.get = id => h.state.entities.find(entity => entity.id === id);
+    api.spawn = (type, data) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+        mesh.position.copy(data.position);
+        mesh.scale.copy(data.scale);
+        mesh.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+        const entity = { type, data, id: data.id, mesh, position: mesh.position, scale: mesh.scale, rotation: mesh.rotation };
+        h.state.entities.push(entity);
+        h.state.activeIds.add(entity.id);
+        return entity;
+    };
+    const cube = (x, z, width = 1) => api.spawn('core:cube', {
+        id: crypto.randomUUID(), position: { x, y: 0, z }, rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: width, y: 1, z: 1 }
+    });
+    const batches = [];
+    world._pushSpawnUndo = (label, copies) => batches.push(copies);
+    return { ...h, world, cube, batches };
+}
+
+test('Clone clears a wide source and previous copies, while explicit placement allows overlap', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const table = cube(0, 0, 2.6);
+    await world._clone(table);
+    await world._clone(table);
+    const first = batches[0][0], second = batches[1][0];
+    assert.ok(first.position.x > 2.6);
+    assert.ok(second.position.x - first.position.x > 2.6);
+    assert.equal(second.position.z, 0);
+    const [manual] = await world._duplicateEntities([table], { x: 0, y: 0, z: 0 });
+    assert.deepEqual(manual.position, table.position);
+});
+
+test('Clone uses rotated world bounds and skips hidden, inactive and supporting objects', async t => {
+    const { world, cube, batches, state } = duplicateHarness(t);
+    const seat = cube(0, 0, 3);
+    seat.rotation.y = Math.PI / 2;
+    cube(1.5, 0).mesh.visible = false;
+    state.activeIds.delete(cube(1.5, 0).id);
+    cube(0, 0, 100).position.y = -1;
+    cube(1.5, 3);
+    await world._clone(seat);
+    assert.equal(batches[0][0].position.x, 1.5);
+    cube(1.5, 0);
+    await world._clone(seat);
+    assert.ok(batches[1][0].position.x > 2.5);
+});
+
+test('Clone All and Ctrl+D advance the selection as a unit and record one undo batch each', async t => {
+    const { world, cube, batches, contextMenus } = duplicateHarness(t);
+    const seats = [cube(-1, 0), cube(1, 0)];
+    for (const seat of seats) world._onCameraSelectionClick({ entityId: seat.id, shift: true });
+    cube(0.1, 1.1); // Blocks the first otherwise clear diagonal step.
+    let previous = seats;
+    for (const command of ['Clone All', 'Clone All', 'Ctrl+D']) {
+        if (command === 'Ctrl+D') await world._duplicateSelection();
+        else {
+            world._showSelectionMenu(previous[0], 20, 20);
+            await contextMenus.at(-1).items.find(item => item.label === command).action();
+        }
+        const copies = batches.at(-1);
+        assert.deepEqual([...world.selection.keys()], copies.map(copy => copy.id));
+        assert.equal(copies.length, 2);
+        assert.ok(Math.abs(copies[1].position.x - copies[0].position.x - 2) < 1e-6);
+        assert.equal(copies[0].position.z, copies[1].position.z);
+        assert.ok(copies[0].position.z - previous[0].position.z > 1);
+        previous = copies;
+    }
+    assert.equal(batches.length, 3);
+    assert.ok(batches[0][0].position.z > 2.1);
+    assert.deepEqual(seats.map(s => s.position.z), [0, 0]);
+});
+
 test('batch duplication remaps copied attachments to the copied parent', async (t) => {
     const harness = createHarness(t);
     const makeObject = (id, name, components = []) => ({

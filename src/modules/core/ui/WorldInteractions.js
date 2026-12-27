@@ -6,6 +6,7 @@ import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBo
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
+import { duplicatePlacement } from './DuplicatePlacement.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
 import { createRigPinControls } from './RigPinControls.js';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
@@ -2672,7 +2673,7 @@ export class WorldInteractions {
         return data;
     }
 
-    async _duplicateEntities(targets, offset, { onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
+    async _duplicateEntities(targets, offset, { autoPlace = false, onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
@@ -2727,6 +2728,9 @@ export class WorldInteractions {
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated && this._canLocally(
             'entity:duplicate', t.data?.owner, t.data?.mutationAccess));
+        if (autoPlace) {
+            offset = duplicatePlacement(targets, entities?.api?.getAll?.() || [], activeIds, offset);
+        }
         const plannedIdBySource = new Map();
         const reservedIds = new Set();
         for (const target of targets) {
@@ -2919,11 +2923,15 @@ export class WorldInteractions {
             return;
         }
 
-        const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
-        if (!spawned.length) return;
-        this._pushSpawnUndo('duplicate', spawned);
+        return this._duplicateGroup(targets, 'duplicate');
+    }
 
-        // Move the selection onto the copies so repeated Ctrl+D stamps a trail.
+    async _duplicateGroup(targets, label) {
+        const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 }, { autoPlace: true });
+        if (!spawned.length || this._destroyed) return;
+        this._pushSpawnUndo(label, spawned);
+
+        // Clone All and Ctrl+D both leave the new batch ready to move.
         this._clearSelection();
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
@@ -4097,7 +4105,7 @@ export class WorldInteractions {
     }
 
     async _clone(entity) {
-        const spawned = await this._duplicateEntities([entity], { x: 1.5, y: 0, z: 0 });
+        const spawned = await this._duplicateEntities([entity], { x: 1.5, y: 0, z: 0 }, { autoPlace: true });
         if (spawned.length) this._pushSpawnUndo('clone', spawned);
     }
 
@@ -4352,10 +4360,7 @@ export class WorldInteractions {
                 label: 'Clone All',
                 icon: 'grid:copy',
                 disabled: !canDuplicate,
-                action: async () => {
-                    const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
-                    if (spawned.length) this._pushSpawnUndo('clone', spawned);
-                }
+                action: () => this._duplicateGroup(targets, 'clone')
             },
             {
                 label: 'Transform',
