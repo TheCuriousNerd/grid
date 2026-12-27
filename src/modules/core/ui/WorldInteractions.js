@@ -2800,20 +2800,32 @@ export class WorldInteractions {
                     if (componentIdBySourceId.has(target.componentId)) target.componentId = componentIdBySourceId.get(target.componentId);
                 }
             }
-            if (atomic && getParentAttachmentComponent(source)) {
-                const resolved = resolveAttachmentWorldMatrix(source, entities.api);
-                if (resolved.error) throw new Error(resolved.error);
-                const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
-                const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
-                world.decompose(position, rotation, scale);
-                const euler = new THREE.Euler().setFromQuaternion(rotation);
-                data.position = this._plainFiniteVector(position); data.rotation = this._plainFiniteVector(euler); data.scale = this._plainFiniteVector(scale);
-                const attachment = getParentAttachmentComponent(source);
-                if (!plannedIdBySource.has(attachment.properties.parentObjectId)) {
-                    const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api);
-                    if (adjusted.error) throw new Error(adjusted.error);
-                    const copiedAttachment = data.components.find(c => c.id === componentIdBySourceId.get(attachment.id));
-                    copiedAttachment.properties = adjusted.properties;
+            const attachment = (atomic || autoPlace) && getParentAttachmentComponent(source);
+            if (attachment) {
+                const options = autoPlace ? { activeIds } : {};
+                const resolved = resolveAttachmentWorldMatrix(source, entities.api, options);
+                // Broken links already render the authored fallback moved by
+                // _cloneData. Keep them editable, as for manual transforms.
+                if (resolved.error && atomic) throw new Error(resolved.error);
+                if (!resolved.error) {
+                    const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
+                    Object.assign(data, this._transformFromMatrix(world));
+                    const props = attachment.properties;
+                    const frameId = String(props.parentBone || '').trim()
+                        ? boneModelObjectId(props) : String(props.parentObjectId || '').trim();
+                    // A copied parent already supplies the translation. Only
+                    // children staying in an existing frame need new locals.
+                    if (!plannedIdBySource.has(frameId)) {
+                        const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api, options);
+                        if (adjusted.error) {
+                            if (atomic) throw new Error(adjusted.error);
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(adjusted.error, 3000);
+                            return [];
+                        }
+                        const copiedAttachment = getParentAttachmentComponent({ data });
+                        copiedAttachment.properties = adjusted.properties;
+                        this._remapDirectComponentObjectIds([copiedAttachment], plannedIdBySource);
+                    }
                 }
             }
             const sourceInstanceId = source.data?.prefabLink?.instanceId

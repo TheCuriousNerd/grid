@@ -1,13 +1,33 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { Box3 } from 'three';
+import { getEntityPresentationBob, parentAttachmentOwnsMeshTransform } from '../entities/Entity.js';
 
 function worldBounds(entity) {
     const mesh = entity.mesh;
     if (!mesh?.isObject3D || !mesh.visible) return null;
-    mesh.updateWorldMatrix(true, false);
-    const box = new Box3().setFromObject(mesh);
+    // Box3.setFromObject includes invisible descendants and the label below
+    // a file, which can make its supporting surface look like an obstacle.
+    mesh.updateWorldMatrix(true, true);
+    const box = new Box3();
+    const scratch = new Box3();
+    mesh.traverseVisible(node => {
+        if (!node.geometry || node === entity.nameTag?.sprite || node.userData?.mediaAction) return;
+        const material = node.material;
+        if (Array.isArray(material) ? material.every(m => m?.visible === false) : material?.visible === false) return;
+        // Instanced and skinned meshes own bounds distinct from their geometry.
+        const owner = node.boundingBox !== undefined ? node : node.geometry;
+        if (!owner.boundingBox) owner.computeBoundingBox?.();
+        if (owner.boundingBox) box.union(scratch.copy(owner.boundingBox).applyMatrix4(node.matrixWorld));
+    });
     const { min, max } = box;
     if (box.isEmpty() || ![min.x, min.y, min.z, max.x, max.y, max.z].every(Number.isFinite)) return null;
+    // Ordinary file/folder bobbing moves the mesh along Y without moving
+    // its authored position. An attachment instead bobs in its parent frame.
+    const bob = getEntityPresentationBob(entity);
+    if (bob && !parentAttachmentOwnsMeshTransform(entity)) {
+        min.y -= bob;
+        max.y -= bob;
+    }
     return box;
 }
 

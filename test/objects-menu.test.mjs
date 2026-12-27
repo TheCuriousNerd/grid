@@ -7536,6 +7536,76 @@ test('Clone uses rotated world bounds and skips hidden, inactive and supporting 
     assert.ok(batches[1][0].position.x > 2.5);
 });
 
+test('Clone ignores file labels, hidden subtrees and invisible pick geometry on a tabletop', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    cube(0, 0, 30).position.y = -1;
+    const file = cube(0, 0);
+    file.type = 'core:file';
+    const tag = new THREE.Sprite();
+    tag.position.y = -1;
+    file.nameTag = { sprite: tag };
+    file.mesh.add(tag);
+    await world._clone(file);
+    assert.equal(batches[0][0].position.x, 1.5);
+
+    tag.visible = false;
+    const hidden = new THREE.Group();
+    hidden.visible = false;
+    hidden.add(new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20)));
+    const proxy = new THREE.Mesh(new THREE.BoxGeometry(15, 15, 15));
+    proxy.material.visible = false;
+    file.mesh.add(hidden, proxy);
+    world._onCameraSelectionClick({ entityId: file.id });
+    await world._duplicateSelection();
+    assert.ok(Math.abs(batches[1][0].position.z - 1.1) < 1e-6);
+});
+
+test('automatic copies stay on the support during the low point of a hover animation', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    cube(0, 0, 30).position.y = -1;
+    const folder = cube(0, 0);
+    folder.type = 'core:directory';
+    folder.position = folder.position.clone();
+    folder._ambientBob = -0.05;
+    folder.mesh.position.y += folder._ambientBob;
+    await world._clone(folder);
+    assert.deepEqual(batches[0][0].position.toArray(), [1.5, 0, 0]);
+});
+
+test('auto-placement translates an attachment in world space exactly once with or without its parent', async t => {
+    const { world, cube, batches, modulesById } = duplicateHarness(t);
+    const api = modulesById.get('core.entities').api;
+    const parent = cube(10, 0);
+    parent.rotation.y = Math.PI / 2;
+    parent.scale.setScalar(2);
+    const child = cube(99, 0);
+    child.data.components = [{
+        id: 'attachment', type: 'parent-attachment',
+        properties: { parentObjectId: parent.id, localZ: 2 }
+    }];
+    // Attachment rendering moves the mesh independently of the authored fallback.
+    child.position = child.position.clone();
+    const resolved = entity => new THREE.Vector3().setFromMatrixPosition(
+        resolveAttachmentWorldMatrix(entity, api).matrix);
+    child.mesh.position.copy(resolved(child));
+    child.mesh.scale.setScalar(2);
+    const before = resolved(child);
+    await world._clone(child);
+    const copy = batches[0][0];
+    assert.ok(resolved(copy).x > before.x + 2);
+    assert.ok(resolved(copy).distanceTo(copy.position) < 1e-6);
+    assert.equal(copy.data.components[0].properties.parentObjectId, parent.id);
+    assert.equal(child.data.components[0].properties.localZ, 2);
+
+    for (const entity of [child, parent]) world._onCameraSelectionClick({ entityId: entity.id, shift: true });
+    await world._duplicateSelection();
+    const [newChild, newParent] = batches[1];
+    const delta = newParent.position.clone().sub(parent.position);
+    assert.deepEqual(newChild.data.components[0].properties, { parentObjectId: newParent.id, localZ: 2 });
+    assert.ok(resolved(newChild).distanceTo(before.add(delta)) < 1e-6);
+    assert.ok(resolved(newChild).distanceTo(newChild.position) < 1e-6);
+});
+
 test('Clone All and Ctrl+D advance the selection as a unit and record one undo batch each', async t => {
     const { world, cube, batches, contextMenus } = duplicateHarness(t);
     const seats = [cube(-1, 0), cube(1, 0)];
