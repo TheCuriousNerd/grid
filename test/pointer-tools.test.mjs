@@ -1,4 +1,5 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { DEFAULT_TOOLBAR_WIDTH, drawers, moveTool, pointerLayout, sortedTools, toolbarWidth } from '../src/modules/core/ui/PointerLayout.js';
 import { drawingRegion, matchingInk } from "../src/modules/core/ui/DrawingRegion.js";
 import { hexToInk, inkToHex } from "../src/modules/core/ui/InkPicker.js";
 import test from 'node:test';
@@ -1504,4 +1505,58 @@ test('eyedropper reads a single rendered pixel at canvas resolution and cancels 
     SceneModule.api.renderFrame.call(scene);
     assert.equal(reads.length,1);
     assert.equal(tools.preferences.color,'#ffffff');
+});
+
+test('drawer order survives owner reload and never revives an unavailable tool', () => {
+    const owner = 'ext.dice-tray';
+    const dice = { id:owner + ':throw-dice', owner, label:'Throw dice' };
+    const draw = { id:'draw' }, erase = { id:'erase' };
+    const layout = pointerLayout({ custom:[{ id:'custom:game', name:'Game', tools:[] }] });
+    const tools = { layout, grid:{ modules:{ manifests:new Map([[owner, { name:'Dice Tray' }]]) } } };
+    const list = entries => drawers(tools, entries, ['draw','erase']);
+    moveTool(layout, 'custom:game', [], draw.id);
+    moveTool(layout, 'custom:game', [], dice.id, draw.id);
+    moveTool(layout, 'custom:game', [], dice.id, draw.id);
+    moveTool(layout, 'left', [draw.id, erase.id, dice.id], dice.id, draw.id);
+    assert.deepEqual(layout.order.left, [dice.id, draw.id, erase.id]);
+    assert.equal(layout.order.right, undefined);
+    assert.deepEqual(list([draw, erase]).map(d => d.name), ['Drawing','All tools','Game']);
+    assert.deepEqual(list([draw, erase]).at(-1).tools, [draw]);
+    tools.layout = pointerLayout(JSON.parse(JSON.stringify(layout)));
+    const replacement = { ...dice, label:'Roll now' };
+    const after = list([draw, erase, replacement]);
+    assert.deepEqual(after.map(d => d.name), ['Drawing','Dice Tray','All tools','Game']);
+    assert.deepEqual(after[1].tools, [replacement]);
+    assert.deepEqual(after.at(-1).tools, [replacement, draw]);
+    assert.deepEqual(sortedTools([draw, erase, replacement], tools.layout.order.left), [replacement, draw, erase]);
+});
+
+test('pointer layout validates stored sizes, unique drawer IDs and tool slots', () => {
+    const layout = pointerLayout({ width:Infinity, order:{ left:['erase','erase',null] },
+        custom:[null, { id:'left', name:'bad' }, { id:'custom:1', name:'  My tools ', tools:['draw', 'draw'] },
+            { id:'custom:1', name:'Duplicate' }] });
+    assert.equal(layout.width, DEFAULT_TOOLBAR_WIDTH);
+    assert.equal(toolbarWidth(-100), 260);
+    assert.equal(toolbarWidth(5000), 1200);
+    assert.deepEqual(layout.custom, [{ id:'custom:1', name:'My tools', tools:['draw'] }]);
+    assert.deepEqual(layout.order.left, ['erase']);
+    moveTool(layout, 'left', ['erase','draw'], 'unknown', 'draw');
+    assert.deepEqual(layout.order.left, ['erase']);
+});
+
+test('reset restores toolbar width and automatic rows without erasing custom drawers', () => {
+    const saves = [];
+    const tools = new PointerTools({ modules:{ get:()=>null }, storage:{set:(k,v)=>saves.push([k,v])} }, {}, {});
+    tools.refreshRegistry = () => {};
+    tools.layout = pointerLayout({ active:'custom:1', width:560, order:{ left:['rotate'], right:['scale'], drawing:['line'] },
+        custom:[{ id:'custom:1', name:'Notes', tools:['draw','erase'] }] });
+    tools.resetLayout('left');
+    assert.deepEqual(tools.layout.order, { right:['scale'], drawing:['line'] });
+    assert.equal(tools.layout.width, 560);
+    tools.resetLayout();
+    assert.deepEqual(tools.layout.order, {});
+    assert.equal(tools.layout.active, 'drawing');
+    assert.equal(tools.layout.width, DEFAULT_TOOLBAR_WIDTH);
+    assert.deepEqual(tools.layout.custom[0].tools, ['draw','erase']);
+    assert.equal(saves.at(-1)[0], 'pointerLayout:v1');
 });
