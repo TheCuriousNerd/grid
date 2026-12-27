@@ -980,7 +980,12 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Right-click and open <strong>Edit</strong> for <strong>Move</strong>, <strong>Rotate</strong>,
                     or <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
-                    to keep proportions while scaling or snap while moving and rotating.</li>
+                    to keep proportions while scaling or snap while moving and rotating.
+                    With touch controls on, <strong>Move</strong> and <strong>Rotate</strong> open Free Transform
+                    on the matching handles: drag a handle, then tap <strong>Done</strong>, or
+                    <strong>Undo</strong> to step back.</li>
+                <li>To hide on-screen tips such as “hold Shift to snap”, turn off
+                    <strong>Cyberdeck → Settings → UI → General → Control hints</strong>.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
                 <li>In Flatland, click <strong>Model view</strong> beside Rotate to cycle through Front,
                     Top Down and Isometric. Images and the grid stay in place. Right-click that button to
@@ -1016,6 +1021,9 @@ const BUILT_IN_HELP_PAGES = [
             them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
             inventory moves in both directions, component changes, and the Properties settings — colour and
             transparency, motion toggles and speed, media volume, playback speed and loop.</p>
+            <p><strong>Undo</strong> and <strong>Redo</strong> are also at the bottom of the menu you get by
+            right-clicking or long-pressing empty ground. With touch controls on, deleting an object also shows
+            a notice with an <strong>Undo</strong> button.</p>
             <p>The chord works wherever you are in Grid, so an edit made in a panel is undoable without
             clicking back to the world first. The exception is a text field or a browser panel: while the caret
             is in one, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes your typing there instead.</p>

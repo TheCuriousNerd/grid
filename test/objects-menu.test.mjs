@@ -1467,7 +1467,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Add Files…', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Add Files…', 'Paste From Clipboard', 'Prefabs…',
+            'Undo', 'Redo']
     );
     items.find((item) => item.label === 'Go To').action();
     assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);
@@ -11435,4 +11436,117 @@ test('Flatland order menu supports mixed selections, reset, undo and stale targe
     objects.delete(b.id);
     stale.action();
     assert.equal(a.data.flatlandOrder,undefined);
+});
+
+function touchWorld(t, active) {
+    const harness = createHarness(t);
+    const world = new WorldInteractions(harness.grid, harness.windowManager);
+    const notices = [];
+    harness.modulesById.set('core.input', { api: {
+        bind() {}, on() {}, off() {}, getTouchControls: () => ({ active })
+    } });
+    const ui = harness.modulesById.get('core.ui');
+    ui.api.showNotification = (text, duration, action) => notices.push({ text, duration, action });
+    return { harness, world, notices };
+}
+
+test('the ground menu undoes and redoes without a keyboard', async (t) => {
+    const { harness, world } = touchWorld(t, true);
+    const calls = [];
+    const open = () => {
+        world._onWorldRightClick({ point: { x: 0, y: 0, z: 0 }, screenX: 1, screenY: 1 });
+        const { items } = harness.contextMenus.at(-1);
+        return ['Undo', 'Redo'].map((verb) => items.find(({ label }) => label?.startsWith(verb)));
+    };
+    assert.deepEqual(open().map(({ label, disabled }) => [label, disabled]), [['Undo', true], ['Redo', true]]);
+
+    world.history.push({ label: 'move', undo: () => calls.push('undo'), redo: () => calls.push('redo') });
+    let [undo, redo] = open();
+    assert.deepEqual([undo.label, undo.disabled, redo.disabled], ['Undo move', false, true]);
+    await undo.action();
+    [undo, redo] = open();
+    assert.deepEqual([undo.disabled, redo.label, redo.disabled], [true, 'Redo move', false]);
+    await redo.action();
+    assert.deepEqual(calls, ['undo', 'redo']);
+});
+
+test('deleting by touch offers an undo that never reverses a later edit', async (t) => {
+    const { world, notices } = touchWorld(t, true);
+    const undone = [];
+    const entry = (label) => ({ label, undo: () => undone.push(label), redo() {} });
+    world._canLocally = () => true;
+    world._deleteEntities = () => { world.history.push(entry('delete')); return true; };
+    const target = { id: 'a', type: 'core:cube', data: {} };
+    const entities = world.grid.modules.get('core.entities');
+    entities.api.get = () => target;
+
+    assert.equal(await world._confirmAndDeleteEntities([target]), true);
+    assert.equal(notices[0].text, 'Deleted object');
+    assert.equal(notices[0].action.label, 'Undo');
+    world.history.push(entry('later edit'));
+    notices[0].action.onClick();
+    assert.deepEqual(undone, [], 'the later edit stays');
+    assert.match(notices.at(-1).text, /changed since/);
+
+    await world.history.undo();
+    notices[0].action.onClick();
+    await Promise.resolve();
+    assert.deepEqual(undone, ['later edit', 'delete']);
+});
+
+test('deleting without touch controls shows no undo notice', async (t) => {
+    const { world, notices } = touchWorld(t, false);
+    world._canLocally = () => true;
+    world._deleteEntities = () => true;
+    const target = { id: 'a', type: 'core:cube', data: {} };
+    world.grid.modules.get('core.entities').api.get = () => target;
+    assert.equal(await world._confirmAndDeleteEntities([target]), true);
+    assert.deepEqual(notices, []);
+});
+
+for (const active of [true, false]) {
+    test(`Move and Rotate ${active ? 'open the matching handles on touch' : 'keep the mouse gestures elsewhere'}`, (t) => {
+        const { world } = touchWorld(t, active);
+        const modes = [];
+        const target = {
+            id: 'a', data: {}, position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1)
+        };
+        world._beginFreeTransform = (entity, { mode }) => modes.push(mode);
+        world._beginTransformEdit = () => ({});
+        world._cancelTransformEdit = () => {};
+        world._beginMove(target);
+        assert.equal(!!world.moveState, !active);
+        world._cancelMove();
+        world._beginRotate(target);
+        assert.equal(!!world.rotateState, !active);
+        world._cancelRotate();
+        assert.deepEqual(modes, active ? ['translate', 'rotate'] : []);
+    });
+}
+
+test('control hints hide and return live, and touch leaves out the Shift tip', (t) => {
+    const { harness, world } = touchWorld(t, false);
+    world._showModeChip('Moving');
+    assert.equal(world._modeChip.style.display, 'block');
+    world._applySelectionAppearance({ showControlHints: false });
+    assert.equal(world._modeChip.style.display, 'none');
+    world._showModeChip('Still moving');
+    assert.equal(world._modeChip.style.display, 'none');
+    world._applySelectionAppearance({ showControlHints: true });
+    assert.equal(world._modeChip.textContent, 'Still moving');
+    assert.equal(world._modeChip.style.display, 'block');
+    world._hideModeChip();
+    world._applySelectionAppearance({ showControlHints: true });
+    assert.equal(world._modeChip.style.display, 'none', 'a finished gesture does not bring its tip back');
+
+    const hint = (hud) => hud.el.children.find(({ tagName, textContent }) => tagName === 'SPAN' && textContent.includes('⇧'));
+    const controls = { mode: 'rotate', space: 'world' };
+    assert.equal(hint(world._buildGizmoHud(controls)).hidden, false);
+    world.showControlHints = false;
+    assert.equal(hint(world._buildGizmoHud(controls)).hidden, true);
+    world.showControlHints = true;
+    harness.modulesById.get('core.input').api.getTouchControls = () => ({ active: true });
+    const touchHud = world._buildGizmoHud(controls);
+    assert.equal(hint(touchHud).hidden, true);
+    assert.ok(touchHud.el.children.some(({ textContent }) => textContent === 'Undo'));
 });

@@ -5467,7 +5467,7 @@ test('button settings use only visibility toggles and retain legacy layouts thro
 
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
-        settings: { desktopFolderButtonGroups: true, autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
+        settings: { desktopFolderButtonGroups: true, autoHideButtons: true, showControlHints: false, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
             selectionHighlightColor: '#00ff00', highlightInteractableObjects: true, selectionBoxDragInterior: true,
             inventoryCopyOnDragOut: false, allowCustomShaders: true },
         widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
@@ -5485,6 +5485,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.deepEqual(harness.writes, [
         { key: 'desktopFolderButtonGroups', value: false },
         { key: 'autoHideButtons', value: false },
+        { key: 'showControlHints', value: true },
         { key: 'maximizeWindowsEdgeToEdge', value: false },
         { key: 'highlightInteractableObjects', value: false },
         { key: 'selectionBoxDragInterior', value: false },
@@ -5499,6 +5500,8 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.equal(settings.autoHideButtons, false);
     assert.equal(settings.highlightInteractableObjects, false);
     assert.equal(pane.querySelector('[data-setting-key="autoHideButtons"]').checked, false);
+    assert.equal(settings.showControlHints, true);
+    assert.equal(pane.querySelector('[data-setting-key="showControlHints"]').checked, true);
     assert.equal(settings.inventoryCopyOnDragOut, false);
     assert.equal(settings.allowCustomShaders, true);
     assert.equal(pane.querySelector('[data-setting-key="maximizeWindowsEdgeToEdge"]').checked, false);

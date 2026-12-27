@@ -108,6 +108,7 @@ export class TouchControls {
         resolveCanvasMode = null,
         resolveStrokeTool = null,
         resolveObjectDrag = null,
+        resolveHandleDrag = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
         createMouseEvent = null,
         createWheelEvent = null,
@@ -141,6 +142,9 @@ export class TouchControls {
         // The Draw tool, when the UI has one. Looked up when a drag starts.
         this.resolveStrokeTool = resolveStrokeTool;
         this.resolveObjectDrag = resolveObjectDrag;
+        // True once a transform handle has taken this press. Handles listen for
+        // pointerdown, which arrives before touchstart.
+        this.resolveHandleDrag = resolveHandleDrag;
         // Midpoint and spacing of the two pinching fingers at the last sample.
         this.pinch = null;
         this.wheelPinch = null;
@@ -250,6 +254,14 @@ export class TouchControls {
             for (const gesture of this.gestures.values()) {
                 this._suppressGesture(gesture);
             }
+            return;
+        }
+        if (this.resolveHandleDrag?.()) {
+            // The finger is dragging a transform handle. Steering, looking or
+            // opening a menu from the same finger would fight the edit.
+            this.lastTap = null;
+            for (const gesture of this.gestures.values()) this._suppressGesture(gesture);
+            event.preventDefault();
             return;
         }
         const width = this.view?.innerWidth || 0;
