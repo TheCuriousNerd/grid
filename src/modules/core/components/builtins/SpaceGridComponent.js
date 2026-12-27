@@ -1380,12 +1380,12 @@ const FLOOR_SHADER_SCHEMA = Object.freeze({
         fragmentBody: {
             type: 'string', label: 'Fragment body', multiline: true, rows: 10,
             group: 'GLSL',
-            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. Requires Custom shaders in Cyberdeck > Settings > General > Visual Effects. ${GLSL_BODY_RULES}`
+            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. Requires Custom shaders in Cyberdeck > Settings > Graphics > Visual Effects. ${GLSL_BODY_RULES}`
         },
         vertexBody: {
             type: 'string', label: 'Vertex body', multiline: true, rows: 8,
             group: 'GLSL',
-            description: `Runs per floor vertex before the projection. The floor plane is authored in local XY, so "transformed.z" displaces it upward. Requires Custom shaders in Cyberdeck > Settings > General > Visual Effects. ${GLSL_BODY_RULES}`
+            description: `Runs per floor vertex before the projection. The floor plane is authored in local XY, so "transformed.z" displaces it upward. Requires Custom shaders in Cyberdeck > Settings > Graphics > Visual Effects. ${GLSL_BODY_RULES}`
         },
         uniforms: shaderUniformListSchema({
             description: 'Each entry becomes a GLSL uniform of the same name. Values below are the defaults; Shader uniform values overrides them without re-hashing the asset.'
