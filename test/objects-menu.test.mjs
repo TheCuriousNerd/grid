@@ -7536,6 +7536,54 @@ test('Clone uses rotated world bounds and skips hidden, inactive and supporting 
     assert.ok(batches[1][0].position.x > 2.5);
 });
 
+function splatFile(cube, x) {
+    const file = cube(x, 0);
+    file.type = 'core:file';
+    const root = new THREE.Group();
+    root.position.copy(file.position);
+    root.scale.setScalar(2);
+    file.mesh = root;
+    file.scale = root.scale;
+    const proxy = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20));
+    proxy.material.visible = false;
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 100 };
+    const local = new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+    splat.getBoundingBox = centersOnly => {
+        assert.equal(centersOnly, false);
+        return local;
+    };
+    const hidden = new THREE.Group();
+    hidden.visible = false;
+    const other = new THREE.Object3D();
+    other.userData.gridGaussianSplat = { format: 'spz' };
+    other.getBoundingBox = () => assert.fail('hidden splat should not be measured');
+    hidden.add(other);
+    root.add(proxy, splat, hidden);
+    return { file, splat, local };
+}
+
+test('Clone and Ctrl+D use visible splat extents and refresh the world transform', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const { file, splat, local } = splatFile(cube, 10);
+    await world._clone(file);
+    assert.ok(Math.abs(batches[0][0].position.x - 14.1) < 1e-6);
+    splat.getBoundingBox = () => assert.fail('rescaling must reuse local splat bounds');
+    file.scale.setScalar(3);
+    world._onCameraSelectionClick({ entityId: file.id });
+    await world._duplicateSelection();
+    assert.ok(Math.abs(batches[1][0].position.z - 6.1) < 1e-6);
+    assert.deepEqual(local.min.toArray(), [-1, -1, -1]);
+});
+
+test('Clone clears a nearby splat even when its renderer has dummy geometry', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const { splat } = splatFile(cube, 3);
+    splat.geometry = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+    await world._clone(cube(0, 0));
+    assert.ok(Math.abs(batches[0][0].position.x - 5.6) < 1e-6);
+});
+
 test('Clone ignores file labels, hidden subtrees and invisible pick geometry on a tabletop', async t => {
     const { world, cube, batches } = duplicateHarness(t);
     cube(0, 0, 30).position.y = -1;

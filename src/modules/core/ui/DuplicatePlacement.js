@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { Box3 } from 'three';
+import { expandGaussianSplatNodeBounds } from '../assets/GaussianSplatSupport.js';
 import { getEntityPresentationBob, parentAttachmentOwnsMeshTransform } from '../entities/Entity.js';
 
 function worldBounds(entity) {
@@ -11,7 +12,8 @@ function worldBounds(entity) {
     const box = new Box3();
     const scratch = new Box3();
     mesh.traverseVisible(node => {
-        if (!node.geometry || node === entity.nameTag?.sprite || node.userData?.mediaAction) return;
+        if (node === entity.nameTag?.sprite || node.userData?.mediaAction) return;
+        if (expandGaussianSplatNodeBounds(node, box, scratch) || !node.geometry) return;
         const material = node.material;
         if (Array.isArray(material) ? material.every(m => m?.visible === false) : material?.visible === false) return;
         // Instanced and skinned meshes own bounds distinct from their geometry.
