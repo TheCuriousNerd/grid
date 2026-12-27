@@ -31,6 +31,39 @@ function fixture() {
     return { grid, modules, net, policy, context, prompts, packets };
 }
 
+test('message requests pair the live shared name with the signer key and keep consent session-only', async () => {
+    const { modules, policy, prompts, net } = fixture();
+    const key = '049476d2eef57fca1234';
+    net.peers = [{ publicKey: key, publicKeyVerified: true, name: 'Guest' }];
+    modules['core.presence'] = { api: { getPresence: k => k === key ? { name: 'River' } : null } };
+    assert.equal(await policy.allow('messages', key), true);
+    assert.equal(await policy.allow('messages', key), true);
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].message, 'Allow messages from “\u2068River\u2069” (049476d2eef57fca…) for this session?');
+    delete modules['core.presence'];
+    await new Privacy(policy.grid).allow('messages', key);
+    assert.match(prompts[1].message, /Guest.*049476d2eef57fca…/);
+    await policy.allow('calls', key);
+    assert.equal(prompts[2].message, 'Allow 049476d2eef57fca… for this session?');
+});
+
+test('message requests respect hidden names and keep the key readable for unusual names', async () => {
+    const { modules, policy, prompts, net } = fixture();
+    net.peers = [
+        { publicKey: 'hidden', publicKeyVerified: true, name: 'Earlier name' },
+        { publicKey: 'unknown', publicKeyVerified: false, name: 'Unverified' }
+    ];
+    modules['core.presence'] = { api: { getPresence: key => ({
+        hidden: sharedProfile({ name: 'Secret' }, presets.Private),
+        unusual: { name: 'A\n\u202eB\u2028C\u2029D' + 'x'.repeat(1000) }
+    })[key] } };
+    for (const key of ['hidden', 'unknown', 'unusual']) await policy.allow('messages', key);
+    assert.equal(prompts[0].message, 'Allow messages from hidden… for this session?');
+    assert.equal(prompts[1].message, 'Allow messages from unknown… for this session?');
+    assert.doesNotMatch(prompts[2].message, /[\n\u202e\u2028\u2029]/);
+    assert.match(prompts[2].message, /A +B C Dx{1,64}\u2069” \(unusual…\)/);
+});
+
 test('new profiles are hidden with Automatic STUN, independent gaze and opt-out redistribution', () => {
     const { net, policy, grid } = fixture();
     assert.equal(net.discoverable, false);
