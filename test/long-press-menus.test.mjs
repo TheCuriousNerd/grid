@@ -264,6 +264,23 @@ test('a second finger cancels, on the same element or anywhere else', () => {
     }
 });
 
+test('a pen or mouse going down cancels a waiting press, as a second finger does', () => {
+    for (const pointerType of ['pen', 'mouse']) {
+        const h = setup();
+        const row = new Node('div');
+        const opened = h.withMenu(row);
+        const button = h.document.body.append(new Node('button'));
+        const seen = h.heard(button, 'click');
+        h.press(row);
+        h.advance(300);
+        h.pointer('pointerdown', button, { pointerId: 8, pointerType, clientX: 300, clientY: 300 });
+        h.advance(5000);
+        h.send('click', button, { pointerId: 8, pointerType, clientX: 300, clientY: 300 });
+        assert.deepEqual(opened, [], pointerType);
+        assert.deepEqual(seen, ['click']);
+    }
+});
+
 test('the release after a menu does not click, dismiss or select anything', () => {
     const h = setup();
     const row = new Node('button');
@@ -316,6 +333,128 @@ test('a mouse, a keyboard click and a scripted click are never leftovers', () =>
     h.pointer('pointerdown', row, { pointerType: 'mouse', pointerId: 1 });
     h.send('click', row);
     assert.equal(seen.length, 3);
+});
+
+// A finger rests on a row whose menu has opened, at 100,100.
+function resting(attributes) {
+    const h = setup();
+    const row = new Node('div', attributes);
+    const opened = h.withMenu(row);
+    h.pointer('pointerdown', row, { clientX: 100, clientY: 100 });
+    h.touch('touchstart', row);
+    h.advance(LONG_PRESS_MS);
+    assert.equal(opened.length, 1);
+    const first = [{ identifier: 1, clientX: 100, clientY: 100 }];
+    const item = h.document.body.append(new Node('button'));
+    // Another pointer goes down on the item: a finger unless told otherwise.
+    const another = (init = {}) => {
+        h.pointer('pointerdown', item, { pointerId: 8, clientX: 300, clientY: 300, ...init });
+        if (!init.pointerType) h.touch('touchstart', item, 300, 300, { id: 2, others: first });
+    };
+    return { h, row, item, opened, first, another };
+}
+
+const FOLLOW_UPS = ['mousedown', 'mouseup', 'click', 'contextmenu', 'dragstart', 'selectstart'];
+// What each event carries: only click and contextmenu can name their pointer,
+// and selectstart has no position either.
+const followUp = (type, x, y, pointer = {}) => ({
+    ...(type === 'selectstart' ? {} : { clientX: x, clientY: y }),
+    ...(type === 'click' || type === 'contextmenu' ? pointer : {})
+});
+
+test('another finger, pen or mouse works while the first finger still rests', () => {
+    for (const init of [{}, { pointerType: 'pen' }, { pointerType: 'mouse', pointerId: 1 }]) {
+        for (const draggable of [undefined, 'true']) {
+            const { h, item, another } = resting({ draggable });
+            const seen = h.heard(item, ...FOLLOW_UPS);
+            another(init);
+            for (const type of FOLLOW_UPS) {
+                const event = h.send(type, item, followUp(type, 300, 300, { pointerId: 8, pointerType: 'touch', ...init }));
+                // The harness prevents every contextmenu at the window, as Grid does.
+                assert.equal(event.defaultPrevented, type === 'contextmenu', type);
+            }
+            assert.deepEqual(seen, FOLLOW_UPS, JSON.stringify({ init, draggable }));
+            assert.equal(h.held(), true, 'the first press goes on');
+            h.advance(5000);
+        }
+    }
+});
+
+test('an event with a missing or unknown pointer id belongs to the nearest pointer', () => {
+    for (const pointer of [{}, { pointerId: -1, pointerType: '' }, { pointerId: 1, pointerType: 'pen' }]) {
+        const { h, row, item, opened, another } = resting();
+        const seen = h.heard(item, 'click', 'contextmenu');
+        const own = h.heard(row, 'click');
+        another();
+        h.send('contextmenu', item, followUp('contextmenu', 298, 303, pointer));
+        h.send('click', item, followUp('click', 298, 303, pointer));
+        assert.deepEqual(seen, ['contextmenu', 'click']);
+        h.send('contextmenu', row, followUp('contextmenu', 102, 99, pointer));
+        assert.equal(h.send('click', row, followUp('click', 102, 99, pointer)).defaultPrevented, true);
+        assert.deepEqual(own, []);
+        assert.equal(opened.length, 1);
+    }
+});
+
+test('a second pointer does not free the first press from its own leftovers', () => {
+    const { h, row, opened, another } = resting();
+    const seen = h.heard(row, 'pointerup', 'mousedown', 'mouseup', 'click', 'selectstart');
+    another();
+    h.touch('touchend', row, 100, 100, { others: [{ identifier: 2, clientX: 300, clientY: 300 }] });
+    h.pointer('pointerup', row);
+    for (const type of FOLLOW_UPS) {
+        const event = h.send(type, row, followUp(type, 100, 100, { pointerId: 7, pointerType: 'touch' }));
+        assert.equal(event.defaultPrevented, true, type);
+    }
+    assert.deepEqual(seen, []);
+    assert.equal(opened.length, 1, 'Chrome on Windows sends contextmenu on release');
+});
+
+test('a second finger still down when the first lifts can finish its tap', () => {
+    const { h, row, item, another } = resting();
+    const seen = h.heard(item, 'pointerup', 'mousedown', 'mouseup', 'click');
+    another();
+    h.touch('touchend', row, 100, 100, { others: [{ identifier: 2, clientX: 300, clientY: 300 }] });
+    h.pointer('pointerup', item, { pointerId: 8 });
+    assert.equal(h.touch('touchend', item, 300, 300, { id: 2 }).defaultPrevented, false);
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+        h.send(type, item, followUp(type, 300, 300, { pointerId: 8, pointerType: 'touch' }));
+    }
+    assert.deepEqual(seen, ['pointerup', 'mousedown', 'mouseup', 'click']);
+    h.advance(1000);
+    assert.equal(h.held(), false);
+    assert.equal(h.timers.size, 0);
+});
+
+test('a second finger never starts a long press of its own', () => {
+    for (const liftFirst of [false, true]) {
+        const { h, row, first } = resting();
+        const pane = new Node('div');
+        const opened = h.withMenu(pane);
+        h.pointer('pointerdown', pane, { pointerId: 8, clientX: 300, clientY: 300 });
+        h.touch('touchstart', pane, 300, 300, { id: 2, others: first });
+        if (liftFirst) h.touch('touchend', row, 100, 100, { others: [{ identifier: 2, clientX: 300, clientY: 300 }] });
+        h.advance(5000);
+        assert.deepEqual(opened, []);
+    }
+});
+
+test('a second pointer does not stop a draggable row from being carried off', () => {
+    const { h, row, another } = resting({ draggable: 'true' });
+    another();
+    const down = h.send('mousedown', row, followUp('mousedown', 100, 100));
+    assert.equal(down.defaultPrevented, false);
+    assert.equal(h.send('dragstart', row, followUp('dragstart', 100, 100)).defaultPrevented, false);
+    h.touch('touchcancel', row, 100, 100, { cancelable: false });
+    assert.equal(h.carried.length, 1);
+});
+
+test('another pointer dragging something is not mistaken for the held row lifting', () => {
+    const { h, row, item, another } = resting({ draggable: 'true' });
+    another({ pointerType: 'mouse', pointerId: 1 });
+    h.send('dragstart', item, followUp('dragstart', 300, 300));
+    h.touch('touchcancel', row, 100, 100, { cancelable: false });
+    assert.equal(h.carried.length, 0, 'the menu stays open');
 });
 
 test('a press nobody answers is left completely alone', () => {

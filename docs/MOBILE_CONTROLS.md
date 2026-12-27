@@ -43,7 +43,11 @@ and Prefabs, the Objects list, the title bars of placed windows, tabs, chat
 names, and circular buttons. Lifting the finger leaves the menu open and does
 not activate what was held.
 
-- Moving, scrolling, adding a second finger, or lifting early cancels it.
+- Moving, scrolling, adding a second finger, using a pen or mouse, or lifting
+  early cancels it.
+- Once the menu is open, a pen or mouse can use it while the finger still rests.
+  A second finger can do so only where the browser reports taps during
+  multi-touch; Chrome does not. Lifting the first finger always works.
 - Text fields, and text that is already selected, keep the system's own long
   press for the caret, selection and **Paste**.
 - Where nothing has a menu, the press is untouched: a slow tap still taps and
@@ -59,9 +63,12 @@ and iPad browsers do not send `contextmenu` for a held finger. A window needs
 only an ordinary `contextmenu` listener that calls `preventDefault()`. Set
 `data-grid-long-press="off"` on an element whose own gesture is a hold, or whose
 right click acts immediately instead of opening a menu. The world canvas belongs
-to `TouchControls.js`. The handler does not depend on the touch-controls
-setting, and is replaced when `core.input` reloads. It does not reach pages
-shown inside browser panels, or the desktop app's separate browser window.
+to `TouchControls.js`. After a menu opens, the handler suppresses only what the
+browser still sends for that press: events are matched by pointer id, or by the
+nearest pointer when the event names none. The handler does not depend on the
+touch-controls setting, and is replaced when `core.input` reloads. It does not
+reach pages shown inside browser panels, or the desktop app's separate browser
+window.
 
 ## Circular controls
 
@@ -148,7 +155,8 @@ For long press, open a menu from a Prefabs card and from empty list space, an
 Inventory item, a circular button and a placed window's title bar. Lifting must
 leave the menu open. Check that scrolling, an early release and a second finger
 open nothing, that a text field shows the system menu, that a dragged item still
-moves, and that Android shows one menu rather than two.
+moves, and that Android shows one menu rather than two. While the finger still
+rests, click a menu item with a mouse or pen; it must work.
 
 The original gesture checks passed 349 focused tests across the input, widget,
 window and Help suites and the production build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for

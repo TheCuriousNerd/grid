@@ -220,12 +220,18 @@ export class LongPressMenus {
     }
 
     _handlePointerDown(event) {
-        if (event.pointerType === 'mouse') {
-            // A real mouse is a new input; nothing it does is left over.
-            if (this.answered?.released) this._endAnswered();
-            return;
-        }
-        this.pointerId = event.pointerId;
+        const mouse = event.pointerType === 'mouse';
+        // A pen or mouse sends no touch, but like a second finger it makes a
+        // waiting press another gesture. A finger's own pointerdown comes first.
+        this._cancelPending();
+        // A real mouse is a new input; nothing it does is left over.
+        if (mouse && this.answered?.released) this._endAnswered();
+        // While the first finger rests, a pen, a mouse or another finger can
+        // use the open menu. Remember where, to tell its events apart.
+        this.answered?.others.push({
+            pointerId: event.pointerId, target: event.target, x: event.clientX, y: event.clientY
+        });
+        if (!mouse) this.pointerId = event.pointerId;
     }
 
     _fire(press) {
@@ -243,6 +249,8 @@ export class LongPressMenus {
             draggable: !!target.closest('[draggable="true"]'),
             lifted: false,
             released: false,
+            // Pointers that went down since.
+            others: [],
             settleTimer: null
         };
         for (const type of RELEASE_TYPES) {
@@ -300,6 +308,23 @@ export class LongPressMenus {
         if (event.pointerId === this.answered.pointerId) event.stopImmediatePropagation();
     }
 
+    // Whether a follow-up event comes from a pointer that went down after the
+    // answered press. Mouse and drag events name no pointer, and Chrome gives a
+    // pen's `contextmenu` an id its pointerdown never had, so an event without
+    // a known id belongs to whichever pointer went down nearest to it.
+    _isFromAnother(event) {
+        const press = this.answered;
+        if (!press.others.length || event.pointerId === press.pointerId) return false;
+        if (press.others.some((other) => other.pointerId === event.pointerId)) return true;
+        if (event.clientX === undefined) {
+            // `selectstart` has no position, only the element it starts in.
+            return !press.target.contains(event.target)
+                && press.others.some((other) => other.target?.contains?.(event.target));
+        }
+        const distance = ({ x, y }) => Math.hypot(event.clientX - x, event.clientY - y);
+        return press.others.some((other) => distance(other) < distance(press));
+    }
+
     // What a browser may still send for a press Grid has already answered.
     // iOS sends `mousedown` before it lifts a draggable row, which would
     // dismiss the menu; Chrome on Windows sends `contextmenu` on release.
@@ -309,6 +334,7 @@ export class LongPressMenus {
         if (event.type === 'contextmenu') this._cancelPending();
         if (!this.answered || event.pointerType === 'mouse') return;
         if (event.type === 'click' && event.detail === 0) return;
+        if (this._isFromAnother(event)) return;
         // A draggable row can still be carried off after its menu opened.
         if (this.answered.draggable && !this.answered.released) {
             if (event.type === 'dragstart') {
