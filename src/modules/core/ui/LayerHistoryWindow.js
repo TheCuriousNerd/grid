@@ -627,10 +627,13 @@ export class LayerHistoryWindow {
 
     async _backUp(root, layerId) {
         const signal = root._glhAbort?.signal || this._lifecycle.signal;
-        this._notify('Preparing the backup…');
-        const result = await this.spaces?.api?.exportLayerHistoryRepository?.(layerId);
-        if (!result || this._destroyed || signal.aborted) return;
-        if (await saveHistoryBackup(this.grid, result, signal)) this._notify(`Saved ${result.filename}`);
+        const saved = await saveHistoryBackup(
+            this.grid,
+            (options) => this.spaces?.api?.exportLayerHistoryRepository?.(layerId, options),
+            signal,
+            { onPreparing: () => this._notify('Preparing the backup…') }
+        );
+        if (saved && !this._destroyed) this._notify(`Saved ${saved}`);
     }
 
     async _importPackage() {

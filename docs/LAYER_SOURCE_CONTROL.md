@@ -214,18 +214,39 @@ changes would conflict on every Git merge.
   was made on and is marked as made in Git. A step that cannot be read is left
   out and counted. Exporting such a version again gives it a new Git id.
 - **Grid stops at the file.** Uploading it is deliberately out of scope: no
-  GitHub sign-in or push belongs in core. People use Git or GitHub Desktop, and
+  sign-in or push belongs in core. People use Git or GitHub Desktop, and
   an unrestricted module that wants to upload backups can build on the two export
   calls above (sandboxed modules cannot reach them).
-- **Import accepts** a zipped clone (loose or packed, any branches) and GitHub's
+- **Any Git service works** (GitHub, Gitea, Forgejo, GitLab, a bare folder): the
+  zip is an ordinary SHA-1 repository that passes the checks servers run on
+  arrival. A server repository created with SHA-256 ids cannot take it, and Grid
+  says it cannot read a clone of one. A repository created with a README refuses
+  the first push, as with any existing project. Checked against Gitea 28.5 and
+  GitHub.
+- **Current version only** (`{ currentOnly: true }`) leaves out earlier versions,
+  other branches, and deleted objects. It is the same layout and the same Grid
+  version, id and signature included, so changes made to it elsewhere can be
+  merged back. Its Git commit has no parents, so it cannot be pushed over a full
+  backup or an earlier current-only one; the dialog says to use a new repository,
+  and the folder is named `<name>-current` so the two do not unzip into each
+  other. The version's message, author keys, and the ids of the versions before
+  it do remain.
+- **Import accepts** a zipped clone (loose or packed, any branches) and a site's
   "Download ZIP", which has only the latest files. It lands in the review queue
   like a package. **Open as new layer** brings all its branches, unless the
   original objects are still loaded: their ids then have to change, so the copy
   starts a history of its own.
+- **A file that is too large leaves a plain-text note**, never a Git LFS pointer.
+  A pointer promises a file the server was never sent, and a server that checks
+  for that can refuse the whole push.
 - **Left out, and listed before saving:** files whose bytes are not on this
   computer, files over 50 MiB (GitHub refuses 100) or past 200 MiB in total, and
   checkpoints.
-- **A backup reveals the past.** The dialog says so before saving: deleted
+- **A shortened history never shortens one that is here.** Versions an import
+  stops at are listed in `shallow` only while this computer does not have them.
+  They leave the list when they arrive or return from Trash; otherwise cleanup
+  would stop protecting everything before them.
+- **A full backup reveals the past.** The dialog says so before saving: deleted
   objects, messages, and authors' public keys are in it.
 
 ### Operations

@@ -285,10 +285,11 @@ export class PrefabHistoryManager {
         });
     }
 
-    /** The Prefab's whole history as a zipped Git repository, with a summary. */
-    async exportRepository(definitionId) {
+    /** The Prefab's history as a zipped Git repository, with a summary. */
+    async exportRepository(definitionId, { currentOnly = false } = {}) {
         const definition = this.templates?.get?.(definitionId);
         return await this.store.exportRepository(definitionId, {
+            currentOnly,
             label: definition?.name || definitionId
         });
     }
@@ -322,7 +323,8 @@ export class PrefabHistoryManager {
             importedAt: Date.now(),
             sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
             sourceLayerId: null,
-            boundaries: result.boundaries
+            boundaries: result.boundaries,
+            commits: result.commits
         });
         this.grid.modules.emit('prefabs:history-imported', {
             head: result.head,

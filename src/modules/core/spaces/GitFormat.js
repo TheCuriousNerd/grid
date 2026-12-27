@@ -295,6 +295,12 @@ export class GitReader {
         this.prefix = prefix;
         this.maxObjectBytes = maxObjectBytes;
         this.located = new Map();
+        // Off by default everywhere, but Gitea offers the first when a
+        // repository is made. Read as usual, it looks empty or damaged.
+        if (/^\s*(objectformat\s*=\s*"?sha256|refstorage\s*=\s*"?reftable)/im.test(this._text('config'))) {
+            throw new Error('This Git repository is stored in a way Grid cannot read (SHA-256 or reftable). '
+                + 'Download it as a ZIP from the website instead, which has the latest version');
+        }
         for (const path of files.keys()) {
             if (path.startsWith(`${prefix}objects/pack/`) && path.endsWith('.idx')) this._readIdx(path);
         }

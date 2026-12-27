@@ -847,7 +847,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Spaces & Layers',
         blurb: 'Navigate layers, save worlds, and configure space-wide components.',
         keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
-            'history', 'version', 'backup', 'back up', 'git', 'github', 'checkpoint', 'branch',
+            'history', 'version', 'backup', 'back up', 'git', 'github', 'gitea', 'checkpoint', 'branch',
             'snapshot', 'load', 'restore', 'access', 'permission', 'private', 'public', 'friends',
             'viewer', 'editor', 'admin', 'lighting', 'skybox', 'ambient audio', 'space component',
             'grid', 'floor', 'background', 'timer', 'state machine'],
@@ -884,11 +884,20 @@ const BUILT_IN_HELP_PAGES = [
             <p>Open <strong>Space Map → Layers → History</strong> to record versions of a layer, see what
             changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save a world or
             replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
-            <p><strong>Branches &amp; sharing → Back up…</strong> saves the layer with all its versions as a zipped
-            Git repository. Unzip it and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub.
-            It includes objects you have since deleted, so use a private repository unless you mean to share
-            them. To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
-            Prefabs have <strong>Back Up…</strong> in their right-click menu, and
+            <p><strong>Branches &amp; sharing → Back up…</strong> saves the layer as a zipped Git repository. Unzip it
+            and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub, Gitea or another Git
+            service.</p>
+            <ul>
+                <li><strong>All versions</strong> is the full backup, and later ones can be added to it. It includes
+                objects you have since deleted, so use a private repository unless you mean to share them.</li>
+                <li><strong>Current version only</strong> is a copy to share, without the past. It cannot be added to
+                another backup, so give it a new, empty repository.</li>
+            </ul>
+            <p>Create the repository without a README or other starting files, or Git will refuse the first upload.</p>
+            <p>To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
+            A website's <em>Download ZIP</em> has only the latest version; for all of them, clone the repository
+            with Git and zip the whole folder.</p>
+            <p>Prefabs have <strong>Back Up…</strong> in their right-click menu, and
             <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab.</p>
             <p>Versions made with a newer Grid are listed with a warning. If only some parts are newer, you can
             still open the version as a new layer.</p>

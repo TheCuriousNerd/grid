@@ -10,37 +10,66 @@ function formatBytes(bytes) {
         : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function shorten(text) {
+    const line = text.replace(/\s+/g, ' ').trim();
+    return line.length > 120 ? `${line.slice(0, 119)}…` : line;
+}
+
 /** What a person should know before this file goes anywhere, as dialog blocks. */
 export function describeBackup(summary, size) {
     const files = summary.assets
         ? `, and ${plural(summary.assets, 'attached file')} (${formatBytes(summary.assetBytes)})` : '';
+    const { currentOnly } = summary;
     const blocks = [{
         type: 'paragraph',
-        text: `A zipped Git repository, ${formatBytes(size)}: ${plural(summary.versions, 'version')} on `
+        text: currentOnly
+            ? `A zipped Git repository, ${formatBytes(size)}: only the current version, with `
+                + `${plural(summary.objects, 'object')}${files}.`
+            : `A zipped Git repository, ${formatBytes(size)}: ${plural(summary.versions, 'version')} on `
             + `${plural(summary.branches.length, 'branch', 'branches')}, `
             + `${plural(summary.objects, 'object')} in the latest${files}.`
     }];
 
-    const visible = ['every recorded version, including names, text and links inside objects'];
+    const visible = [currentOnly
+        ? 'everything in this version, including names, text and links inside objects'
+        : 'every recorded version, including names, text and links inside objects'];
     if (summary.deletedObjects) visible.push(plural(summary.deletedObjects, 'object') + ' you have since deleted');
-    if (summary.messages) visible.push(plural(summary.messages, 'version message'));
+    if (currentOnly && summary.message) visible.push(`its message: “${shorten(summary.message)}”`);
+    else if (summary.messages) visible.push(plural(summary.messages, 'version message'));
     visible.push(`the public ${summary.authors === 1 ? 'key' : 'keys'} of ${plural(summary.authors, 'author')}`);
+    if (currentOnly && summary.incomplete) visible.push('that there were earlier versions, but not what was in them');
     blocks.push({
         type: 'paragraph',
         label: 'Anyone who gets this can see',
-        text: `${visible.map((line) => `• ${line}`).join('\n')}\n\nOn GitHub, choose a private repository unless you mean to share all of it.`
+        text: `${visible.map((line) => `• ${line}`).join('\n')}\n\nOn GitHub, Gitea or any other Git service, `
+            + `choose a private repository unless you mean to share ${currentOnly ? 'this' : 'all of it'}.`
     });
+    if (!currentOnly) {
+        blocks.push({
+            type: 'paragraph',
+            label: 'The first time you upload it',
+            text: 'Use a new, empty repository, created without a README. Later backups can go to the same one.'
+        });
+    } else {
+        blocks.push({
+            type: 'paragraph',
+            label: 'Upload it to a new, empty repository',
+            text: 'Create it without a README. This copy stands alone, so Git will not add it to a repository that already holds another backup. '
+                + 'To keep one backup up to date, save all versions instead.'
+        });
+    }
 
     const absent = [];
     if (summary.missingAssets.length) {
         absent.push(`${plural(summary.missingAssets.length, 'file')} whose contents are not on this computer`);
     }
     if (summary.largeAssets.length) {
-        absent.push(`${plural(summary.largeAssets.length, 'file')} too large for GitHub (`
+        absent.push(`${plural(summary.largeAssets.length, 'file')} too large for many Git services (`
             + `${summary.largeAssets.map(({ size: bytes }) => formatBytes(bytes)).slice(0, 5).join(', ')})`);
     }
     if (summary.checkpoints) absent.push(`${plural(summary.checkpoints, 'checkpoint')} (only recorded versions are backed up)`);
-    if (summary.incomplete) absent.push('older versions this computer never received');
+    if (currentOnly) absent.push('earlier versions and other branches');
+    else if (summary.incomplete) absent.push('older versions this computer never received');
     if (absent.length) {
         blocks.push({
             type: 'paragraph', label: 'Not included', text: absent.map((line) => `• ${line}`).join('\n')
@@ -49,17 +78,38 @@ export function describeBackup(summary, size) {
     return blocks;
 }
 
-/** Show what is in a finished export, then save it. False when declined. */
-export async function saveHistoryBackup(grid, { bytes, filename, summary }, signal) {
-    const accepted = await grid.modules.get('core.ui')?.api?.confirm?.({
+/**
+ * Ask what to back up, make it with `exportBackup({ currentOnly })`, show what
+ * is in it, then save it. Returns the filename, or null when declined.
+ */
+export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparing } = {}) {
+    const ui = () => grid.modules.get('core.ui')?.api;
+    const picked = await ui()?.confirm?.({
+        title: 'What should this backup hold?',
+        blocks: [],
+        choicesLabel: 'Include',
+        pickOne: true,
+        choices: [
+            { id: 'all', checked: true, label: 'All versions: a full backup you can keep adding to' },
+            { id: 'current', checked: false, label: 'Current version only: a copy to share, without the past' }
+        ],
+        confirmLabel: 'Continue',
+        signal
+    });
+    if (!Array.isArray(picked) || signal?.aborted) return null;
+    onPreparing?.();
+    const result = await exportBackup({ currentOnly: picked.includes('current') });
+    if (!result || signal?.aborted) return null;
+    const { bytes, filename, summary } = result;
+    const accepted = await ui()?.confirm?.({
         title: 'Save this backup?',
         blocks: describeBackup(summary, bytes.length),
         confirmLabel: 'Save backup',
         signal
     });
-    if (accepted !== true || signal?.aborted) return false;
+    if (accepted !== true || signal?.aborted) return null;
     downloadFile(new Blob([bytes], { type: 'application/zip' }), filename);
-    return true;
+    return filename;
 }
 
 export function downloadFile(blob, filename) {

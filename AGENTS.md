@@ -1029,6 +1029,9 @@ Invariants that must not be relaxed:
   the same Git commit, or existing backups can no longer be continued. Never
   regenerate `test/fixtures/history/`.
 - A version imported without a valid signature is always shown as unsigned.
+- `shallow` lists versions this computer never received. Never add one that is
+  kept here, and drop it once it arrives: the retention walk stops there, so
+  cleanup could delete everything before it.
 - The `retain` lists in the index segments are the GC root, because blob GC harvests
   `hash` fields from persisted documents and nothing else references a history
   object. `core.spaces` also contributes a `files:gc-keep` handler that returns
@@ -2585,7 +2588,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
 | Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
 | Layer branches/forks/packages | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and persisting only real remaps, and package import refusing a bad object hash or a commit signature that does not match its named author |
-| History format/Git backups | `npm run test:spaces`; real Git accepting an export and its clone reading back identically, a later export extending an earlier one, Git edits and merges arriving unsigned, newer formats staying viewable and unwritten, bounded index writes, and the frozen samples |
+| History format/Git backups | `npm run test:spaces`; real Git accepting an export and its clone reading back identically, a later export extending an earlier one, a current-only export holding nothing older, importing a shortened copy without losing protection for the full history, Git edits and merges arriving unsigned, newer formats staying viewable and unwritten, bounded index writes, and the frozen samples |
 | Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a remapped fork, and incoming proposals surviving GC until discarded |
 | Prefab history | `npm run test:prefabs`; a commit per revision alongside the still-capped ring, a revision readable past it, forward-moving revert, variant merge-from-base with base-changed conflicts, publish/adopt keeping upstream lineage, and a deleted Prefab's history becoming collectible |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |

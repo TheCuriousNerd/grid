@@ -358,8 +358,8 @@ export default {
         },
 
         // A Prefab's history as a zipped Git repository, and back.
-        async exportPrefabRepository(prefabId) {
-            return await this.prefabHistory?.exportRepository(prefabId);
+        async exportPrefabRepository(prefabId, options = {}) {
+            return await this.prefabHistory?.exportRepository(prefabId, options);
         },
 
         async importPrefabBackupFile(file) {

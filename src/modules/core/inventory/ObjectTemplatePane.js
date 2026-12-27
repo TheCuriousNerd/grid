@@ -673,8 +673,10 @@ export class ObjectTemplatePane {
         const { signal } = this._confirmationLifetime;
         const notify = (message) => this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 4500);
         try {
-            const result = await this.manager.history.exportRepository(template.id);
-            if (await saveHistoryBackup(this.grid, result, signal)) notify(`Saved ${result.filename}`);
+            const saved = await saveHistoryBackup(
+                this.grid, (options) => this.manager.history.exportRepository(template.id, options), signal
+            );
+            if (saved) notify(`Saved ${saved}`);
         } catch (error) {
             notify(error?.message || 'Could not back up this Prefab');
         }

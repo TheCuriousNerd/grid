@@ -85,6 +85,25 @@ test('shared dialog resolves cancellation, approval, replacement, and unload saf
     assert.equal(windows.length, countBeforeInvalid);
     assert.equal(await dialog.open({ choices: new Array(1) }), false);
     assert.equal(windows.length, countBeforeInvalid);
+    const either = [
+        { id: 'all', label: 'All', checked: true },
+        { id: 'current', label: 'Current', checked: false }
+    ];
+    const chosen = dialog.open({ choices: either, choicesLabel: 'Include', pickOne: true });
+    const pickContent = windows.at(-1).options.content;
+    const pickGroup = pickContent.children[0].children.at(-1);
+    assert.equal(pickGroup.children[0].textContent, 'Include');
+    const radios = pickGroup.children.slice(1).map((row) => row.children[0]);
+    assert.deepEqual(radios.map(({ type, name }) => [type, name]), Array(2).fill(['radio', 'grid-confirmation-choice']));
+    radios[0].checked = false;
+    radios[1].checked = true;
+    pickContent.children.at(-1).children.at(-1).dispatchEvent(new Event('click'));
+    assert.deepEqual(await chosen, ['current']);
+    const beforeAmbiguous = windows.length;
+    assert.equal(await dialog.open({
+        pickOne: true, choices: either.map((choice) => ({ ...choice, checked: true }))
+    }), false);
+    assert.equal(windows.length, beforeAmbiguous);
     const controller = new AbortController();
     const aborted = dialog.open({ signal: controller.signal });
     controller.abort();

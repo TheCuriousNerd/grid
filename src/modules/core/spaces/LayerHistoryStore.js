@@ -1322,12 +1322,13 @@ export class LayerHistoryStore {
         // An incremental package stops at an ancestor it deliberately left
         // out. Recording those boundaries is what lets the retention walk
         // tell "absent by design" from "missing", which it otherwise has
-        // to treat as corruption and refuse.
-        this.refs.shallow = [...new Set([
-            ...(this.refs.shallow || []),
-            ...entries.flatMap(({ boundaries }) => (Array.isArray(boundaries) ? boundaries : []))
-                .filter((hash) => isHistoryHash(hash))
-        ])];
+        // to treat as corruption and refuse. Only what this computer does not
+        // have counts: a version already kept here, or one that came with this
+        // import, must go on protecting everything before it.
+        const boundaries = entries.flatMap((entry) => (Array.isArray(entry.boundaries) ? entry.boundaries : []))
+            .filter((hash) => isHistoryHash(hash) && !previousRetain.has(hash));
+        this.refs.shallow = [...new Set([...(previousShallow || []), ...boundaries])];
+        this._dropShallow(entries.flatMap(({ commits }) => (Array.isArray(commits) ? commits : [])));
         try {
             this._retain = await this._collectReachable();
             await this._persistRefs();
@@ -1338,6 +1339,12 @@ export class LayerHistoryStore {
             throw error;
         }
         return true;
+    }
+
+    // These versions are here now, so nothing may stop at them any more.
+    _dropShallow(hashes) {
+        const present = new Set(hashes);
+        this.refs.shallow = (this.refs.shallow || []).filter((hash) => !present.has(hash));
     }
 
     listIncoming() {
@@ -1431,7 +1438,7 @@ export class LayerHistoryStore {
         while (pending.length > 0 && range.length < limit) {
             const hash = pending.shift();
             if (!isHistoryHash(hash) || included.has(hash)) continue;
-            if (baseCommit && hash === baseCommit) {
+            if ((baseCommit && hash === baseCommit) || this.refs.shallow?.includes(hash)) {
                 boundaries.add(hash);
                 continue;
             }
@@ -1656,15 +1663,23 @@ export class LayerHistoryStore {
         return this.keyKind === 'id' ? HISTORY_KIND_PREFAB : HISTORY_KIND_WORLD;
     }
 
-    /** All branches as a zipped Git repository: `{ bytes, filename, summary }`. */
-    async exportRepository(layerId, { label = '' } = {}) {
+    /**
+     * All branches as a zipped Git repository: `{ bytes, filename, summary }`.
+     *
+     * `currentOnly` leaves out everything but the latest recorded version. It
+     * is still that version, with its id and signature, so Grid recognizes it
+     * and can merge changes made to it elsewhere. As a Git commit it has no
+     * parents, so it cannot continue any other backup.
+     */
+    async exportRepository(layerId, { label = '', currentOnly = false } = {}) {
         const refs = this.getLayerRefs(layerId);
         if (!refs?.head) throw new Error('There is no recorded history to back up');
         const storage = this._storage();
+        const current = currentOnly ? await this.readCommit(refs.head) : null;
         const result = await exportHistoryToGit({
-            branches: refs.branches,
+            branches: currentOnly ? { [refs.branch || DEFAULT_BRANCH]: refs.head } : refs.branches,
             head: refs.branch || refs.head,
-            shallow: new Set(this.refs.shallow || []),
+            shallow: new Set([...(this.refs.shallow || []), ...(current?.parents || [])]),
             readCommit: (hash) => this.readObject(hash),
             readObject: (hash) => this.readObject(hash),
             readTreeParts: (hash) => this._readTreeParts(hash),
@@ -1677,8 +1692,15 @@ export class LayerHistoryStore {
                     return null;
                 }
             }
-        }, { label, kind: this.kind });
-        return { ...result, summary: { ...result.summary, checkpoints: refs.checkpoints.length } };
+        }, { label, kind: this.kind, currentOnly });
+        return {
+            ...result,
+            summary: {
+                ...result.summary,
+                checkpoints: refs.checkpoints.length,
+                ...(currentOnly ? { currentOnly: true, message: current?.message || '' } : {})
+            }
+        };
     }
 
     /**
@@ -1716,7 +1738,8 @@ export class LayerHistoryStore {
                     importId,
                     label: read.label,
                     importedAt: Date.now(),
-                    boundaries: read.boundaries
+                    boundaries: read.boundaries,
+                    commits: [...read.commits.keys()]
                 })));
             } catch (error) {
                 for (const hash of added) this._signatures.delete(hash);
@@ -1899,6 +1922,7 @@ export class LayerHistoryStore {
             const previousEntry = this.refs.layers[layerId];
             const previousRetain = this._retain;
             const previousSignatures = this._signatures;
+            const previousShallow = this.refs.shallow;
             this.refs.layers[layerId] = entry;
             // Added to rather than recomputed: history that was already
             // damaged comes back as it was instead of being refused.
@@ -1906,6 +1930,8 @@ export class LayerHistoryStore {
             for (const { hash } of Array.isArray(saved.retain) ? saved.retain : []) {
                 if (isHistoryHash(hash)) this._retain.add(hash);
             }
+            // A shortened copy may have been imported while this was in Trash.
+            this._dropShallow(this._retain);
             this._signatures = new Map([
                 ...Object.entries(saved.signatures || {}).filter(([hash, signature]) =>
                     this._retain.has(hash) && typeof signature === 'string'),
@@ -1918,6 +1944,7 @@ export class LayerHistoryStore {
                 else delete this.refs.layers[layerId];
                 this._retain = previousRetain;
                 this._signatures = previousSignatures;
+                this.refs.shallow = previousShallow;
                 throw error;
             }
             return true;

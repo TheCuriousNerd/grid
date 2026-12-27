@@ -1081,9 +1081,10 @@ export default {
         },
 
         // The layer's history as a zipped Git repository, plus a summary of
-        // what is in it to show before it is saved anywhere.
-        async exportLayerHistoryRepository(layerId) {
-            return await this.manager.exportLayerHistoryRepository(layerId);
+        // what is in it to show before it is saved anywhere. `currentOnly`
+        // leaves out everything but the latest recorded version.
+        async exportLayerHistoryRepository(layerId, options = {}) {
+            return await this.manager.exportLayerHistoryRepository(layerId, options);
         },
 
         async importLayerHistoryPackage(rawPackage) {

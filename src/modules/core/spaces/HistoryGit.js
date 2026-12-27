@@ -38,7 +38,8 @@ import { GitReader, GitWriter, bytesText, readZip, textBytes, zipRepository } fr
 export const GIT_LAYOUT_VERSION = 1;
 export const GIT_EXPORT_EXTENSION = '.zip';
 
-// GitHub warns above 50 MiB and refuses above 100 MiB.
+// GitHub warns above 50 MiB and refuses above 100 MiB. Others vary; this is safe
+// everywhere.
 export const GIT_ASSET_MAX_BYTES = 50 * 1024 * 1024;
 // All of them together. A backup holds each file twice (history and folder)
 // and is built in memory.
@@ -59,12 +60,16 @@ export async function isZipFile(file) {
 }
 
 const NO_MESSAGE = '(no message)';
-const POINTER_START = 'version https://git-lfs.github.com/spec/v1\n';
+// Left in place of a file that is too large. Not a Git LFS pointer, which would
+// promise a file no server was ever sent; some refuse an upload over that.
+const LEFT_OUT = 'This file was too large for a Grid backup, so it is not included.\n';
 const CONSTANT_FILES = {
     '.gitattributes': '* text eol=lf\nassets/** -text\n',
     'README.md': '# Grid backup\n\n'
-        + 'This repository was made by Grid Zero (https://gridzero.dev). To open it, download\n'
-        + 'it as a zip and import that file in Grid. Every version of the history is a commit.\n'
+        + 'This repository was made by Grid Zero (https://gridzero.dev). Each version is a commit.\n\n'
+        + '- To open the latest version, download this repository as a zip and import that file\n'
+        + '  in Grid.\n'
+        + '- To bring back every version, clone it with Git, zip the whole folder, and import that.\n'
 };
 const INFO_FILES = { [HISTORY_KIND_WORLD]: 'world.json', [HISTORY_KIND_PREFAB]: 'prefab.json' };
 const infoFile = (kind) => INFO_FILES[kind] || 'info.json';
@@ -145,9 +150,13 @@ function folderName(label) {
  * Build the zip. `source` is `{ branches, head, readCommit, readTreeParts,
  * readObject, getSignature, loadAsset }`; `head` is a branch name or a version.
  * Returns `{ bytes, filename, summary }`, where the summary says what a person
- * should know before putting the file anywhere public.
+ * should know before putting the file anywhere public. With `currentOnly`, the
+ * folder and file get their own name, so unzipping one never lands in a full
+ * backup's repository.
  */
-export async function exportHistoryToGit(source, { label = '', kind = HISTORY_KIND_WORLD } = {}) {
+export async function exportHistoryToGit(source, {
+    label = '', kind = HISTORY_KIND_WORLD, currentOnly = false
+} = {}) {
     const writer = new GitWriter();
     const objectBlobs = new Map();
     const assetFiles = new Map();
@@ -182,7 +191,7 @@ export async function exportHistoryToGit(source, { label = '', kind = HISTORY_KI
                 || assetBytes + bytes.length > GIT_ASSETS_MAX_BYTES) {
                 largeAssets.push({ hash, size: bytes.length });
                 entry = [`assets/${hash}`, await addFile(
-                    textBytes(`${POINTER_START}oid sha256:${hash}\nsize ${bytes.length}\n`)
+                    textBytes(`${LEFT_OUT}sha256 ${hash}\nsize ${bytes.length}\n`)
                 )];
             } else {
                 assetBytes += bytes.length;
@@ -306,7 +315,7 @@ export async function exportHistoryToGit(source, { label = '', kind = HISTORY_KI
         if (name === headName) headBranch = gitName;
     }
 
-    const folder = folderName(label);
+    const folder = `${folderName(label)}${currentOnly ? '-current' : ''}`;
     return {
         bytes: await zipRepository({ folder, writer, branches, head: headBranch, files: tipFiles }),
         filename: `${folder}-git${GIT_EXPORT_EXTENSION}`,
@@ -327,8 +336,8 @@ export async function exportHistoryToGit(source, { label = '', kind = HISTORY_KI
 }
 
 /**
- * Read a zipped repository, or GitHub's "Download ZIP", which has the files
- * but not the history. Changes nothing; returns what to store:
+ * Read a zipped repository, or a site's "Download ZIP" (GitHub, Gitea), which
+ * has the files but not the history. Changes nothing; returns what to store:
  *
  *   { kind, label, heads: [{ hash, branch }], commits: Map hash → info,
  *     objects: Map hash → text, signatures: Map, assets: Map hash → bytes,
@@ -551,7 +560,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         const actual = bytes && [...new Uint8Array(
             await globalThis.crypto.subtle.digest('SHA-256', bytes)
         )].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-        // A pointer left in place of a large file, or an altered one.
+        // The note left in place of a large file, or an altered one.
         if (actual === hash) assets.set(hash, bytes);
         else missingAssets.push(hash);
     }

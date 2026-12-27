@@ -10,6 +10,7 @@ import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
 
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
 import { PREFAB_HISTORY_FILE_PREFIX } from '../src/modules/core/inventory/PrefabHistory.js';
+import { describeBackup, saveHistoryBackup } from '../src/modules/core/ui/HistoryBackup.js';
 import { isZipFile } from '../src/modules/core/spaces/HistoryGit.js';
 import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/spaces/LayerHistory.js';
 import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
@@ -196,6 +197,177 @@ test('a later export continues the earlier one', { skip: !hasGit }, async () => 
     } finally {
         fs.rmSync(first.folder, { recursive: true });
         fs.rmSync(second.folder, { recursive: true });
+    }
+});
+
+test('a backup of the current version stands alone, and is still that version', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const { head } = harness.store.getLayerRefs(0);
+    const { bytes, filename, summary } = await harness.store.exportRepository(0, { label: 'Garden', currentOnly: true });
+    assert.equal(filename, 'Garden-current-git.zip');
+    assert.deepEqual(
+        [summary.versions, summary.branches, summary.deletedObjects, summary.message],
+        [1, ['main'], 0, 'Merged idea']
+    );
+    const { folder, repo } = unpack(bytes);
+    try {
+        assert.equal(git(repo, 'fsck', '--strict', '--full'), '');
+        assert.equal(git(repo, 'status', '--porcelain'), '');
+        assert.equal(git(repo, 'rev-list', '--count', '--all'), '1');
+        const everything = git(repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').split('\n')
+            .map((id) => git(repo, 'cat-file', '-p', id)).join('\n');
+        for (const past of ['door-0c1b1e2a', 'First version', 'Without the door']) {
+            assert.ok(!everything.includes(past), `${past} is from an earlier version`);
+        }
+
+        // Somebody else edits it and sends it back.
+        const file = git(repo, 'ls-files', 'objects').split('\n').find((entry) => entry.includes('photo'));
+        const value = JSON.parse(fs.readFileSync(path.join(repo, file), 'utf8'));
+        value.data.name = 'Edited';
+        fs.writeFileSync(path.join(repo, file), JSON.stringify(value));
+        git(repo, 'commit', '-qam', 'Edit');
+        const fresh = await createStore();
+        const received = await fresh.store.importRepository(bytes);
+        assert.deepEqual([received.head, received.unsigned, received.edited], [head, 0, 0]);
+        const edited = await harness.store.importRepository(zipFolder(repo));
+        assert.equal(await harness.store.findMergeBase(head, edited.head), head, 'the edit can be merged');
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+});
+
+test('servers that check what they receive accept a backup, and their ZIP download opens', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-git-server-'));
+    const folders = [folder];
+    try {
+        for (const currentOnly of [false, true]) {
+            const copy = unpack((await harness.store.exportRepository(0, { currentOnly })).bytes);
+            folders.push(copy.folder);
+            const server = path.join(folder, `server-${currentOnly}.git`);
+            git(folder, 'init', '-q', '--bare', server);
+            git(server, 'config', 'receive.fsckObjects', 'true');
+            git(copy.repo, 'push', '-q', server, '--all');
+            // What GitHub and Gitea run for "Download ZIP".
+            const zip = path.join(folder, `${currentOnly}.zip`);
+            git(server, 'archive', '--format=zip', '--prefix=garden/', '-o', zip, 'main');
+            const result = await (await createStore()).store.importRepository(new Uint8Array(fs.readFileSync(zip)));
+            assert.deepEqual([result.historyIncluded, result.commits.length], [false, 1]);
+        }
+        const other = path.join(folder, 'sha256');
+        git(folder, 'init', '-q', '--object-format=sha256', other);
+        fs.writeFileSync(path.join(other, 'file'), 'text');
+        git(other, 'add', '.');
+        git(other, 'commit', '-qm', 'One');
+        git(other, 'gc', '-q');
+        await assert.rejects(harness.store.importRepository(zipFolder(other)), /SHA-256.*ZIP/);
+    } finally {
+        for (const path of folders) fs.rmSync(path, { recursive: true });
+    }
+});
+
+test('a file too large to include leaves a note that is not a Git LFS pointer', async () => {
+    const harness = await createStore();
+    const big = Buffer.alloc(51 * 1024 * 1024, 7);
+    const hash = sha256(big);
+    harness.blobs.set(hash, big);
+    await commit(harness, 'Big', [cube('film', { hash })]);
+    const { bytes, summary } = await harness.store.exportRepository(0, { label: 'Big' });
+    assert.deepEqual(summary.largeAssets, [{ hash, size: big.length }]);
+    const note = new TextDecoder().decode(unzipSync(bytes)[`Big/assets/${hash}`]);
+    assert.match(note, /^This file was too large/);
+    assert.ok(note.includes(hash) && !note.includes('git-lfs'));
+    const result = await (await createStore()).store.importRepository(bytes);
+    assert.deepEqual([result.edited, result.missingAssets], [0, [hash]]);
+});
+
+test('importing a shortened copy of a history that is already here keeps all of it', { skip: !hasGit }, async () => {
+    const shorten = {
+        'current version only': async ({ store }) => (await store.exportRepository(0, { currentOnly: true })).bytes,
+        'a shallow clone': async ({ store }) => {
+            const { folder, repo } = unpack((await store.exportRepository(0)).bytes);
+            git(folder, 'clone', '-q', '--depth', '1', `file://${repo}`, 'short');
+            const zip = zipFolder(path.join(folder, 'short'));
+            fs.rmSync(folder, { recursive: true });
+            return zip;
+        }
+    };
+    for (const [name, make] of Object.entries(shorten)) {
+        const harness = await sampleHistory();
+        const kept = harness.store.retainedHashes();
+        const short = await make(harness);
+        const { head } = await harness.store.importRepository(short);
+        assert.deepEqual(harness.store.retainedHashes(), kept, name);
+        await harness.store.discardIncoming(head);
+        assert.deepEqual(harness.store.retainedHashes(), kept, `${name}, discarded`);
+        assert.equal((await harness.store.exportRepository(0)).summary.versions, 4, name);
+
+        // The short copy first, then all of it.
+        const full = (await harness.store.exportRepository(0)).bytes;
+        const fresh = await createStore();
+        await fresh.store.importRepository(short);
+        await fresh.store.importRepository(full);
+        for (const hash of kept) {
+            if (hash !== 'f'.repeat(64)) assert.ok(fresh.store.retainedHashes().has(hash), `${name}, then a full backup`);
+        }
+
+        // The short copy while the original is in Trash.
+        const saved = await harness.store.captureHistory(0);
+        await harness.store.dropLayer(0);
+        await harness.store.importRepository(short);
+        await harness.store.restoreHistory(0, saved);
+        await harness.store.discardIncoming(head);
+        assert.deepEqual(harness.store.retainedHashes(), kept, `${name}, restored from Trash`);
+    }
+});
+
+test('a history without its beginning can itself be packaged and backed up', async () => {
+    const harness = await sampleHistory();
+    const { head } = harness.store.getLayerRefs(0);
+    const fresh = await createStore();
+    await fresh.store.importRepository((await harness.store.exportRepository(0, { currentOnly: true })).bytes);
+    await fresh.store.adoptHistory(3, { commit: head });
+    const envelope = await fresh.store.exportPackage({ layerId: 3, head });
+    assert.deepEqual(envelope.manifest.commits, [head]);
+    assert.equal(envelope.manifest.boundaries.length, 2);
+    const { summary } = await fresh.store.exportRepository(3);
+    assert.deepEqual([summary.versions, summary.incomplete], [1, true]);
+});
+
+test('saving a backup asks what it should hold, and says what each kind gives away', async () => {
+    const harness = await sampleHistory();
+    const said = async (options) => {
+        const { bytes, summary } = await harness.store.exportRepository(0, options);
+        return describeBackup(summary, bytes.length).map(({ label = '', text }) => `${label}\n${text}`).join('\n');
+    };
+    const all = await said({});
+    assert.match(all, /1 object you have since deleted/);
+    assert.match(all, /GitHub, Gitea or any other Git service/);
+    assert.match(all, /created without a README/);
+    const current = await said({ currentOnly: true });
+    assert.match(current, /only the current version, with 3 objects/);
+    assert.match(current, /its message: “Merged idea”/);
+    assert.match(current, /there were earlier versions/);
+    assert.match(current, /new, empty repository/);
+    assert.doesNotMatch(current, /since deleted|every recorded version/);
+
+    // Declining either question saves nothing.
+    for (const answers of [[false], [['current'], false]]) {
+        const asked = [];
+        const made = [];
+        const grid = { modules: { get: () => ({ api: { confirm: async (options) => {
+            asked.push(options);
+            return answers[asked.length - 1];
+        } } }) } };
+        const saved = await saveHistoryBackup(grid, async (options) => {
+            made.push(options);
+            return await harness.store.exportRepository(0, options);
+        });
+        assert.equal(saved, null);
+        assert.equal(asked.length, answers.length);
+        assert.equal(asked[0].pickOne, true);
+        assert.deepEqual(asked[0].choices.map(({ id, checked }) => [id, checked]), [['all', true], ['current', false]]);
+        assert.deepEqual(made, answers.length > 1 ? [{ currentOnly: true }] : []);
     }
 });
 

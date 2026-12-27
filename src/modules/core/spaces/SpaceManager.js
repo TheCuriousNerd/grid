@@ -2832,8 +2832,9 @@ export class SpaceManager {
         return await this.importLayerHistoryPackage(parsed);
     }
 
-    async exportLayerHistoryRepository(layerId = this.activeLayer) {
+    async exportLayerHistoryRepository(layerId = this.activeLayer, { currentOnly = false } = {}) {
         return await this.layerHistory.exportRepository(layerId, {
+            currentOnly,
             label: this.layerInfo.get(layerId)?.name || `Layer ${layerId}`
         });
     }
@@ -2870,7 +2871,8 @@ export class SpaceManager {
             importedAt: Date.now(),
             sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
             sourceLayerId: result.manifest.sourceLayerId,
-            boundaries: result.boundaries
+            boundaries: result.boundaries,
+            commits: result.commits
         });
         this.grid.modules.emit('layer-history:package-imported', {
             head: result.head,
