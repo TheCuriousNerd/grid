@@ -175,7 +175,7 @@ function buildControlsPage(grid) {
         <table class="help-table">
             <tr><td class="help-keys-cell"><kbd>Left click</kbd></td><td>Select / interact with objects and UI</td></tr>
             <tr><td class="help-keys-cell"><kbd>Right drag</kbd></td><td>Look around (hold and move)</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects (touch: long-press)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects and in windows (touch: long-press)</td></tr>
             <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits).
                 On touch, double-tap empty space swaps Move / Interact mode instead</td></tr>
         </table>
@@ -514,7 +514,7 @@ const BUILT_IN_HELP_PAGES = [
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double Jump Fly Up toggles walk fly, double click free look pointer lock. '
-            + 'Touch long press right click context menu, double tap move interact mode, drag objects.',
+            + 'Touch long press right click context menu in windows, lists and round buttons, double tap move interact mode, drag objects.',
         build: buildControlsPage
     },
     {
@@ -604,6 +604,10 @@ const BUILT_IN_HELP_PAGES = [
                 with its original finger, and <strong>Move</strong> keeps its joystick and look controls.</p>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p><strong>Long-press in windows too</strong> — hold a file, prefab, list row, tab, or
+                round button still to open its right-click menu. Moving, scrolling, or adding a
+                second finger cancels it. Text fields keep the system's own menu, and the
+                microphone button keeps its hold for talking.</p>
             <p><strong>Drag a window by its title bar</strong> to move it without selecting its
                 title. Text selection and scrolling inside the window still work. You can keep
                 one finger on the joystick while dragging with another.</p>

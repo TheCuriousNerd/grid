@@ -121,6 +121,7 @@ export class ListMarquee {
         this._state = null;
         this._moveHandler = null;
         this._upHandler = null;
+        this._cancelHandler = null;
     }
 
     get active() {
@@ -157,8 +158,12 @@ export class ListMarquee {
         };
         this._moveHandler = (moveEvent) => this.update(moveEvent);
         this._upHandler = (upEvent) => this.finish(upEvent);
+        // The system took the finger, or a long press opened a menu under it.
+        // Neither is a click, so the selection stays for the menu to act on.
+        this._cancelHandler = () => this.finish(null, { cancel: true });
         globalThis.window?.addEventListener?.('pointermove', this._moveHandler, true);
         globalThis.window?.addEventListener?.('pointerup', this._upHandler, true);
+        globalThis.window?.addEventListener?.('pointercancel', this._cancelHandler, true);
         // A row owns its stationary click. Do not suppress the browser's
         // compatibility mouse/click events before this becomes a drag.
         if (clearOnClick) event?.preventDefault?.();
@@ -235,10 +240,12 @@ export class ListMarquee {
         if (!state) return;
         globalThis.window?.removeEventListener?.('pointermove', this._moveHandler, true);
         globalThis.window?.removeEventListener?.('pointerup', this._upHandler, true);
+        globalThis.window?.removeEventListener?.('pointercancel', this._cancelHandler, true);
         state.overlay?.remove?.();
         this._state = null;
         this._moveHandler = null;
         this._upHandler = null;
+        this._cancelHandler = null;
         // A press on empty space that never became a drag is a click that
         // clears the selection — unless it was modified, which means the user
         // is adding to the selection rather than starting over.

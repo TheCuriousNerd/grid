@@ -414,6 +414,8 @@ test('the button is a bare circle in the slot above the chat bubble', (t) => {
     const handle = h.handle();
 
     assert.ok(handle, 'the widget exists as soon as core.ui loads');
+    assert.equal(h.button().getAttribute('data-grid-long-press'), 'off',
+        'holding it talks or mutes, so a hold must not also open a menu');
     assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
     // No title bar means nothing to collapse or dismiss from, which is the
     // whole point: hiding it is a right-click or a Settings toggle.
