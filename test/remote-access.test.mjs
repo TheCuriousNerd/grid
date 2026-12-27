@@ -174,6 +174,37 @@ async function closeStartedServer(started, sockets = []) {
     }
 }
 
+function listenOnce(server, ...options) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(...options, () => resolve(server.address().port));
+    });
+}
+
+const closeListener = (server) => new Promise((resolve) => server.close(resolve));
+
+// Two neighboring ports, for HTTP and HTTPS, that stay free until a server
+// started later asks for them. Systems hand out higher ports to any program's
+// outgoing connections, so one learned from `listen(0)` can be gone by then.
+async function findFreePortPair() {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        const port = 20_000 + Math.floor(Math.random() * 12_000);
+        try {
+            for (const candidate of [port, port + 1]) {
+                for (const host of ['127.0.0.1', undefined]) {
+                    const server = http.createServer();
+                    await listenOnce(server, { port: candidate, host });
+                    await closeListener(server);
+                }
+            }
+            return port;
+        } catch (error) {
+            if (error.code !== 'EADDRINUSE') throw error;
+        }
+    }
+    throw new Error('no free port pair found');
+}
+
 function waitForChildExit(child) {
     if (child.exitCode !== null || child.signalCode !== null) {
         return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
@@ -743,7 +774,11 @@ test('the built remote path serves the app, storage, and authorized WebSocket to
 
 test('the mobile access switch relaxes the guards at runtime and persists', {
     timeout: 30_000
-}, async () => {
+}, async (t) => {
+    // The server reissues its certificate when this machine's addresses change,
+    // and macOS changes its AirDrop address on its own every so often.
+    const interfaces = os.networkInterfaces();
+    t.mock.method(os, 'networkInterfaces', () => interfaces);
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-mobile-access-'));
     const dataDir = path.join(root, 'data');
     const staticDir = path.join(root, 'dist');
@@ -1002,6 +1037,43 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
     }
 });
 
+test('a port another program holds on loopback counts as in use', {
+    timeout: 20_000
+}, async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-remote-shared-'));
+    const staticDir = path.join(root, 'dist');
+    await fs.mkdir(staticDir, { recursive: true });
+    await fs.writeFile(path.join(staticDir, 'index.html'), '<!doctype html>');
+    const previousDisableP2P = process.env.GRID_DISABLE_P2P;
+    process.env.GRID_DISABLE_P2P = 'true';
+    const other = http.createServer((_request, response) => response.end('another program'));
+    let started;
+    try {
+        const port = await findFreePortPair();
+        // macOS lets both listen, and gives loopback requests to the other one.
+        for (const [held, message] of [
+            [port, new RegExp(`^Port ${port} is already in use`)],
+            [port + 1, new RegExp(`^HTTPS port ${port + 1} is already in use`)]
+        ]) {
+            await listenOnce(other, held, '127.0.0.1');
+            await t.test(held === port ? 'HTTP' : 'HTTPS', () => assert.rejects(async () => {
+                started = await startBuiltServer({
+                    port, httpsPort: port + 1, dataDir: path.join(root, `data-${held}`), staticDir
+                });
+            }, { message }));
+            await closeStartedServer(started);
+            started = null;
+            await closeListener(other);
+        }
+    } finally {
+        await closeStartedServer(started);
+        other.close();
+        if (previousDisableP2P === undefined) delete process.env.GRID_DISABLE_P2P;
+        else process.env.GRID_DISABLE_P2P = previousDisableP2P;
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});
+
 test('the standalone built server releases its port and data lock on SIGTERM', {
     timeout: 30_000
 }, async () => {
@@ -1014,17 +1086,8 @@ test('the standalone built server releases its port and data lock on SIGTERM', {
         '<!doctype html><title>signal-test</title>'
     );
 
-    // Reserve an ephemeral port long enough to learn its number, then verify
-    // that two successive standalone processes can own that exact endpoint.
-    const reservation = http.createServer();
-    await new Promise((resolve, reject) => {
-        reservation.once('error', reject);
-        reservation.listen(0, '127.0.0.1', resolve);
-    });
-    const port = reservation.address().port;
-    await new Promise((resolve, reject) => {
-        reservation.close((error) => error ? reject(error) : resolve());
-    });
+    // Two successive standalone processes must own this exact endpoint.
+    const port = await findFreePortPair();
 
     const children = new Set();
     try {

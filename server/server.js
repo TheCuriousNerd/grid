@@ -11,7 +11,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
 import os from 'os'; // Added for os.tmpdir()
-import { isIP } from 'net';
+import net, { isIP } from 'net';
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -5085,6 +5085,28 @@ async function startServerLocked(
         return server;
     };
 
+    // Grid listens on every interface. macOS lets that share a port with a
+    // program already listening on 127.0.0.1 only, and then gives that program
+    // every loopback request meant for Grid. Ask for loopback first, so that a
+    // port held there counts as in use. Port 0 resolves to a port free there.
+    const claimLoopbackPort = (port) => new Promise((resolve, reject) => {
+        const probe = net.createServer();
+        probe.once('error', (error) => {
+            if (error.code === 'EADDRINUSE') reject(error);
+            // macOS refuses ports below 1024 on loopback but not on every
+            // interface, so let the real listener decide.
+            else resolve(port);
+        });
+        probe.listen(port, '127.0.0.1', () => {
+            const claimed = probe.address().port;
+            probe.close(() => resolve(claimed));
+        });
+    });
+    const listenOnFreePort = (server, port) => claimLoopbackPort(port).then(
+        (claimed) => server.listen(claimed),
+        (error) => server.emit('error', error)
+    );
+
     const nextAvailableHttpsPort = (current, httpPort) => {
         let next = current >= 65535 ? 1024 : current + 1;
         if (next === httpPort) next = next >= 65535 ? 1024 : next + 1;
@@ -5118,9 +5140,9 @@ async function startServerLocked(
             }, app));
 
             const onStartupError = (error) => {
-                if (error.code === 'EADDRINUSE' && port !== 0) {
+                if (error.code === 'EADDRINUSE') {
                     resolve(trySecurePort(
-                        nextAvailableHttpsPort(port, httpPort),
+                        port === 0 ? 0 : nextAvailableHttpsPort(port, httpPort),
                         attempts + 1
                     ));
                     return;
@@ -5128,7 +5150,7 @@ async function startServerLocked(
                 reject(error);
             };
             secureServer.once('error', onStartupError);
-            secureServer.listen(port, () => {
+            secureServer.once('listening', () => {
                 secureServer.removeListener('error', onStartupError);
                 secureServer.on('error', (error) => {
                     console.warn(`[Grid] Local HTTPS listener error: ${error.message}`);
@@ -5140,6 +5162,7 @@ async function startServerLocked(
                 );
                 resolve({ server: secureServer, port: listeningPort });
             });
+            listenOnFreePort(secureServer, port);
         });
 
         return trySecurePort(preferred);
@@ -5158,15 +5181,16 @@ async function startServerLocked(
 
             server.on('error', (e) => {
                 if (e.code === 'EADDRINUSE') {
-                    console.log(`Port ${port} in use, trying ${port + 1}...`);
+                    const next = port === 0 ? 0 : port + 1;
+                    console.log(`Port ${port} in use, trying ${next}...`);
                     server.close();
-                    resolve(tryListen(port + 1));
+                    resolve(tryListen(next));
                 } else {
                     reject(e);
                 }
             });
 
-            server.listen(port, async () => {
+            server.once('listening', async () => {
                 const listeningPort = Number(server.address()?.port) || port;
                 console.log(`Grid Server running on port ${listeningPort}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
@@ -5436,6 +5460,7 @@ async function startServerLocked(
                     coreImageService
                 });
             });
+            listenOnFreePort(server, port);
         });
     };
 
