@@ -68,6 +68,7 @@ computer's Trash.
   same item at the same time.
 - File contents named by Trash count as used, so they are not cleaned up. If
   Trash cannot be read, cleanup stops.
+- Trash shows the local deletion date and time. Use **Preview** on a Grid Editor draft to read its text without restoring it.
 - Trash is local to the profile and is never offered to other people.
 - Folders over 500 MB or 5,000 items are refused.
 - Files put back into a folder get the computer's default permissions. A script

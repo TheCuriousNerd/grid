@@ -23,6 +23,9 @@ const css = `
 .grid-trash .gt-text { flex:1 1 180px; min-width:0; }
 .grid-trash .gt-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
 .grid-trash .gt-meta { color:#a3abc7; font-size:12px; overflow-wrap:anywhere; }
+.grid-trash .gt-preview { flex:1 1 100%; min-width:0; max-height:14em; overflow:auto; margin:0;
+    padding:10px; border-radius:6px; background:#10121b; white-space:pre-wrap; overflow-wrap:anywhere;
+    user-select:text; font:12px/1.5 monospace; }
 .grid-trash .gt-empty { margin:auto; padding:24px; text-align:center; color:#a3abc7; }
 .grid-trash .gt-status { padding:8px 12px; border-top:1px solid #313448; color:#ffb1b8; }
 .grid-trash .gt-status:empty { display:none; }
@@ -158,6 +161,34 @@ export class TrashWindow {
         const status = add(root, 'div', 'gt-status');
         status.setAttribute('role', 'alert');
 
+        const addPreview = (row, item, label) => {
+            const toggle = button(row, 'Preview', async () => {
+                if (!preview.hidden) {
+                    preview.hidden = true;
+                    preview.textContent = '';
+                    toggle.textContent = 'Preview';
+                    toggle.setAttribute('aria-expanded', 'false');
+                    return;
+                }
+                const blob = await this.grid.modules.get('core.storage')?.api?.loadBlob(item.payload.hash);
+                if (!blob) throw new Error('The saved copy is missing');
+                const { text } = JSON.parse(await blob.text());
+                if (typeof text !== 'string') throw new Error('This draft cannot be previewed');
+                if (lifetime.signal.aborted || row.parentNode !== list) return;
+                preview.textContent = text || '(Empty draft)';
+                preview.hidden = false;
+                toggle.textContent = 'Hide';
+                toggle.setAttribute('aria-expanded', 'true');
+            });
+            toggle.setAttribute('aria-expanded', 'false');
+            const preview = document.createElement('pre');
+            preview.className = 'gt-preview';
+            preview.hidden = true;
+            preview.tabIndex = 0;
+            preview.setAttribute('aria-label', label);
+            return preview;
+        };
+
         const render = () => {
             const trash = this.trash;
             const items = trash?.list() || [];
@@ -173,18 +204,22 @@ export class TrashWindow {
                 setGridIcon(add(row, 'span', 'gt-icon'), item.icon?.replace(/^grid:/, '') || 'file', { size: 18 });
                 const text = add(row, 'div', 'gt-text');
                 add(text, 'div', 'gt-name', item.name).title = item.name;
-                add(text, 'div', 'gt-meta', [item.from, size(item.size),
-                    `Deleted ${new Date(item.deletedAt).toLocaleDateString()}`, timeLeft(item.deletedAt)]
+                const deleted = new Date(item.deletedAt).toLocaleString();
+                const label = `${item.name}, deleted ${deleted}`;
+                add(text, 'div', 'gt-meta', [item.from, size(item.size), `Deleted ${deleted}`, timeLeft(item.deletedAt)]
                     .filter(Boolean).join(' · '));
-                button(row, 'Restore', () => this.restore([item])).setAttribute('aria-label', `Restore ${item.name}`);
+                const preview = item.module === 'core.ui' && item.kind === 'draft'
+                    ? addPreview(row, item, label) : null;
+                button(row, 'Restore', () => this.restore([item])).setAttribute('aria-label', `Restore ${label}`);
                 button(row, 'Delete…', async () => {
                     const yes = await confirm({
                         title: 'Delete permanently?',
-                        message: `Permanently delete “${item.name}”? This cannot be undone.`,
+                        message: `Permanently delete “${item.name}” (deleted ${deleted})? This cannot be undone.`,
                         confirmLabel: 'Delete permanently'
                     });
                     if (yes && !lifetime.signal.aborted) await this.trash.remove(item.id);
-                }, 'gt-danger').setAttribute('aria-label', `Delete ${item.name} permanently`);
+                }, 'gt-danger').setAttribute('aria-label', `Delete ${label} permanently`);
+                if (preview) row.appendChild(preview);
             }
         };
         this._render = render;
