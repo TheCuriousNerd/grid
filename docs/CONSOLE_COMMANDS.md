@@ -161,7 +161,7 @@ persisted, and synchronized through world interactions.
 | `layer fork [id] [commit] [--name <name>]` | Copy a layer, a commit of one, or a visited layer into a new layer. |
 | `layer package [id] [base]` | Build a signed portable history package. |
 | `layer incoming` | List imported history waiting for review. |
-| `layer merge <id> <commit> [--ours\|--theirs]` | Three-way merge a commit or proposal into a layer. |
+| `layer merge <id> <commit> [--ours\|--theirs] [--unrelated]` | Three-way merge a commit or proposal into a layer. `--unrelated` allows one that has nothing in common with it. |
 | `layer clear <id> --yes` | Remove a layer's objects and persisted snapshot. |
 | `layer delete <id> --yes` | Permanently delete a non-active personal layer. |
 | `layer apply <id> <commit> <objectId...> --yes` | Apply only the named objects from a commit. |

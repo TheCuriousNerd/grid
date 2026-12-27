@@ -18,6 +18,8 @@ import {
     summarizeObjectDiff
 } from '../src/modules/core/spaces/LayerHistoryDiff.js';
 import {
+    copiedEntityId,
+    matchCopiedEntities,
     COMPONENTS_CONFLICT_ID,
     resolveMerge,
     threeWayMergeTrees
@@ -2004,6 +2006,134 @@ test('merging into a remapped fork translates the incoming IDs into its own spac
     assert.equal(harness.entities.has('cube-1'), true, 'and the upstream object is untouched');
 });
 
+// The owner's world, and a visitor who is standing in it and forks it.
+async function forkWhileVisiting() {
+    const owner = createHarness();
+    await owner.manager.layerHistory.load();
+    owner.addEntity(makeEntity('lamp', 'core:cube', { name: 'Lamp' }));
+    owner.addEntity(makeEntity('door', 'core:cube', { name: 'Door', frame: 'chair' }));
+    owner.addEntity(makeEntity('chair', 'core:cube', { name: 'Chair' }));
+    await owner.manager.commitLayer(LAYER, { message: 'one' });
+
+    const visitor = createHarness({ currentUserKey: VISITOR_KEY, activeLayer: -2 });
+    visitor.manager.remoteLayerRuntimes.set(-2, {
+        runtimeLayerId: -2, ownerPublicKey: OWNER_KEY, layerId: LAYER, name: 'Workshop'
+    });
+    visitor.manager.layerInfo.set(-2, { id: -2, name: 'Workshop', owner: OWNER_KEY });
+    // This one already goes by a local name on the visitor's computer.
+    visitor.manager._remoteIdMapForRuntime(-2).set('lamp', 'local-lamp');
+    visitor.addEntity(makeEntity('local-lamp', 'core:cube', { name: 'Lamp' }), { layerId: -2 });
+    visitor.addEntity(makeEntity('door', 'core:cube', { name: 'Door', frame: 'chair' }), { layerId: -2 });
+    visitor.addEntity(makeEntity('chair', 'core:cube', { name: 'Chair' }), { layerId: -2 });
+    await visitor.manager.layerHistory.load();
+    const forkId = await visitor.manager.forkLayer(-2);
+    visitor.manager.activeLayer = forkId;
+    visitor.manager.context = { type: 'personal', owner: VISITOR_KEY, targetLayer: forkId };
+
+    const inLayer = (harness, layerId) => [...harness.manager.layerEntities.get(layerId)]
+        .map((id) => harness.entities.get(id));
+    const named = (harness, layerId, name) => inLayer(harness, layerId)
+        .find((entity) => entity.data.name === name);
+    const world = (harness, layerId) => inLayer(harness, layerId)
+        .map((entity) => `${entity.data.name}@${entity.position.x}`).sort();
+    const send = async (from, layerId, to, options = {}) => {
+        const { bytes } = await from.manager.exportLayerHistoryRepository(layerId, options);
+        return (await to.manager.importLayerHistoryPackageFile(new Blob([bytes]))).head;
+    };
+    return { owner, visitor, forkId, named, world, send };
+}
+
+test('a fork made while visiting merges back without duplicating anything', async () => {
+    const { owner, visitor, forkId, named, world, send } = await forkWhileVisiting();
+    named(visitor, forkId, 'Lamp').position.x = 9;
+    const chair = named(visitor, forkId, 'Chair').id;
+    visitor.entities.delete(chair);
+    visitor.manager.layerEntities.get(forkId).delete(chair);
+    visitor.addEntity(makeEntity('gift', 'core:cube', { name: 'Gift' }), { layerId: forkId });
+    await visitor.manager.commitLayer(forkId, { message: 'theirs' });
+    owner.entities.get('door').position.x = -5;
+    await owner.manager.commitLayer(LAYER, { message: 'ours' });
+
+    let merged = await owner.manager.mergeLayerCommit(LAYER, await send(visitor, forkId, owner));
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.deepEqual(world(owner, LAYER), ['Door@-5', 'Gift@0', 'Lamp@9']);
+    assert.ok(owner.entities.has('lamp'), 'objects keep the names their owner gave them');
+
+    // And again, now that the two histories have met.
+    named(visitor, forkId, 'Lamp').position.x = 11;
+    await visitor.manager.commitLayer(forkId, { message: 'theirs again' });
+    merged = await owner.manager.mergeLayerCommit(LAYER, await send(visitor, forkId, owner));
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.deepEqual(world(owner, LAYER), ['Door@-5', 'Gift@0', 'Lamp@11']);
+
+    // The other way, while the layer it came from is still loaded.
+    owner.addEntity(makeEntity('rug', 'core:cube', { name: 'Rug' }));
+    await owner.manager.commitLayer(LAYER, { message: 'a rug' });
+    visitor.addEntity(makeEntity('rug', 'core:cube', { name: 'Rug' }), { layerId: -2 });
+    merged = await visitor.manager.mergeLayerCommit(forkId, await send(owner, LAYER, visitor));
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.deepEqual(world(visitor, forkId), ['Door@-5', 'Gift@0', 'Lamp@11', 'Rug@0']);
+});
+
+test('a fork takes its owner\'s later versions before it was ever sent back', async () => {
+    const { owner, visitor, forkId, named, world, send } = await forkWhileVisiting();
+    named(visitor, forkId, 'Lamp').position.x = 9;
+    await visitor.manager.commitLayer(forkId, { message: 'mine' });
+    owner.entities.get('door').position.x = -5;
+    owner.entities.delete('chair');
+    owner.manager.layerEntities.get(LAYER).delete('chair');
+    await owner.manager.commitLayer(LAYER, { message: 'theirs' });
+
+    const merged = await visitor.manager.mergeLayerCommit(forkId, await send(owner, LAYER, visitor));
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.deepEqual(world(visitor, forkId), ['Door@-5', 'Lamp@9']);
+    assert.equal(visitor.manager.getLayerInfo(forkId).name, 'Workshop (fork)', 'and keeps its own name');
+});
+
+test('a fork sent without its past asks about differences instead of duplicating', async () => {
+    const { owner, visitor, forkId, named, send } = await forkWhileVisiting();
+    named(visitor, forkId, 'Lamp').position.x = 9;
+    await visitor.manager.commitLayer(forkId, { message: 'theirs' });
+    const head = await send(visitor, forkId, owner, { currentOnly: true });
+    const prepared = await owner.manager.prepareLayerMerge(LAYER, head);
+    assert.equal(prepared.base, null);
+    assert.deepEqual(Object.keys(prepared.merged.entities).sort(), ['chair', 'door', 'lamp']);
+    assert.deepEqual(prepared.conflicts.map(({ id }) => id), ['lamp']);
+});
+
+test('merging a history with nothing in common has to be asked for', async () => {
+    const owner = createHarness();
+    await owner.manager.layerHistory.load();
+    owner.addEntity(makeEntity('lamp'));
+    await owner.manager.commitLayer(LAYER, { message: 'one' });
+    const other = createHarness({ currentUserKey: VISITOR_KEY, layerOwner: VISITOR_KEY });
+    await other.manager.layerHistory.load();
+    other.addEntity(makeEntity('tree'));
+    other.addEntity(makeEntity('bush'));
+    const { hash } = await other.manager.commitLayer(LAYER, { message: 'elsewhere' });
+    const { bytes } = await other.manager.exportLayerHistoryRepository(LAYER);
+    await owner.manager.importLayerHistoryPackageFile(new Blob([bytes]));
+
+    assert.deepEqual(await owner.manager.mergeLayerCommit(LAYER, hash), { ok: false, reason: 'unrelated', adds: 2 });
+    assert.equal(owner.entities.size, 1);
+    const { conflicts } = await owner.manager.prepareLayerMerge(LAYER, hash);
+    const merged = await owner.manager.mergeLayerCommit(LAYER, hash, {
+        allowUnrelated: true, resolutions: Object.fromEntries(conflicts.map(({ id }) => [id, 'ours']))
+    });
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.equal(owner.entities.size, 3);
+});
+
+test('copies are matched by the id they carry, unless one side holds two', () => {
+    const tree = (...ids) => ({ entities: Object.fromEntries(ids.map((id) => [id, 'x'])) });
+    const copy = copiedEntityId('a');
+    assert.match(copy, /^a~[0-9a-f]{8}$/);
+    assert.match(copiedEntityId(copy), /^a~[0-9a-f]{8}$/, 'a copy of a copy still names the original');
+    assert.deepEqual([...matchCopiedEntities(tree('a', 'b'), null, tree(copy, 'c'))], [[copy, 'a']]);
+    assert.deepEqual([...matchCopiedEntities(tree('b'), tree('a'), tree(copy))], [[copy, 'a']]);
+    assert.equal(matchCopiedEntities(tree('a', copy), null, tree('a~00000000')).size, 0);
+});
+
 // --- history window presentation -------------------------------------------
 
 // Enough DOM for the window to build its tree and for a click to reach a
@@ -2138,6 +2268,30 @@ async function openHistoryWindowBody(t, harness, layerId = LAYER) {
         && body.querySelectorAll('.glh-commit-changes').every(node => node.textContent));
     return { win, body };
 }
+
+test('the window asks before adding a history that has nothing in common', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const { hash } = await harness.manager.commitLayer(LAYER, { message: 'first' });
+    const { win, body } = await openHistoryWindowBody(t, harness);
+    const asked = [];
+    const answers = [true, false, true, true];
+    harness.grid.modules.get('core.ui').api.confirm = async ({ message }) => {
+        asked.push(message);
+        return answers.shift();
+    };
+    const merges = [];
+    win.spaces.api.mergeLayerCommit = async (_layer, _commit, options) => {
+        merges.push(options);
+        return options.allowUnrelated ? { ok: true } : { ok: false, reason: 'unrelated', adds: 2 };
+    };
+    await win._merge(body, LAYER, hash);
+    assert.match(asked[1], /nothing in common .* its 2 objects beside yours/);
+    assert.deepEqual(merges, [{}], 'saying no adds nothing');
+    await win._merge(body, LAYER, hash);
+    assert.equal(merges.at(-1).allowUnrelated, true);
+});
 
 test('checking an object in the review list enables Apply selected', async (t) => {
     const harness = createHarness();
@@ -2332,6 +2486,7 @@ test('history refresh preserves a draft message and the timeline scroll position
     assert.equal(body.querySelector('.glh-list').scrollTop, 180);
     assert.equal(body.querySelector('.glh-tools').open, false);
     assert.equal(body.querySelector('.glh-current').textContent, 'Current');
+    assert.equal(body.querySelector('.glh-preview').textContent, 'Preview');
 });
 
 test('a history refresh keeps the composer disabled until its pending commit finishes', async (t) => {

@@ -593,6 +593,7 @@ export class LayerHistoryStore {
         message = '',
         worldRevision = 0,
         authors = {},
+        forkedFrom = null,
         checkpoint = false,
         committedAt = Date.now(),
         allowEmpty = false
@@ -632,7 +633,8 @@ export class LayerHistoryStore {
             message: String(message || '').slice(0, MESSAGE_MAX_LENGTH),
             worldRevision: Number.isSafeInteger(worldRevision) ? worldRevision : 0,
             checkpoint: checkpoint === true,
-            authors: this._normalizeAuthors(authors)
+            authors: this._normalizeAuthors(authors),
+            forkedFrom
         });
         const commitEncoded = await encodeHistoryObject(commit);
 
@@ -1196,7 +1198,31 @@ export class LayerHistoryStore {
      * They are cached rather than written: a merge preview must not leave
      * anything behind, and the commit path writes what it keeps.
      */
-    async translateTree(tree, remap) {
+    async translateTree(tree, ...renames) {
+        const steps = renames.map((step) => (step instanceof Map ? step : new Map(Object.entries(step || {}))));
+        const remap = {};
+        for (const id of new Set(steps.flatMap((step) => [...step.keys()]))) {
+            const target = steps.reduce((current, step) => step.get(current) || current, id);
+            if (target !== id) remap[id] = target;
+        }
+        return this._translateTree(tree, remap);
+    }
+
+    // The version a history started from, following its own side of any merge.
+    // Null when it reaches further back than this computer has.
+    async firstVersion(head) {
+        const seen = new Set();
+        for (let hash = head; isHistoryHash(hash) && !seen.has(hash);) {
+            seen.add(hash);
+            const commit = await this.readObject(hash);
+            if (!commit) return null;
+            if (!commit.parents?.length) return { hash, commit };
+            [hash] = commit.parents;
+        }
+        return null;
+    }
+
+    async _translateTree(tree, remap) {
         if (!remap || !Object.keys(remap).length) return { tree, pendingWrites: [] };
         const idMap = new Map(Object.entries(remap));
         const entities = {};
@@ -1206,13 +1232,14 @@ export class LayerHistoryStore {
             const localId = idMap.get(id) || id;
             const object = await this.readObject(hash);
             if (!object) throw new Error(`Object ${hash} is missing or unreadable`);
-            if (localId === id) {
+            const translated = remapObjectIds(object, idMap);
+            translated.id = localId;
+            // An object that keeps its own name can still refer to a renamed one.
+            const encoded = await encodeHistoryObject(translated);
+            if (encoded.hash === hash) {
                 entities[id] = hash;
                 continue;
             }
-            const translated = remapObjectIds(object, idMap);
-            translated.id = localId;
-            const encoded = await encodeHistoryObject(translated);
             this._cacheText(encoded.hash, encoded.text);
             entities[localId] = encoded.hash;
             if (!this._storedObjects.has(encoded.hash)) {

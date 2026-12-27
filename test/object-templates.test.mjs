@@ -1991,3 +1991,20 @@ test('a Prefab is named after the label someone gave the object', () => {
     assert.equal(capture({}), 'sphere');
     assert.equal(capture({ displayLabel: 'Moon' }, { name: 'Chosen' }), 'Chosen');
 });
+
+test('the Prefab toolbar menu offers backups to people who cannot right-click', () => {
+    const recorded = new Set(['a']);
+    const pane = Object.create(ObjectTemplatePane.prototype);
+    pane.manager = { history: { getRefs: (id) => (recorded.has(id) ? { head: 'h' } : null) } };
+    let selected = [];
+    pane._selectedTemplates = () => selected;
+    const labels = () => pane._backupMenuItems({}).map(({ label }) => label);
+
+    assert.deepEqual(labels(), ['Import Backup…']);
+    selected = [{ id: 'a', name: 'Lamp' }];
+    assert.deepEqual(labels(), ['Back Up “Lamp”…', 'Import Backup…']);
+    selected = [{ id: 'b', name: 'No history' }];
+    assert.deepEqual(labels(), ['Import Backup…']);
+    selected = [{ id: 'a', name: 'Lamp' }, { id: 'b', name: 'Two' }];
+    assert.deepEqual(labels(), ['Import Backup…']);
+});

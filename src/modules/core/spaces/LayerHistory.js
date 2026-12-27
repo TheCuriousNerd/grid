@@ -261,7 +261,8 @@ export function commitObject({
     message = '',
     worldRevision = 0,
     checkpoint = false,
-    authors = {}
+    authors = {},
+    forkedFrom = null
 } = {}) {
     const commit = {
         version: LAYER_HISTORY_VERSION,
@@ -280,6 +281,7 @@ export function commitObject({
     // Absent rather than false, so an ordinary commit's bytes never depend on
     // whether the checkpoint flag existed when it was written.
     if (checkpoint) commit.checkpoint = true;
+    if (forkedFrom) commit.forkedFrom = forkedFrom;
     return commit;
 }
 

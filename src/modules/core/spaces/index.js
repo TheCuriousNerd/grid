@@ -9,7 +9,7 @@ import { describeConflict } from './LayerHistoryMerge.js';
 
 // One usage string: the default-case error and the registered help must not
 // drift apart as subcommands are added.
-const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
+const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] [--unrelated] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -474,7 +474,7 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     requireLayer(api, layerId);
                     const target = String(args[2] || '').trim().toLowerCase();
                     if (!/^[0-9a-f]{4,64}$/.test(target)) {
-                        throw new Error('Usage: layer merge <id> <commit> [--ours|--theirs]');
+                        throw new Error('Usage: layer merge <id> <commit> [--ours|--theirs] [--unrelated]');
                     }
                     // The interesting merge sources are imported proposals and
                     // other branches, so both are searched, not just this
@@ -499,12 +499,18 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     if (!preview?.ok) {
                         throw new Error(`Cannot merge: ${preview?.reason || 'unknown reason'}.`);
                     }
+                    if (preview.unrelated && !args.includes('--unrelated')) {
+                        throw new Error('That history has nothing in common with this layer, so merging adds its '
+                            + `${preview.unrelated} object(s) beside yours. Add --unrelated to do that.`);
+                    }
                     const resolutions = {};
                     if (strategy) {
                         for (const conflict of preview.conflicts) resolutions[conflict.id] = strategy;
                     }
 
-                    const result = await api.mergeLayerCommit?.(layerId, matches[0], { resolutions });
+                    const result = await api.mergeLayerCommit?.(layerId, matches[0], {
+                        resolutions, allowUnrelated: true
+                    });
                     if (!result?.ok) {
                         if (result?.reason === 'conflicts') {
                             log(`Merge stopped on ${result.conflicts.length} conflict(s):`, 'error');

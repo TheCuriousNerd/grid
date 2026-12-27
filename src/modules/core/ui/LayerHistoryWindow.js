@@ -11,6 +11,7 @@ import {
     chooseHistoryFile,
     describeImport,
     downloadFile,
+    HISTORY_PREVIEW_NOTE,
     saveHistoryBackup
 } from './HistoryBackup.js';
 
@@ -294,7 +295,9 @@ export class LayerHistoryWindow {
             empty.className = 'glh-empty';
             empty.textContent = refs.canCommit
                 ? 'Your history starts here. Describe your changes above and record the first version.'
-                : 'This layer has no recorded history yet.';
+                : layerId < 0
+                    ? 'Version history stays with this layer\'s owner. Fork the layer to change your own copy.'
+                    : 'This layer has no recorded history yet.';
             list.appendChild(empty);
             return;
         }
@@ -353,10 +356,15 @@ export class LayerHistoryWindow {
         meta.className = 'glh-meta';
         meta.textContent = refs.head
             ? `${refs.detached ? 'detached head' : refs.branch || 'main'} · ${shortHash(refs.head)}`
-            : 'no history yet';
+            : layerId < 0 ? 'kept by its owner' : 'no history yet';
         const eyebrow = document.createElement('div');
         eyebrow.className = 'glh-eyebrow';
-        eyebrow.textContent = 'LAYER SOURCE CONTROL';
+        eyebrow.textContent = 'LAYER SOURCE CONTROL ';
+        const preview = document.createElement('span');
+        preview.className = 'glh-badge glh-preview';
+        preview.textContent = 'Preview';
+        preview.title = HISTORY_PREVIEW_NOTE;
+        eyebrow.appendChild(preview);
         meta.className += ' glh-branch-badge';
         const identity = document.createElement('div');
         identity.className = 'glh-identity';
@@ -752,7 +760,20 @@ export class LayerHistoryWindow {
         setStatus('Merging…');
         let result = null;
         try {
+            let allowUnrelated = false;
             result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, {});
+            if (result?.reason === 'unrelated') {
+                const count = result.adds === 1 ? 'its 1 object' : `its ${result.adds} objects`;
+                if (!await this._confirmChange(layerId, theirCommit,
+                    `This history has nothing in common with this layer, so merging adds ${count} beside yours. `
+                    + 'To keep them apart, cancel and choose Open as new layer.',
+                    'Add objects', root)) {
+                    setStatus('Not merged');
+                    return;
+                }
+                allowUnrelated = true;
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { allowUnrelated });
+            }
             if (result?.reason === 'conflicts') {
                 const before = await this._changeState(layerId, theirCommit);
                 const resolutions = await this._askConflictResolutions(root, result);
@@ -761,7 +782,7 @@ export class LayerHistoryWindow {
                     return;
                 }
                 if (!await this._stateStillCurrent(before, layerId, theirCommit, root)) return;
-                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions, allowUnrelated });
             }
         } catch (error) {
             // A merge can reject rather than resolve — a failed refs write, for
@@ -1486,6 +1507,7 @@ export class LayerHistoryWindow {
             .glh-commit-top { justify-content: flex-start; flex-wrap: wrap; gap: 6px 8px; }
             .glh-commit-message { flex: 1 1 180px; font-size: 13px; font-weight: 550; }
             .glh-commit-hash { color: #9eb1c5; }
+            .glh-preview { margin-left: 4px; letter-spacing: normal; color: #ffd08a; background: #41351f; border-radius: 4px; }
             .glh-current { color: #a8efcc; background: #224439; border-radius: 4px; }
             .glh-commit-sub { color: #b1c0cf; }
             .glh-commit-changes { color: #9eafc1; }
@@ -1505,6 +1527,11 @@ export class LayerHistoryWindow {
             .glh-conflicts { flex: 0 1 auto; overflow: auto; padding: 16px 20px; border-top: 1px solid #67513a; background: #28241f; }
             .glh-conflict-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
             .glh-conflict-row > span { flex: 1 1 200px; overflow-wrap: anywhere; }
+            @media (pointer: coarse) {
+                .glh-tools summary { padding: 10px 12px 10px 0; }
+                .glh-btn, .glh-btn.tiny, .glh-select { min-height: 38px; }
+                .glh-check { width: 22px; height: 22px; }
+            }
         `;
         document.head.appendChild(style);
     }

@@ -366,6 +366,7 @@ test('saving a backup asks what it should hold, and says what each kind gives aw
         assert.equal(saved, null);
         assert.equal(asked.length, answers.length);
         assert.equal(asked[0].pickOne, true);
+        assert.match(asked[0].message, /is a preview/);
         assert.deepEqual(asked[0].choices.map(({ id, checked }) => [id, checked]), [['all', true], ['current', false]]);
         assert.deepEqual(made, answers.length > 1 ? [{ currentOnly: true }] : []);
     }

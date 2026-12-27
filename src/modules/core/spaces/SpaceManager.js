@@ -15,7 +15,13 @@ import {
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
 import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from './LayerHistory.js';
 import { describeSerializedEntity } from './LayerHistoryDiff.js';
-import { resolveMerge, threeWayMergeTrees } from './LayerHistoryMerge.js';
+import {
+    copiedEntityId,
+    matchCopiedEntities,
+    resolveMerge,
+    sharesEntities,
+    threeWayMergeTrees
+} from './LayerHistoryMerge.js';
 import { PACKAGE_MAX_BYTES } from './LayerHistoryPackage.js';
 import { isZipFile } from './HistoryGit.js';
 import { LayerHistoryStore } from './LayerHistoryStore.js';
@@ -2295,7 +2301,9 @@ export class SpaceManager {
     // awaitRestore is false only for the follow-up commit a revert records:
     // that call already runs inside the restore queue, so waiting on the queue
     // would be waiting on itself.
-    async _commitLayerNow(layerId, { message = '', checkpoint = false, awaitRestore = true } = {}) {
+    async _commitLayerNow(layerId, {
+        message = '', checkpoint = false, awaitRestore = true, forkedFrom = null
+    } = {}) {
         if (!this._acceptingWorldSaveOperations) return null;
         if (!this.canCommitLayerHistory(layerId)) {
             console.warn('[Spaces] Only a personal layer owner can record its history');
@@ -2337,6 +2345,7 @@ export class SpaceManager {
             message,
             worldRevision,
             authors,
+            forkedFrom,
             checkpoint
         });
 
@@ -2592,11 +2601,14 @@ export class SpaceManager {
     }
 
     // New ids for the objects whose own id another layer is using.
-    _collidingEntityIds(snapshot, layerId) {
+    _collidingEntityIds(snapshot, layerId, originalId = (id) => id) {
         const reserved = this._reservedEntityIds(layerId);
         const idMap = new Map();
         for (const entity of snapshot.entities || []) {
-            if (entity?.id && reserved.has(entity.id)) idMap.set(entity.id, crypto.randomUUID());
+            if (!entity?.id || !reserved.has(entity.id)) continue;
+            const copy = copiedEntityId(originalId(entity.id), (id) => reserved.has(id));
+            reserved.add(copy);
+            idMap.set(entity.id, copy);
         }
         return idMap;
     }
@@ -2643,7 +2655,12 @@ export class SpaceManager {
         });
         if (!Number.isSafeInteger(layerId) || layerId < 0) return null;
 
-        const idMap = this._collidingEntityIds(source.snapshot, layerId);
+        // An object being visited may go by a local name here; its owner's name
+        // is the one a merge has to find.
+        const visited = this.remoteLayerRuntimes.has(sourceLayerId);
+        const idMap = this._collidingEntityIds(source.snapshot, layerId, (id) => (
+            (visited && this.getRemoteWireEntityId(sourceLayerId, id)) || id
+        ));
         const snapshot = this._withEntityIds(source.snapshot, idMap);
 
         const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
@@ -2666,7 +2683,8 @@ export class SpaceManager {
             } else {
                 const result = await this._commitLayerNow(layerId, {
                     message: `Forked from ${source.label}`,
-                    awaitRestore: false
+                    awaitRestore: false,
+                    forkedFrom: upstream
                 });
                 if (result?.committed) {
                     await this.layerHistory.setLineage(layerId, { upstream, remap });
@@ -2909,6 +2927,7 @@ export class SpaceManager {
             && await this.layerHistory.isAncestor(refs.upstream.commit, theirCommitHash)) {
             baseHash = refs.upstream.commit;
         }
+        if (!baseHash) baseHash = await this._forkPoint(layerId, refs, theirCommitHash, theirs);
 
         const ourCommit = await this.layerHistory.readCommit(refs.head);
         const ourTree = ourCommit ? await this.layerHistory.readTree(ourCommit.tree) : null;
@@ -2927,14 +2946,35 @@ export class SpaceManager {
         // Their commits speak the original ID space; a remapped fork speaks its
         // own. Translate both the base and their side into ours so the merge
         // matches objects rather than names.
+        // Copies are matched by the original id they carry.
         const remap = refs.remap;
-        const translatedTheirs = await this.layerHistory.translateTree(rawTheirTree, remap);
+        const renamed = (tree) => ({
+            entities: Object.fromEntries(Object.entries(tree?.entities || {})
+                .map(([id, hash]) => [remap?.[id] || id, hash]))
+        });
+        const [base, incoming] = [renamed(rawBaseTree), renamed(rawTheirTree)];
+        const copies = matchCopiedEntities(ourTree, base, incoming);
+        // One of theirs that is new here may be loaded in another layer, such as
+        // the one it came from.
+        const reserved = this._reservedEntityIds(layerId);
+        for (const id of Object.keys(incoming.entities)) {
+            if (copies.has(id) || !reserved.has(id) || ourTree.entities[id] || base.entities[id]) continue;
+            const copy = copiedEntityId(id, (candidate) => reserved.has(candidate));
+            reserved.add(copy);
+            copies.set(id, copy);
+        }
+        const translatedTheirs = await this.layerHistory.translateTree(rawTheirTree, remap, copies);
         const translatedBase = rawBaseTree
-            ? await this.layerHistory.translateTree(rawBaseTree, remap)
+            ? await this.layerHistory.translateTree(rawBaseTree, remap, copies)
             : { tree: null, pendingWrites: [] };
 
+        // A layer's name and space are its own: a copy called "Home (fork)" is
+        // not asking to rename the original.
+        const own = (tree) => (tree && theirs.history !== refs.id
+            ? { ...tree, layerInfo: ourTree.layerInfo }
+            : tree);
         const merged = threeWayMergeTrees(
-            translatedBase.tree, ourTree, translatedTheirs.tree
+            own(translatedBase.tree), ourTree, own(translatedTheirs.tree)
         );
         return {
             ok: true,
@@ -2942,6 +2982,10 @@ export class SpaceManager {
             base: baseHash,
             ourHead: refs.head,
             theirHead: theirCommitHash,
+            // Nothing to match by, so every object of theirs would be added.
+            unrelated: !baseHash && !sharesEntities(ourTree, translatedTheirs.tree)
+                ? Object.keys(rawTheirTree.entities).length
+                : 0,
             merged,
             conflicts: merged.conflicts,
             names: await this._describeMergeIds(merged.conflicts, ourTree, translatedTheirs.tree),
@@ -2951,6 +2995,35 @@ export class SpaceManager {
 
     // Display names for conflicting objects, read from whichever side still
     // has the object — a delete conflict has one side that does not.
+    // Where two histories without a shared version parted: the first version of
+    // whichever one is a fork of the other. It is signed like any version, and a
+    // forger gains nothing by it that naming our own head as a parent would not
+    // already give them.
+    async _forkPoint(layerId, refs, theirHead, theirs) {
+        const owner = this.layerInfo.get(layerId)?.owner;
+        const ourTree = await this.layerHistory.readTree(
+            (await this.layerHistory.readCommit(refs.head))?.tree
+        );
+        const related = async (commit, tree) => sharesEntities(await this.layerHistory.readTree(commit.tree), tree);
+
+        const theirFirst = await this.layerHistory.firstVersion(theirHead);
+        const source = theirFirst?.commit.forkedFrom;
+        if (owner && source?.ownerPublicKey === owner && source.layerId === layerId) {
+            if (source.commit && await this.layerHistory.isAncestor(source.commit, refs.head)) return source.commit;
+            if (await related(theirFirst.commit, ourTree)) return theirFirst.hash;
+        }
+
+        const ourFirst = await this.layerHistory.firstVersion(refs.head);
+        const upstream = ourFirst?.commit.forkedFrom;
+        const sentFrom = this.layerHistory.listIncoming().find(({ head }) => head === theirHead)?.sourceLayerId;
+        if (upstream?.ownerPublicKey && upstream.ownerPublicKey === theirs.authorPublicKey
+            && (!Number.isSafeInteger(sentFrom) || sentFrom === upstream.layerId)
+            && await related(ourFirst.commit, await this.layerHistory.readTree(theirs.tree))) {
+            return ourFirst.hash;
+        }
+        return null;
+    }
+
     async _describeMergeIds(conflicts, ourTree, theirTree) {
         const names = {};
         for (const conflict of conflicts) {
@@ -2978,7 +3051,9 @@ export class SpaceManager {
         );
     }
 
-    async _mergeLayerCommitNow(layerId, theirCommitHash, { resolutions = {}, message = '' } = {}) {
+    async _mergeLayerCommitNow(layerId, theirCommitHash, {
+        resolutions = {}, message = '', allowUnrelated = false
+    } = {}) {
         if (!this.canRevertLayerToCommit(layerId)) {
             console.warn('[Spaces] Only the active layer owner can merge into it');
             return { ok: false, reason: 'not-permitted' };
@@ -2991,6 +3066,9 @@ export class SpaceManager {
         if (!prepared.ok) return prepared;
         if (!await this._usableHistoryVersion(theirCommitHash)) {
             return { ok: false, reason: 'newer-version' };
+        }
+        if (prepared.unrelated && !allowUnrelated) {
+            return { ok: false, reason: 'unrelated', adds: prepared.unrelated };
         }
 
         const resolved = resolveMerge(prepared.merged, resolutions);

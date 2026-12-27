@@ -881,6 +881,8 @@ const BUILT_IN_HELP_PAGES = [
             automatically cropped and compressed to a small fixed budget.</p>
             <h3>Visiting</h3>
             <h3>Version history and backups</h3>
+            <p><em>Preview:</em> version history is new and may still change. Keep another copy, such as a world save,
+            of anything important.</p>
             <p>Open <strong>Space Map → Layers → History</strong> to record versions of a layer, see what
             changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save a world or
             replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
@@ -897,8 +899,12 @@ const BUILT_IN_HELP_PAGES = [
             <p>To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
             A website's <em>Download ZIP</em> has only the latest version; for all of them, clone the repository
             with Git and zip the whole folder.</p>
+            <p>To work on someone else's layer, visit it and choose <strong>Fork</strong> in its History. Change your
+            copy, record a version, and send them a backup or package of it. When they import it and choose
+            <strong>Merge</strong>, your changes land on their objects and theirs stay.</p>
             <p>Prefabs have <strong>Back Up…</strong> in their right-click menu, and
-            <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab.</p>
+            <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab. On a touch screen,
+            tap the Prefab, then the <strong>⋮</strong> button beside the search box.</p>
             <p>Versions made with a newer Grid are listed with a warning. If only some parts are newer, you can
             still open the version as a new layer.</p>
             <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,

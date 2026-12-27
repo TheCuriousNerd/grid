@@ -2,6 +2,9 @@ import { LAYER_HISTORY_PACKAGE_EXTENSION } from '../spaces/LayerHistoryPackage.j
 
 /** Saving and choosing history backups, shared by worlds and Prefabs. */
 
+export const HISTORY_PREVIEW_NOTE = 'Version history is a preview, so it may still change. '
+    + 'Keep another copy of anything important.';
+
 const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
 function formatBytes(bytes) {
@@ -86,7 +89,7 @@ export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparin
     const ui = () => grid.modules.get('core.ui')?.api;
     const picked = await ui()?.confirm?.({
         title: 'What should this backup hold?',
-        blocks: [],
+        message: HISTORY_PREVIEW_NOTE,
         choicesLabel: 'Include',
         pickOne: true,
         choices: [

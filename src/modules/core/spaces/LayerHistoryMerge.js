@@ -29,9 +29,52 @@ export const OURS = 'ours';
 export const THEIRS = 'theirs';
 
 // Reserved conflict ids for the parts of a tree that are not objects. Entity
-// ids are UUIDs, so these cannot collide with one.
+// ids never start with `space:`, so these cannot collide with one.
 export const COMPONENTS_CONFLICT_ID = 'space:components';
 export const LAYER_INFO_CONFLICT_ID = 'space:layer-info';
+
+// Ids are global, so a copy of an object that is still loaded somewhere needs
+// one of its own. It carries the original as `<original>~<copy>`, which is what
+// lets a merge match the two in any backup, on any computer.
+const COPY_SUFFIX = /~[0-9a-f]{8}$/;
+
+export const originalEntityId = (id) => String(id).replace(COPY_SUFFIX, '');
+
+export function copiedEntityId(id, isTaken = () => false) {
+    for (;;) {
+        const copy = `${originalEntityId(id)}~${crypto.randomUUID().slice(0, 8)}`;
+        if (!isTaken(copy)) return copy;
+    }
+}
+
+/**
+ * Which ids to rename so copies of the same object line up: ours keep their
+ * names, then the base's. An object that one side holds twice is left alone,
+ * because nothing says which of the two is meant.
+ */
+export function matchCopiedEntities(ourTree, baseTree, theirTree) {
+    const sides = [ourTree, baseTree, theirTree].map((tree) => {
+        const byOriginal = new Map();
+        for (const id of Object.keys(entityMap(tree))) {
+            const original = originalEntityId(id);
+            byOriginal.set(original, byOriginal.has(original) ? null : id);
+        }
+        return byOriginal;
+    });
+    const renames = new Map();
+    for (const original of new Set(sides.flatMap((side) => [...side.keys()]))) {
+        const ids = sides.map((side) => side.get(original));
+        if (ids.includes(null)) continue;
+        const kept = ids.find(Boolean);
+        for (const id of ids) if (id && id !== kept) renames.set(id, kept);
+    }
+    return renames;
+}
+
+export function sharesEntities(a, b) {
+    const ids = new Set(Object.keys(entityMap(a)).map(originalEntityId));
+    return Object.keys(entityMap(b)).some((id) => ids.has(originalEntityId(id)));
+}
 
 function entityMap(tree) {
     return tree?.entities && typeof tree.entities === 'object' ? tree.entities : {};

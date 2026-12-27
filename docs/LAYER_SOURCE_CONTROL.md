@@ -1,6 +1,8 @@
 # Layer & Prefab Source Control
 
-Status: **Implemented**, phases 1-5. Personal layers have a durable, browsable
+Status: **Implemented**, phases 1-5, and labelled **Preview** in the history
+window, the backup dialog, and Help. The label is for people; the stored format
+already follows the compatibility rules below. Personal layers have a durable, browsable
 commit history with semantic diffs, selective apply, per-object/per-component
 revert, branches, ID-preserving forks, portable signed packages, and three-way
 merge with explicit conflicts. Prefab definitions have commit-backed history on
@@ -331,10 +333,13 @@ reached become collectible.
 objects by ID — so a fork that rewrote them all could never be merged back.
 Only IDs that actually collide with something already reserved are remapped
 (checking loaded layers *and* persisted-but-unloaded ones, since those reserve
-IDs the moment they load), and the substitution table is persisted in the
-fork's ref entry so a later merge can translate between the two ID spaces.
+IDs the moment they load). A remapped object is called `<original>~<copy>`, where
+`<copy>` is eight hex digits; a copy of a copy still names the first original. That
+is what a merge matches by, so it works in any backup, on any computer, without a
+table having to travel along. The fork's own ref entry also keeps its table.
 When nothing had to change, the fork adopts the source commit itself as its
-head — the most exact lineage there is. A layer being visited is a read-only
+head — the most exact lineage there is. Otherwise its first version says
+`forkedFrom: { ownerPublicKey, layerId, commit }`. A layer being visited is a read-only
 fork source: what gets forked is the signed snapshot its owner already sent.
 
 **Packages** are portable `.grid-history` files carrying a commit range: the
@@ -406,16 +411,27 @@ ones that go wrong quietly:
 
 Space-level components and layer metadata get the same treatment as their own
 conflicts. Merging only entity hashes would quietly drop a lighting change or a
-rename.
+rename. Between two different layers the name and space are left out: a copy called
+"Home (fork)" is not asking to rename the original.
+
+Histories that share neither a version nor an object are `unrelated`. Merging one
+only adds its objects, so `mergeLayerCommit` refuses until it is passed
+`allowUnrelated`, and the window asks first.
 
 The **merge base** is the commit both sides descend from, chosen by smallest
 combined distance with the hash as a tie-break so a criss-cross history picks
 the same base every time. When the histories are disjoint — exactly what
 happens when colliding IDs forced a fork to write its own root commit — the
 `upstream.commit` the fork recorded stands in, provided it really is an
-ancestor of the incoming side. Merging across a remapped fork also translates
-the base and incoming trees into the fork's ID space first, rewriting the
-incoming entity objects' own `id` fields and internal references; the rewritten
+ancestor of the incoming side. Failing that, the fork's first version does,
+whichever side is the fork: someone who forked your layer while visiting has no
+version of yours, but their first one is what your layer held at that moment. It
+counts only when its `forkedFrom` names this layer and the two share objects.
+
+Copies are then renamed to the names this layer uses, in the base and the incoming
+tree, including `id` fields and references between objects. When one side holds
+two copies of the same object, neither is matched. An incoming object that is new
+here but loaded in another layer gets a copy name instead of stopping the merge; the rewritten
 objects are cached during a preview and only written when a merge commits, so
 previewing leaves nothing behind.
 

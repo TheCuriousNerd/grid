@@ -64,7 +64,7 @@ export class ObjectTemplatePane {
             Object.assign(state, changes);
             this.render(pane);
         };
-        const menu = makeListMenuButton(this.grid, () => listViewMenuItems({
+        const menu = makeListMenuButton(this.grid, () => [...listViewMenuItems({
             sorts: [['name', 'Name'], ['type', 'Type'], ['recent', 'Recent']],
             sortBy: state.sortBy,
             descending: state.sortDirection === 'desc',
@@ -72,7 +72,7 @@ export class ObjectTemplatePane {
             setSort: (sortBy) => apply({ sortBy }),
             setDescending: (value) => apply({ sortDirection: value ? 'desc' : 'asc' }),
             setView: (view) => apply({ view })
-        }));
+        }), { separator: true }, ...this._backupMenuItems(pane)]);
         toolbar.append(search, menu);
         pane._templateToolbar = { search, menu };
 
@@ -208,6 +208,20 @@ export class ObjectTemplatePane {
         summary.textContent = selected ? `${base} · ${selected} selected` : base;
     }
 
+    // Also in the toolbar menu: an iPhone has no way to right-click.
+    _backupMenuItems(pane) {
+        const selected = this._selectedTemplates(pane);
+        const [template] = selected;
+        return [
+            ...(selected.length === 1 && this.manager.history?.getRefs(template.id)?.head ? [{
+                label: `Back Up “${template.name}”…`,
+                icon: 'grid:download',
+                action: () => this._backUp(template)
+            }] : []),
+            { label: 'Import Backup…', icon: 'grid:upload', action: () => this._importBackup() }
+        ];
+    }
+
     _showListMenu(event, pane) {
         const listed = this._listedIds(pane).length;
         const selected = pane._templateState?.selection?.size || 0;
@@ -227,11 +241,7 @@ export class ObjectTemplatePane {
                     action: () => this.clearSelection(pane)
                 },
                 { separator: true },
-                {
-                    label: 'Import Backup…',
-                    icon: 'grid:upload',
-                    action: () => this._importBackup()
-                }
+                ...this._backupMenuItems(pane)
             ]);
     }
 
