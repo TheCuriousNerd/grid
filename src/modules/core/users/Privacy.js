@@ -119,6 +119,19 @@ export class Privacy {
         if (resetSites) for (const screen of this.screens.keys()) screen.revokeWebsite?.();
     }
 
+    _messageRequest(key) {
+        // Use only the current shared profile, never a previously cached name.
+        const presence = this.grid.modules.get('core.presence')?.api?.getPresence?.(key);
+        const peer = this.network?.getPeerByPublicKey?.(key);
+        const raw = presence?.name ?? (peer?.publicKeyVerified === true ? peer.name : null);
+        const name = typeof raw === 'string'
+            ? Array.from(raw.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ').trim()).slice(0, 64).join('')
+            : '';
+        const prefix = String(key).slice(0, 16) + '…';
+        const sender = name && name !== 'Grid user' ? '“\u2068' + name + '\u2069” (' + prefix + ')' : prefix;
+        return 'Allow messages from ' + sender + ' for this session?';
+    }
+
     async allow(kind, key) {
         const id = kind + ':' + key;
 
@@ -135,7 +148,9 @@ export class Privacy {
         const request = (async () => {
             const accepted = await this.ui?.confirm?.({
                 title: kind === 'calls' ? 'Incoming voice call' : 'Message request',
-                message: 'Allow ' + String(key).slice(0, 16) + '… for this session?',
+                message: kind === 'messages'
+                    ? this._messageRequest(key)
+                    : 'Allow ' + String(key).slice(0, 16) + '… for this session?',
                 confirmLabel: 'Allow', signal: this.abort.signal
             });
             if (!accepted || this.abort.signal.aborted || p !== this.settings || this.blocked(key)) return false;
