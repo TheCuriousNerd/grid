@@ -475,6 +475,9 @@ export class PushToTalkWidget {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'grid-ptt';
+        // Touching this button already talks, mutes or unmutes. A long press
+        // must not do that on its way to a menu; Settings has the same choices.
+        button.setAttribute('data-grid-long-press', 'off');
         // The manager drags a bare widget by its body; this button is the
         // whole body, and it arbitrates press-versus-drag itself so a hold can
         // mean "talk". Being a <button> is what makes the manager stand aside.

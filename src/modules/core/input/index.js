@@ -5,6 +5,7 @@ import {
     INPUT_DEVICE_MAPPINGS_KEY
 } from './InputDeviceManager.js';
 import { TouchControls, shouldEnableTouchControls } from './TouchControls.js';
+import { LongPressMenus } from './LongPressMenus.js';
 
 // Saved layouts used to be a bare { code: action } map. They now also carry the
 // actions the user emptied, which a bare map cannot express — an absent action
@@ -94,6 +95,15 @@ export default {
             console.log('[Input] Touch controls enabled');
         }
 
+        // Long press as right click inside windows and on launchers. Not tied
+        // to the touch controls setting: that one is about driving the world,
+        // and a finger on a window has no other route to these menus.
+        this.longPress = new LongPressMenus({
+            resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null,
+            onCarry: () => grid.modules.get('core.ui')?.api?.hideContextMenu?.()
+        });
+        this.longPress.enable();
+
         // Keyless actions belong to the module that declared them, so an
         // unload has to take them with it — otherwise the keybind editor keeps
         // offering a row whose listeners are gone. The user's own binding for
@@ -167,6 +177,8 @@ export default {
         // through it, so a reload mid-drag cannot leave the player moving.
         this.touch?.dispose();
         this.touch = null;
+        this.longPress?.dispose();
+        this.longPress = null;
         this.devices?.dispose();
         this.devices = null;
         this.controller?.dispose();

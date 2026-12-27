@@ -765,6 +765,8 @@ test('curve context menu removal keeps at least one key', (t) => {
         (next) => changes.push(next),
         {}
     );
+    assert.equal(single.querySelector('.ce-curve-canvas').getAttribute('data-grid-long-press'), 'off',
+        'a finger resting on a key before dragging it must not delete it');
     // The only key sits at t=0.5, v=5 → pixel (149, 45).
     single.querySelector('.ce-curve-canvas')
         .dispatch('contextmenu', { clientX: 149, clientY: 45 });

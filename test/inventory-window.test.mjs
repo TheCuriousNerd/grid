@@ -744,6 +744,13 @@ test('a drag box adds to the selection it started from and a bare click clears i
     marquee.start({ clientY: 25 }, container);
     marquee.finish({}, { cancel: true });
     assert.equal(cleared, 1, 'a cancelled drag leaves the selection alone');
+
+    // A long press opened a menu under the finger, or the system took it.
+    marquee.start({ clientY: 25 }, container, { baseIds: ['a'] });
+    dom.window.emit('pointercancel', {});
+    assert.equal(marquee.active, false);
+    assert.equal(cleared, 1, 'an interrupted press is not a click on empty space');
+    assert.equal(dom.window.count('pointercancel'), 0);
 });
 
 // --- Inventory tab -------------------------------------------------------
