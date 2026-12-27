@@ -11494,6 +11494,41 @@ test('deleting by touch offers an undo that never reverses a later edit', async 
     assert.deepEqual(undone, ['later edit', 'delete']);
 });
 
+test('on-screen undo and redo wait while an edit is still held', async (t) => {
+    const { harness, world, notices } = touchWorld(t, true);
+    const calls = [];
+    const entry = (label) => ({ label, undo: () => calls.push(`undo ${label}`), redo: () => calls.push(`redo ${label}`) });
+    world.history.push(entry('first'));
+    world.history.push(entry('second'));
+    await world.history.undo();
+    calls.length = 0;
+
+    const button = world._buildGizmoHud({ mode: 'translate', space: 'world' }).el.children
+        .find(({ textContent }) => textContent === 'Undo');
+    world._offerDeleteUndo(1);
+    const notice = notices.at(-1).action;
+    world._onWorldRightClick({ point: { x: 0, y: 0, z: 0 }, screenX: 1, screenY: 1 });
+    const { items } = harness.contextMenus.at(-1);
+    const item = (verb) => items.find(({ label }) => label?.startsWith(verb));
+    const presses = [() => button.dispatch('click'), () => notice.onClick(),
+        () => item('Undo').action(), () => item('Redo').action()];
+
+    for (const gesture of ['moveState', 'dragState', 'rotateState', 'boxState', '_gizmoUndoBefore']) {
+        world[gesture] = {};
+        for (const press of presses) {
+            await press();
+            assert.match(notices.at(-1).text, /Finish the current edit/);
+        }
+        world[gesture] = null;
+    }
+    assert.deepEqual(calls, []);
+    assert.deepEqual([world.history.undoStack.length, world.history.redoStack.length], [1, 1]);
+
+    await button.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ['undo first'], 'undo works again once the edit is finished');
+});
+
 test('deleting without touch controls shows no undo notice', async (t) => {
     const { world, notices } = touchWorld(t, false);
     world._canLocally = () => true;

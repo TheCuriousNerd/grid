@@ -1980,9 +1980,24 @@ export class WorldInteractions {
         return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion });
     }
 
+    _editGestureActive() {
+        return !!(this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore);
+    }
+
+    // Undo and redo for on-screen buttons, which a second finger can press
+    // while the first still holds an edit that owns its own undo entry.
+    _stepHistory(direction) {
+        if (this._editGestureActive()) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Finish the current edit before you ${direction}.`, 3000);
+            return false;
+        }
+        return this.history[direction]();
+    }
+
     // --- Global shortcuts ---
     _onDeleteSelection(event) {
-        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
+        if (this._editGestureActive()) return;
         const targets = [...this.selection.values()].map(({ entity }) => entity);
         if (!targets.length) return;
 
@@ -2004,7 +2019,7 @@ export class WorldInteractions {
         }
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
-        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
+        if (this._editGestureActive()) return;
 
         const key = event.key.toLowerCase();
         // Undo and redo are the history's wherever the user is in Grid: the
@@ -2564,7 +2579,7 @@ export class WorldInteractions {
                 if (this._destroyed) return;
                 // The notice can outlive its place at the top of the history,
                 // and undoing something else would be a surprise.
-                if (this.history.undoStack.at(-1) === entry) void this.history.undo();
+                if (this.history.undoStack.at(-1) === entry) void this._stepHistory('undo');
                 else ui()?.showNotification?.(
                     'Something else changed since. Long-press empty ground to undo step by step.', 4000);
             }
@@ -3062,8 +3077,8 @@ export class WorldInteractions {
         });
         items.push(
             { separator: true },
-            historyItem('Undo', this.history.undoStack, () => this.history.undo()),
-            historyItem('Redo', this.history.redoStack, () => this.history.redo())
+            historyItem('Undo', this.history.undoStack, () => this._stepHistory('undo')),
+            historyItem('Redo', this.history.redoStack, () => this._stepHistory('redo'))
         );
 
         ui.api.showContextMenu(screenX, screenY, items, { point });
@@ -5215,7 +5230,7 @@ export class WorldInteractions {
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
         // Shift is out of a finger's reach, and so is the undo chord.
-        if (touch) makeButton('Undo', 'Undo the last change', () => void this.history.undo());
+        if (touch) makeButton('Undo', 'Undo the last change', () => void this._stepHistory('undo'));
 
         const doneBtn = makeButton(
             'Done',
