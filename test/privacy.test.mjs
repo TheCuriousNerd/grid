@@ -55,13 +55,13 @@ test('message requests respect hidden names and keep the key readable for unusua
     ];
     modules['core.presence'] = { api: { getPresence: key => ({
         hidden: sharedProfile({ name: 'Secret' }, presets.Private),
-        unusual: { name: 'A\n\u202eB' + 'x'.repeat(1000) }
+        unusual: { name: 'A\n\u202eB\u2028C\u2029D' + 'x'.repeat(1000) }
     })[key] } };
     for (const key of ['hidden', 'unknown', 'unusual']) await policy.allow('messages', key);
     assert.equal(prompts[0].message, 'Allow messages from hidden… for this session?');
     assert.equal(prompts[1].message, 'Allow messages from unknown… for this session?');
-    assert.doesNotMatch(prompts[2].message, /[\n\u202e]/);
-    assert.match(prompts[2].message, /A +Bx{1,64}\u2069” \(unusual…\)/);
+    assert.doesNotMatch(prompts[2].message, /[\n\u202e\u2028\u2029]/);
+    assert.match(prompts[2].message, /A +B C Dx{1,64}\u2069” \(unusual…\)/);
 });
 
 test('new profiles are hidden with Automatic STUN, independent gaze and opt-out redistribution', () => {

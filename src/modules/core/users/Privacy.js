@@ -125,7 +125,7 @@ export class Privacy {
         const peer = this.network?.getPeerByPublicKey?.(key);
         const raw = presence?.name ?? (peer?.publicKeyVerified === true ? peer.name : null);
         const name = typeof raw === 'string'
-            ? Array.from(raw.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ').trim()).slice(0, 64).join('')
+            ? Array.from(raw.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, ' ').trim()).slice(0, 64).join('')
             : '';
         const prefix = String(key).slice(0, 16) + '…';
         const sender = name && name !== 'Grid user' ? '“\u2068' + name + '\u2069” (' + prefix + ')' : prefix;
