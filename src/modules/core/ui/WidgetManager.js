@@ -621,6 +621,7 @@ export class WidgetManager {
             dragSurface.addEventListener('pointerdown', (event) => {
                 if (!['touch', 'pen'].includes(event.pointerType) || event.button !== 0
                     || handle.movementLocked || merged.draggable === false
+                    || event.target.closest?.('button, input, select, a, [data-no-widget-drag]')
                     || !event.target.closest?.('[data-widget-drag-grip]')) return;
                 event.preventDefault();
                 this._startDrag(handle, event);

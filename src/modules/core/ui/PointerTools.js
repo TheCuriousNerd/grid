@@ -2,6 +2,7 @@
 import { updateInkButton } from './InkPicker.js';
 import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';
+import { pointerLayout, DEFAULT_TOOLBAR_WIDTH } from './PointerLayout.js';
 import { buildPalette, CANVAS_TOOLS, SPATIAL_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
 import { cutStroke } from './StrokeErase.js';
 import { buildDrawingTools, openBrushSettings, refreshDrawingTools } from './DrawingToolsPanel.js';
@@ -74,10 +75,12 @@ export class PointerTools {
         this.disposers = [];
         this.destroyed = false;
         this.registry = new PointerRegistry();
+        this.layout = pointerLayout();
     }
 
     init(previousRegistry) {
         if (previousRegistry) this.registry = previousRegistry;
+        this.layout = pointerLayout(this.grid.storage?.get?.('pointerLayout:v1', {}));
         this.registry.changed = () => this.refreshRegistry();
         this.registry.flatlandAssigned ??= {};
         const saved = this.grid.storage?.get?.(PREFERENCES_KEY, {}) || {};
@@ -107,7 +110,7 @@ export class PointerTools {
             const flatland = kind === CANVAS_TOOLS;
             const label = flatland ? 'Flatland toolbar' : 'Pointer toolbar';
             this.disposers.push(widgets.registerKind(kind, () => ({
-                content:buildPalette(this, 'left', true).content, chrome:'bare', width:304,
+                content:buildPalette(this, 'left', true).content, chrome:'bare', width:this.layout.width,
                 // The dock is a three-column grid. Limit the two-row palette
                 // to the available viewport, not one third of its width.
                 maxWidth:'calc(100vw - 2 * var(--widget-edge) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
@@ -228,9 +231,9 @@ export class PointerTools {
         if (existing) {
             if (existing.minimized) existing.restore?.();
             existing.activate?.();
-            return;
+            return existing;
         }
-        this.openBeside(TOOL_WINDOW_KIND, this.buildWindow(), DRAWING_TOOLS_KIND);
+        return this.openBeside(TOOL_WINDOW_KIND, this.buildWindow(), DRAWING_TOOLS_KIND);
     }
 
     selectTool(key, tool) {
@@ -284,7 +287,7 @@ export class PointerTools {
                 options.y = rect.top >= height + 24 ? rect.top - height - 12 : rect.bottom + 12;
             }
         }
-        this.windowManager.create({ kind, params:{}, ...options });
+        return this.windowManager.create({ kind, params:{}, ...options });
     }
 
     buildWindow(buttonKey = null) {
@@ -339,7 +342,37 @@ export class PointerTools {
         this.refreshDrawing();
     }
 
+    saveLayout() {
+        this.grid.storage?.set?.('pointerLayout:v1', this.layout);
+        this.refreshRegistry();
+    }
+
+    resizeToolbar(width, persist = true) {
+        const widgets = this.grid.modules.get('core.ui')?.widgetManager;
+        for (const kind of [CANVAS_TOOLS, SPATIAL_TOOLS]) {
+            const widget = widgets?.get(kind);
+            if (!widget?.el) continue;
+            widget.el.style.width = width + 'px';
+            if (!widget.el.hidden && widget.el.dataset.placement === 'free') {
+                widget.setPosition(widget.x, widget.y);
+            }
+        }
+        this.layout.width = width;
+        if (persist) this.grid.storage?.set?.('pointerLayout:v1', this.layout);
+    }
+
+    resetLayout(key) {
+        if (key) delete this.layout.order[key];
+        else {
+            this.layout.order = {};
+            this.layout.active = 'drawing';
+            this.resizeToolbar(DEFAULT_TOOLBAR_WIDTH, false);
+        }
+        this.saveLayout();
+    }
+
     reset(key) {
+        this.resetLayout(key);
         if (this.interactions.freeTransform?.pointerTool) this.interactions._endFreeTransform();
         const defaults = normalizePointerTools();
         const keys = ['left','right','leftClickSelection','leftDragSelection','leftDragCamera','rightDragCamera'];

@@ -474,7 +474,12 @@ ctx.use(grid.modules.get('core.ui').api.registerPointerTool({
 }, { owner: grid.moduleId }));
 ```
 
-The tool appears for both buttons and on the Flatland primary toolbar.
+The tool appears in both mouse assignment rows in Pointer Tools. Grid groups
+canvas tools by their owning module in the Flatland and spatial toolbar
+drawer menus. Click the drawer button to cycle, or right-click to choose.
+Users can also pin these tools in custom drawers. The module ID and tool ID
+identify a saved slot across reloads. Keep both stable. Disabling a module
+hides its tools without deleting the user's ordering or custom slots.
 Use `canvas: false` to omit the toolbar entry. Each id is local to its owner.
 Icons use the Grid manifest name. An optional unique lowercase letter or digit
 selects the tool while its button strip has focus. An optional

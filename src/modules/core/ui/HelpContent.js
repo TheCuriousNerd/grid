@@ -1133,7 +1133,14 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>In the same Placement section, turn off <strong>Bob imported files and folders</strong>
             to keep new imports still. Right-click Pointer Tools to show or hide the toolbar in the current view.
-            Drag it by its move handle. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
+            Drag the toolbar background to move it. Drag the edge handle to resize it, or double-click the handle
+            to restore its width. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
+            <p>Click the top-left drawer button to cycle the lower row. Right-click it or tap its corner to
+            choose a drawer or <strong>Manage drawers</strong>. In Pointer Tools, expand <strong>Tool drawers</strong>,
+            name a drawer and press <strong>Add</strong>. Drag tools from either mouse row or use the tool list.
+            Click an icon in the custom drawer editor to remove it. Drag icons within a row or use Alt and the
+            arrow keys to reorder them. <strong>Reset</strong> restores mouse assignments, default icon order
+            and toolbar width while keeping custom drawers.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
             ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.
