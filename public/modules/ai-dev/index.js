@@ -2949,6 +2949,7 @@ const aiDev = {
         this.pairingConfirmationToken = '';
         this.pairingCode = '';
         this.sessionOwnerKey = null;
+        this.providerActions?.abort();
         this.spaceToolInFlight?.clear?.();
         if (socket) {
             socket.onclose = null;
@@ -3220,7 +3221,15 @@ const aiDev = {
         }
         if (message.type === 'agent/error') {
             this.status = { ...this.status, unavailable: true, message: message.payload?.message || 'Codex stopped' };
-            this._setEmbodimentBusy(false);
+            if (message.payload?.disconnected) {
+                this.providerActions?.abort();
+                for (const thread of this.threads.values()) {
+                    thread.activeTurnId = null;
+                    thread.turnStarting = false;
+                    thread.pendingInputs = new Map();
+                }
+            }
+            this._syncThreadBusy();
             this._renderAll();
         }
     },
@@ -3571,7 +3580,10 @@ const aiDev = {
         if (!requestId || this.spaceToolInFlight.has(requestId)) return;
         this.spaceToolInFlight.add(requestId);
         try {
-            const action = await this._executeSpaceTool(payload.tool, payload.arguments || {});
+            if (!this.providerActions || this.providerActions.signal.aborted) this.providerActions = new AbortController();
+            const { signal } = this.providerActions;
+            const action = await this._executeSpaceTool(payload.tool, payload.arguments || {},
+                { signal, isCurrent: () => !signal.aborted });
             await this._request('space/tool/respond', {
                 requestId,
                 success: true,
@@ -4311,7 +4323,7 @@ const aiDev = {
         return currentOwner;
     },
 
-    async _executeSpaceTool(tool, args = {}) {
+    async _executeSpaceTool(tool, args = {}, guard = null) {
         this._validateSpaceTool(tool, args);
         const readOnly = ['grid_observe_space', 'grid_inspect_modules', 'grid_component_catalog',
             'grid_inspect_components', 'grid_capture_scene', 'grid_capture_avatar_pov', 'grid_inspect_object_properties',
@@ -4328,7 +4340,10 @@ const aiDev = {
         if (typeof ui?.runWorldMutation !== 'function') {
             throw new Error('Update the running core.ui to enable guarded world actions');
         }
-        return ui.runWorldMutation(() => this._executeSpaceToolNow(tool, args));
+        return ui.runWorldMutation(() => {
+            guard?.signal.throwIfAborted();
+            return this._executeSpaceToolNow(tool, args, guard);
+        });
     },
 
     async _executeSpaceToolNow(tool, args = {}, directGuard = null) {

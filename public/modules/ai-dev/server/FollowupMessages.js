@@ -119,7 +119,10 @@ export class FollowupMessages {
                 if (this.current(thread, entry)) this.status(thread, entry, 'sent');
             } catch (error) {
                 if (entry.delivery !== 'cancelled') this.status(thread, entry, 'failed', error.message);
-                this.cancel(thread, 'Earlier message failed; resend pending messages when ready');
+                // A late rejection from a dead connection cannot cancel new input.
+                if (entry.generation === thread.followupGeneration) {
+                    this.cancel(thread, 'Earlier message failed; resend pending messages when ready');
+                }
             } finally {
                 thread.followupSending = null;
                 this.drain(thread);

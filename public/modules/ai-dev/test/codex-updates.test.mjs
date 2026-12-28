@@ -43,9 +43,8 @@ class UpdatingAdapter extends MockAgentAdapter {
     async startTurn(params) { this.turns.push(params); return await super.startTurn(params); }
 }
 
-async function fixture(t) {
+async function fixture(t, adapter = new UpdatingAdapter()) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-codex-update-'));
-    const adapter = new UpdatingAdapter();
     const host = new AgentHost({ dataDir: dir, adapterFactory: () => adapter });
     t.after(async () => { await host.close(); await fs.rm(dir, { recursive: true, force: true }); });
     const sessions = ['11', '22'].map((key, index) => {
@@ -356,4 +355,166 @@ test('shutdown during reconnect stops the replacement child and does not resume 
     await closing;
     assert.equal(f.adapter.resumes.length, 0);
     assert.equal(f.adapter.threads.size, 0);
+});
+
+test('unexpected exit ends active work across profiles, gates concurrent sends and never replays the queue', async t => {
+    const f = await fixture(t);
+    const a = await f.make(), b = await f.make(1);
+    const { session, socket } = f.sessions[0];
+    const child = f.host._trackSubagent(a, { id: 'child' });
+    const watched = [];
+    f.adapter.watchSubagent = async (id, options) => {
+        watched.push([id, options.resumeOnly]);
+        return { turns: [{ id: 'old-child', status: 'inProgress' }] };
+    };
+    a.providerThreadId = 'edited';
+    for (const thread of [a, b, child]) {
+        f.host._onAdapterNotification({ method: 'turn/started',
+            params: { threadId: thread.id, turn: { id: 'old-' + thread.id } } });
+    }
+    const upload = await f.host._uploadAttachment(session, {
+        name: 'notes.txt', mimeType: 'text/plain', size: 3, data: 'YWJj'
+    });
+    const queued = { threadId: a.id, prompt: 'Do not replay', messageId: 'queued', delivery: 'queue',
+        attachmentIds: [upload.attachmentId] };
+    await f.host.followups.send(session, queued, socket);
+    f.host.pendingApprovals.set('approval', { publicId: 'approval', threadId: child.id, upstreamId: 1 });
+    f.host.pendingSpaceTools.set('action', { publicId: 'action', threadId: a.id, upstreamId: 2 });
+    f.host._scheduleTurnTimeout(a, a.activeTurnId, { turnTimeoutMinutes: 5 });
+    const barrier = deferred();
+    f.adapter.startBarrier = barrier.promise;
+    t.after(() => barrier.resolve());
+    f.adapter.emit('error', new Error('Codex app-server exited (1)'));
+    const waiting = [f.host._getAdapter(), f.host._getAdapter()];
+    barrier.resolve();
+    await Promise.all(waiting);
+    for (const thread of [a, b, child]) {
+        assert.equal(thread.activeTurnId, null);
+        assert.ok(thread.events.some(e => e.kind === 'turn-completed' && e.status === 'interrupted'));
+    }
+    assert.equal(child.agentStatus, 'interrupted');
+    assert.equal(f.host.pendingApprovals.size, 0);
+    assert.equal(f.host.pendingSpaceTools.size, 0);
+    assert.equal(a.turnTimeout, null);
+    assert.deepEqual(watched, [[child.id, true]]);
+    assert.equal(f.adapter.starts, 2);
+    assert.deepEqual(f.adapter.resumes.map(p => p.providerThreadId), ['edited', b.id]);
+    assert.equal((await f.host.followups.send(session, queued, socket)).delivery, 'cancelled');
+    assert.ok(a.chatHistory.events.some(e => e.text === queued.prompt));
+    assert.ok(session.attachments.has(upload.attachmentId));
+    assert.equal(f.adapter.turns.length, 0);
+    await assert.rejects(f.host._interruptTurn(session, { threadId: a.id, turnId: 'old-' + a.id }), /No active turn/);
+    await f.host.followups.send(session, { threadId: a.id, prompt: 'Continue', messageId: 'fresh', delivery: 'steer' }, socket);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.adapter.turns.map(turn => turn.prompt), ['Continue']);
+});
+
+test('failed automatic resume isolates the affected conversation until explicit retry', async t => {
+    const f = await fixture(t), a = await f.make(), b = await f.make();
+    f.adapter.failResume.add(a.id);
+    f.adapter.emit('error', new Error('unexpected exit'));
+    await f.host._getAdapter();
+    assert.equal(a.providerResumePending, true);
+    assert.equal(b.providerResumePending, false);
+    assert.equal(f.adapter.turns.length, 0);
+    await assert.rejects(f.host._startTurn(f.sessions[0].session,
+        { threadId: a.id, prompt: 'Do not replace' }, f.sessions[0].socket), /thread not found/);
+    assert.equal(f.adapter.turns.length, 0);
+    f.adapter.failResume.clear();
+    await f.host._startTurn(f.sessions[0].session, { threadId: a.id, prompt: 'Continue' }, f.sessions[0].socket);
+    assert.equal(a.providerResumePending, false);
+    assert.equal(f.adapter.turns.length, 1);
+});
+
+test('real stdio exit rejects in-flight steer and replacement negotiates permissions before resume',
+    { skip: process.platform === 'win32', timeout: 10000 }, async t => {
+        const adapter = new CodexAppServerAdapter();
+        const f = await fixture(t, adapter);
+        const binary = path.join(f.dir, 'fake.cjs');
+        await fs.writeFile(binary, `#!${process.execPath}
+const fs = require('node:fs');
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method} = JSON.parse(line);
+    fs.appendFileSync(__filename + '.log', process.pid + ' ' + method + '\\n');
+    if (method === 'turn/steer') {
+        fs.writeSync(2, 'panicked: SECRET /private/path');
+        process.exit(17);
+    }
+    if (id === undefined) return;
+    const result = {
+        'permissionProfile/list': { data: [{id:'grid_ai_dev_restricted', allowed:true}] },
+        'thread/start': {thread:{id:'persisted'}},
+        'turn/start': {turn:{id:'turn-' + process.pid}}
+    }[method] || {};
+    console.log(JSON.stringify({id, result}));
+});`, { mode: 0o700 });
+        adapter._resolveBinary = async () => ({ binary, version: 'fixture' });
+        adapter.hasRuntimeUpdate = async () => false;
+        const warnings = t.mock.method(console, 'warn', () => {});
+        const a = await f.make();
+        const { session, socket } = f.sessions[0];
+        await f.host._startTurn(session, { threadId: a.id, prompt: 'Original' }, socket);
+        const old = a.activeTurnId;
+        const pid = adapter.child.pid;
+        await assert.rejects(adapter.steerTurn({ threadId: a.id, expectedTurnId: old, prompt: 'Lost' }), /exited/);
+        assert.equal(a.activeTurnId, null);
+        const send = () => f.host._handleMessage(socket, { type: 'message/send', requestId: 'retry',
+            payload: { threadId: a.id, prompt: 'Continue', delivery: 'steer', messageId: 'once' } });
+        await Promise.all([send(), send()]);
+        for (let i = 0; !a.activeTurnId && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+        assert.ok(a.activeTurnId);
+        assert.notEqual(pid, adapter.child.pid);
+        const calls = (await fs.readFile(binary + '.log', 'utf8')).trim().split('\n')
+            .filter(line => line.startsWith(adapter.child.pid + ' ')).map(line => line.split(' ')[1]);
+        assert.deepEqual(calls.filter(m => m !== 'account/read'),
+            ['initialize', 'initialized', 'permissionProfile/list', 'thread/resume', 'turn/start']);
+        const diagnostics = warnings.mock.calls.map(call => call.arguments);
+        assert.equal(diagnostics[0][1].code, 17);
+        assert.doesNotMatch(JSON.stringify(diagnostics), /SECRET|private\/path/);
+    });
+
+test('late turn response cannot resurrect work after exit, even when reconnect fails', async t => {
+    const f = await fixture(t), thread = await f.make();
+    const started = deferred(), response = deferred();
+    f.adapter.startTurn = () => { started.resolve(); return response.promise; };
+    const turn = f.host._startTurn(f.sessions[0].session, { threadId: thread.id, prompt: 'Start' });
+    await started.promise;
+    f.adapter.failStart = true;
+    f.adapter.emit('error', new Error('exit'));
+    const recovery = assert.rejects(f.host.adapterRestartPromise, /not ready/);
+    response.resolve({ turnId: 'stale' });
+    await recovery;
+    await assert.rejects(turn, /disconnected/);
+    assert.equal(thread.turnStarting, false);
+    assert.equal(thread.activeTurnId, null);
+    assert.equal(f.adapter.starts, 2);
+    f.adapter.failStart = false;
+    await f.host._getAdapter();
+    assert.equal(thread.providerResumePending, false);
+    assert.equal(f.adapter.starts, 3);
+});
+
+test('Grid protocol termination reports its cause once without leaking stderr or starting a child for stale RPCs', async t => {
+    const adapter = new CodexAppServerAdapter();
+    const log = t.mock.method(console, 'warn', () => {});
+    let kills = 0, exits = 0;
+    adapter.child = { pid: 7, kill() { kills++; } };
+    adapter.startedAt = Date.now();
+    adapter.on('error', () => exits++);
+    adapter._onStderr('x'.repeat(300000));
+    adapter._onStderr('out of memory: private-prompt');
+    adapter._onStdout('malformed\n');
+    adapter._onExit(new Error('killed'), null, 'SIGKILL');
+    adapter._onExit(new Error('duplicate'));
+    assert.equal(kills, 1);
+    assert.equal(exits, 1);
+    const diagnostic = log.mock.calls[0].arguments[1];
+    assert.match(diagnostic.reason, /malformed/);
+    assert.equal(diagnostic.signal, 'SIGKILL');
+    assert.deepEqual(diagnostic.stderr, ['out of memory']);
+    assert.doesNotMatch(JSON.stringify(diagnostic), /private-prompt/);
+    const start = t.mock.method(adapter, 'start', () => {});
+    await assert.rejects(adapter.interruptTurn('old', 'old-turn'));
+    await assert.rejects(adapter.steerTurn({ threadId: 'old', expectedTurnId: 'old-turn', prompt: 'stale' }));
+    assert.equal(start.mock.callCount(), 0);
 });
