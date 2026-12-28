@@ -182,6 +182,7 @@ function listenOnce(server, ...options) {
 }
 
 const closeListener = (server) => new Promise((resolve) => server.close(resolve));
+const noIPv6 = (error) => ['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(error.code);
 
 // Two neighboring ports, for HTTP and HTTPS, that stay free until a server
 // started later asks for them. Systems hand out higher ports to any program's
@@ -191,9 +192,14 @@ async function findFreePortPair() {
         const port = 20_000 + Math.floor(Math.random() * 12_000);
         try {
             for (const candidate of [port, port + 1]) {
-                for (const host of ['127.0.0.1', undefined]) {
+                for (const host of ['127.0.0.1', '::1', undefined]) {
                     const server = http.createServer();
-                    await listenOnce(server, { port: candidate, host });
+                    try {
+                        await listenOnce(server, { port: candidate, host });
+                    } catch (error) {
+                        if (host === '::1' && noIPv6(error)) continue;
+                        throw error;
+                    }
                     await closeListener(server);
                 }
             }
@@ -1046,28 +1052,42 @@ test('a port another program holds on loopback counts as in use', {
     await fs.writeFile(path.join(staticDir, 'index.html'), '<!doctype html>');
     const previousDisableP2P = process.env.GRID_DISABLE_P2P;
     process.env.GRID_DISABLE_P2P = 'true';
-    const other = http.createServer((_request, response) => response.end('another program'));
-    let started;
     try {
         const port = await findFreePortPair();
         // macOS lets both listen, and gives loopback requests to the other one.
-        for (const [held, message] of [
-            [port, new RegExp(`^Port ${port} is already in use`)],
-            [port + 1, new RegExp(`^HTTPS port ${port + 1} is already in use`)]
-        ]) {
-            await listenOnce(other, held, '127.0.0.1');
-            await t.test(held === port ? 'HTTP' : 'HTTPS', () => assert.rejects(async () => {
-                started = await startBuiltServer({
-                    port, httpsPort: port + 1, dataDir: path.join(root, `data-${held}`), staticDir
+        // `localhost` can mean either address; the desktop app opens it.
+        for (const host of ['127.0.0.1', '::1']) {
+            for (const [held, message] of [
+                [port, new RegExp(`^Port ${port} is already in use`)],
+                [port + 1, new RegExp(`^HTTPS port ${port + 1} is already in use`)]
+            ]) {
+                await t.test(`${held === port ? 'HTTP' : 'HTTPS'} on ${host}`, async (t) => {
+                    const other = http.createServer((_request, response) => response.end('another program'));
+                    try {
+                        await listenOnce(other, held, host);
+                    } catch (error) {
+                        if (host !== '::1' || !noIPv6(error)) throw error;
+                        t.skip('this machine has no IPv6 loopback');
+                        return;
+                    }
+                    let started;
+                    try {
+                        await assert.rejects(async () => {
+                            started = await startBuiltServer({
+                                port,
+                                httpsPort: port + 1,
+                                dataDir: await fs.mkdtemp(path.join(root, 'data-')),
+                                staticDir
+                            });
+                        }, { message });
+                    } finally {
+                        await closeStartedServer(started);
+                        await closeListener(other);
+                    }
                 });
-            }, { message }));
-            await closeStartedServer(started);
-            started = null;
-            await closeListener(other);
+            }
         }
     } finally {
-        await closeStartedServer(started);
-        other.close();
         if (previousDisableP2P === undefined) delete process.env.GRID_DISABLE_P2P;
         else process.env.GRID_DISABLE_P2P = previousDisableP2P;
         await fs.rm(root, { recursive: true, force: true });

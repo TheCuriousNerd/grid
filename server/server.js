@@ -5086,22 +5086,25 @@ async function startServerLocked(
     };
 
     // Grid listens on every interface. macOS lets that share a port with a
-    // program already listening on 127.0.0.1 only, and then gives that program
-    // every loopback request meant for Grid. Ask for loopback first, so that a
-    // port held there counts as in use. Port 0 resolves to a port free there.
-    const claimLoopbackPort = (port) => new Promise((resolve, reject) => {
+    // program already listening on one loopback address only, and then gives
+    // that program every request to that address meant for Grid. `localhost`,
+    // which the desktop app opens, can mean either address. Ask for both first,
+    // so that a port held there counts as in use. Port 0 resolves to a free one.
+    const claimLoopbackPortOn = (host, port) => new Promise((resolve, reject) => {
         const probe = net.createServer();
         probe.once('error', (error) => {
             if (error.code === 'EADDRINUSE') reject(error);
-            // macOS refuses ports below 1024 on loopback but not on every
-            // interface, so let the real listener decide.
+            // Loopback can fail where every interface works: macOS refuses ports
+            // below 1024 there, and IPv6 can be off. Let the real listener decide.
             else resolve(port);
         });
-        probe.listen(port, '127.0.0.1', () => {
+        probe.listen(port, host, () => {
             const claimed = probe.address().port;
             probe.close(() => resolve(claimed));
         });
     });
+    const claimLoopbackPort = async (port) =>
+        claimLoopbackPortOn('::1', await claimLoopbackPortOn('127.0.0.1', port));
     const listenOnFreePort = (server, port) => claimLoopbackPort(port).then(
         (claimed) => server.listen(claimed),
         (error) => server.emit('error', error)
