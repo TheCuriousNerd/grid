@@ -157,7 +157,9 @@ and its helper renders above object content.
 
 ## Toolbar and import defaults
 
-Drag the move handle at the left edge of the Flatland toolbar to reposition it.
+Drag the toolbar background to reposition it. Drag the edge handle to change
+its width. Click the top-left button to cycle the lower tool drawer, or
+right-click it for [drawer choices and customization](POINTER_TOOLS.md#tool-drawers).
 Right-click the toolbar to hide it. Right-click the Flatland button, the
 Pointer Tools button or the body of the Pointer Tools window to show or hide
 the toolbar without changing views. **Cyberdeck → Settings → General →

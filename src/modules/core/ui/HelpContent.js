@@ -175,7 +175,7 @@ function buildControlsPage(grid) {
         <table class="help-table">
             <tr><td class="help-keys-cell"><kbd>Left click</kbd></td><td>Select / interact with objects and UI</td></tr>
             <tr><td class="help-keys-cell"><kbd>Right drag</kbd></td><td>Look around (hold and move)</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects (touch: long-press)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects and in windows (touch: long-press)</td></tr>
             <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits).
                 On touch, double-tap empty space swaps Move / Interact mode instead</td></tr>
         </table>
@@ -514,7 +514,7 @@ const BUILT_IN_HELP_PAGES = [
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double Jump Fly Up toggles walk fly, double click free look pointer lock. '
-            + 'Touch long press right click context menu, double tap move interact mode, drag objects.',
+            + 'Touch long press right click context menu in windows, lists and round buttons, double tap move interact mode, drag objects.',
         build: buildControlsPage
     },
     {
@@ -604,6 +604,10 @@ const BUILT_IN_HELP_PAGES = [
                 with its original finger, and <strong>Move</strong> keeps its joystick and look controls.</p>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p><strong>Long-press in windows too</strong> — hold a file, prefab, list row, tab, or
+                round button still to open its right-click menu. Moving, scrolling, or adding a
+                second finger cancels it. Text fields keep the system's own menu, and the
+                microphone button keeps its hold for talking.</p>
             <p><strong>Drag a window by its title bar</strong> to move it without selecting its
                 title. Text selection and scrolling inside the window still work. You can keep
                 one finger on the joystick while dragging with another.</p>
@@ -1004,7 +1008,12 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Right-click and open <strong>Edit</strong> for <strong>Move</strong>, <strong>Rotate</strong>,
                     or <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
-                    to keep proportions while scaling or snap while moving and rotating.</li>
+                    to keep proportions while scaling or snap while moving and rotating.
+                    With touch controls on, <strong>Move</strong> and <strong>Rotate</strong> open Free Transform
+                    on the matching handles: drag a handle, then tap <strong>Done</strong>, or
+                    <strong>Undo</strong> to step back.</li>
+                <li>To hide on-screen tips such as “hold Shift to snap”, turn off
+                    <strong>Cyberdeck → Settings → UI → General → Control hints</strong>.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
                 <li>In Flatland, click <strong>Model view</strong> beside Rotate to cycle through Front,
                     Top Down and Isometric. Images and the grid stay in place. Right-click that button to
@@ -1040,6 +1049,9 @@ const BUILT_IN_HELP_PAGES = [
             them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
             inventory moves in both directions, component changes, and the Properties settings — colour and
             transparency, motion toggles and speed, media volume, playback speed and loop.</p>
+            <p><strong>Undo</strong> and <strong>Redo</strong> are also at the bottom of the menu you get by
+            right-clicking or long-pressing empty ground. With touch controls on, deleting an object also shows
+            a notice with an <strong>Undo</strong> button.</p>
             <p>The chord works wherever you are in Grid, so an edit made in a panel is undoable without
             clicking back to the world first. The exception is a text field or a browser panel: while the caret
             is in one, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes your typing there instead.</p>
@@ -1157,7 +1169,14 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>In the same Placement section, turn off <strong>Bob imported files and folders</strong>
             to keep new imports still. Right-click Pointer Tools to show or hide the toolbar in the current view.
-            Drag it by its move handle. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
+            Drag the toolbar background to move it. Drag the edge handle to resize it, or double-click the handle
+            to restore its width. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
+            <p>Click the top-left drawer button to cycle the lower row. Right-click it or tap its corner to
+            choose a drawer or <strong>Manage drawers</strong>. In Pointer Tools, expand <strong>Tool drawers</strong>,
+            name a drawer and press <strong>Add</strong>. Drag tools from either mouse row or use the tool list.
+            Click an icon in the custom drawer editor to remove it. Drag icons within a row or use Alt and the
+            arrow keys to reorder them. <strong>Reset</strong> restores mouse assignments, default icon order
+            and toolbar width while keeping custom drawers.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
             ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.

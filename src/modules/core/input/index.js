@@ -5,6 +5,7 @@ import {
     INPUT_DEVICE_MAPPINGS_KEY
 } from './InputDeviceManager.js';
 import { TouchControls, shouldEnableTouchControls } from './TouchControls.js';
+import { LongPressMenus } from './LongPressMenus.js';
 
 // Saved layouts used to be a bare { code: action } map. They now also carry the
 // actions the user emptied, which a bare map cannot express — an absent action
@@ -81,7 +82,9 @@ export default {
             resolveStrokeTool: () => grid.modules.get('core.ui')?.api?.getTouchStrokeTool?.() || null,
             // A carried object owns wheel depth even in Flatland. Resolve live
             // so a UI reload cannot leave touch bound to a stale drag state.
-            resolveObjectDrag: () => !!grid.modules.get('core.ui')?.worldInteractions?.dragState
+            resolveObjectDrag: () => !!grid.modules.get('core.ui')?.worldInteractions?.dragState,
+            resolveHandleDrag: () => grid.modules.get('core.ui')?.worldInteractions
+                ?.freeTransform?.controls?.dragging === true
         });
         // Interact mode is session state, but a hot reload is not a new
         // session: the user double-tapped into it and the swap must not
@@ -93,6 +96,15 @@ export default {
             this.touch.enable();
             console.log('[Input] Touch controls enabled');
         }
+
+        // Long press as right click inside windows and on launchers. Not tied
+        // to the touch controls setting: that one is about driving the world,
+        // and a finger on a window has no other route to these menus.
+        this.longPress = new LongPressMenus({
+            resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null,
+            onCarry: () => grid.modules.get('core.ui')?.api?.hideContextMenu?.()
+        });
+        this.longPress.enable();
 
         // Keyless actions belong to the module that declared them, so an
         // unload has to take them with it — otherwise the keybind editor keeps
@@ -167,6 +179,8 @@ export default {
         // through it, so a reload mid-drag cannot leave the player moving.
         this.touch?.dispose();
         this.touch = null;
+        this.longPress?.dispose();
+        this.longPress = null;
         this.devices?.dispose();
         this.devices = null;
         this.controller?.dispose();

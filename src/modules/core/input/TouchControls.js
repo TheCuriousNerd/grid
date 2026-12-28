@@ -27,7 +27,7 @@ const LIFT_DEADZONE_PX = 16;
 // A short, still touch is an ordinary world click rather than navigation.
 // Keep the slop close to the joystick deadzone so natural finger jitter does
 // not eat object selection, while an intentional drag never clicks on release.
-const TAP_SLOP_PX = 10;
+export const TAP_SLOP_PX = 10;
 const TAP_MAX_MS = 500;
 const DOUBLE_TAP_SLOP_PX = 24;
 const DOUBLE_TAP_MAX_MS = 500;
@@ -35,7 +35,7 @@ const DOUBLE_TAP_MAX_MS = 500;
 // replays the desktop right-click contract, which is how touch reaches the
 // world context menus. Long enough that a hesitant tap or a thumb settling
 // onto the joystick does not open a menu; short enough to not feel stuck.
-const LONG_PRESS_MS = 550;
+export const LONG_PRESS_MS = 550;
 // Finger spacing below which a pinch ratio is too noisy to zoom by.
 const PINCH_MIN_PX = 12;
 // One natural-log spacing step maps to the existing mouse-wheel distance scale.
@@ -108,6 +108,7 @@ export class TouchControls {
         resolveCanvasMode = null,
         resolveStrokeTool = null,
         resolveObjectDrag = null,
+        resolveHandleDrag = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
         createMouseEvent = null,
         createWheelEvent = null,
@@ -141,6 +142,9 @@ export class TouchControls {
         // The Draw tool, when the UI has one. Looked up when a drag starts.
         this.resolveStrokeTool = resolveStrokeTool;
         this.resolveObjectDrag = resolveObjectDrag;
+        // True once a transform handle has taken this press. Handles listen for
+        // pointerdown, which arrives before touchstart.
+        this.resolveHandleDrag = resolveHandleDrag;
         // Midpoint and spacing of the two pinching fingers at the last sample.
         this.pinch = null;
         this.wheelPinch = null;
@@ -250,6 +254,14 @@ export class TouchControls {
             for (const gesture of this.gestures.values()) {
                 this._suppressGesture(gesture);
             }
+            return;
+        }
+        if (this.resolveHandleDrag?.()) {
+            // The finger is dragging a transform handle. Steering, looking or
+            // opening a menu from the same finger would fight the edit.
+            this.lastTap = null;
+            for (const gesture of this.gestures.values()) this._suppressGesture(gesture);
+            event.preventDefault();
             return;
         }
         const width = this.view?.innerWidth || 0;

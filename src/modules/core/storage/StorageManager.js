@@ -1094,6 +1094,7 @@ export class StorageManager {
             bobImportedFiles: true,
             maximizeWindowsEdgeToEdge: false,
             autoHideButtons: false,
+            showControlHints: true,
             desktopFolderButtonGroups: false,
             confirmSingleObjectDelete: false,
             confirmGroupObjectDelete: true,

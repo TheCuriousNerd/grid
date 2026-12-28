@@ -1467,7 +1467,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Add Files…', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Add Files…', 'Paste From Clipboard', 'Prefabs…',
+            'Undo', 'Redo']
     );
     items.find((item) => item.label === 'Go To').action();
     assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);
@@ -7483,6 +7484,202 @@ test('media playback speed applies immediately and persists through folder metad
     assert.deepEqual(commits, [media.id, parent.id]);
 });
 
+function duplicateHarness(t) {
+    const h = createHarness(t);
+    const world = new WorldInteractions(h.grid, h.windowManager);
+    h.modulesById.set('core.scene', { scene: new THREE.Scene() });
+    const api = h.modulesById.get('core.entities').api;
+    api.get = id => h.state.entities.find(entity => entity.id === id);
+    api.spawn = (type, data) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+        mesh.position.copy(data.position);
+        mesh.scale.copy(data.scale);
+        mesh.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+        const entity = { type, data, id: data.id, mesh, position: mesh.position, scale: mesh.scale, rotation: mesh.rotation };
+        h.state.entities.push(entity);
+        h.state.activeIds.add(entity.id);
+        return entity;
+    };
+    const cube = (x, z, width = 1) => api.spawn('core:cube', {
+        id: crypto.randomUUID(), position: { x, y: 0, z }, rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: width, y: 1, z: 1 }
+    });
+    const batches = [];
+    world._pushSpawnUndo = (label, copies) => batches.push(copies);
+    return { ...h, world, cube, batches };
+}
+
+test('Clone clears a wide source and previous copies, while explicit placement allows overlap', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const table = cube(0, 0, 2.6);
+    await world._clone(table);
+    await world._clone(table);
+    const first = batches[0][0], second = batches[1][0];
+    assert.ok(first.position.x > 2.6);
+    assert.ok(second.position.x - first.position.x > 2.6);
+    assert.equal(second.position.z, 0);
+    const [manual] = await world._duplicateEntities([table], { x: 0, y: 0, z: 0 });
+    assert.deepEqual(manual.position, table.position);
+});
+
+test('Clone uses rotated world bounds and skips hidden, inactive and supporting objects', async t => {
+    const { world, cube, batches, state } = duplicateHarness(t);
+    const seat = cube(0, 0, 3);
+    seat.rotation.y = Math.PI / 2;
+    cube(1.5, 0).mesh.visible = false;
+    state.activeIds.delete(cube(1.5, 0).id);
+    cube(0, 0, 100).position.y = -1;
+    cube(1.5, 3);
+    await world._clone(seat);
+    assert.equal(batches[0][0].position.x, 1.5);
+    cube(1.5, 0);
+    await world._clone(seat);
+    assert.ok(batches[1][0].position.x > 2.5);
+});
+
+function splatFile(cube, x) {
+    const file = cube(x, 0);
+    file.type = 'core:file';
+    const root = new THREE.Group();
+    root.position.copy(file.position);
+    root.scale.setScalar(2);
+    file.mesh = root;
+    file.scale = root.scale;
+    const proxy = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20));
+    proxy.material.visible = false;
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 100 };
+    const local = new THREE.Box3(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+    splat.getBoundingBox = centersOnly => {
+        assert.equal(centersOnly, false);
+        return local;
+    };
+    const hidden = new THREE.Group();
+    hidden.visible = false;
+    const other = new THREE.Object3D();
+    other.userData.gridGaussianSplat = { format: 'spz' };
+    other.getBoundingBox = () => assert.fail('hidden splat should not be measured');
+    hidden.add(other);
+    root.add(proxy, splat, hidden);
+    return { file, splat, local };
+}
+
+test('Clone and Ctrl+D use visible splat extents and refresh the world transform', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const { file, splat, local } = splatFile(cube, 10);
+    await world._clone(file);
+    assert.ok(Math.abs(batches[0][0].position.x - 14.1) < 1e-6);
+    splat.getBoundingBox = () => assert.fail('rescaling must reuse local splat bounds');
+    file.scale.setScalar(3);
+    world._onCameraSelectionClick({ entityId: file.id });
+    await world._duplicateSelection();
+    assert.ok(Math.abs(batches[1][0].position.z - 6.1) < 1e-6);
+    assert.deepEqual(local.min.toArray(), [-1, -1, -1]);
+});
+
+test('Clone clears a nearby splat even when its renderer has dummy geometry', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    const { splat } = splatFile(cube, 3);
+    splat.geometry = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+    await world._clone(cube(0, 0));
+    assert.ok(Math.abs(batches[0][0].position.x - 5.6) < 1e-6);
+});
+
+test('Clone ignores file labels, hidden subtrees and invisible pick geometry on a tabletop', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    cube(0, 0, 30).position.y = -1;
+    const file = cube(0, 0);
+    file.type = 'core:file';
+    const tag = new THREE.Sprite();
+    tag.position.y = -1;
+    file.nameTag = { sprite: tag };
+    file.mesh.add(tag);
+    await world._clone(file);
+    assert.equal(batches[0][0].position.x, 1.5);
+
+    tag.visible = false;
+    const hidden = new THREE.Group();
+    hidden.visible = false;
+    hidden.add(new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20)));
+    const proxy = new THREE.Mesh(new THREE.BoxGeometry(15, 15, 15));
+    proxy.material.visible = false;
+    file.mesh.add(hidden, proxy);
+    world._onCameraSelectionClick({ entityId: file.id });
+    await world._duplicateSelection();
+    assert.ok(Math.abs(batches[1][0].position.z - 1.1) < 1e-6);
+});
+
+test('automatic copies stay on the support during the low point of a hover animation', async t => {
+    const { world, cube, batches } = duplicateHarness(t);
+    cube(0, 0, 30).position.y = -1;
+    const folder = cube(0, 0);
+    folder.type = 'core:directory';
+    folder.position = folder.position.clone();
+    folder._ambientBob = -0.05;
+    folder.mesh.position.y += folder._ambientBob;
+    await world._clone(folder);
+    assert.deepEqual(batches[0][0].position.toArray(), [1.5, 0, 0]);
+});
+
+test('auto-placement translates an attachment in world space exactly once with or without its parent', async t => {
+    const { world, cube, batches, modulesById } = duplicateHarness(t);
+    const api = modulesById.get('core.entities').api;
+    const parent = cube(10, 0);
+    parent.rotation.y = Math.PI / 2;
+    parent.scale.setScalar(2);
+    const child = cube(99, 0);
+    child.data.components = [{
+        id: 'attachment', type: 'parent-attachment',
+        properties: { parentObjectId: parent.id, localZ: 2 }
+    }];
+    // Attachment rendering moves the mesh independently of the authored fallback.
+    child.position = child.position.clone();
+    const resolved = entity => new THREE.Vector3().setFromMatrixPosition(
+        resolveAttachmentWorldMatrix(entity, api).matrix);
+    child.mesh.position.copy(resolved(child));
+    child.mesh.scale.setScalar(2);
+    const before = resolved(child);
+    await world._clone(child);
+    const copy = batches[0][0];
+    assert.ok(resolved(copy).x > before.x + 2);
+    assert.ok(resolved(copy).distanceTo(copy.position) < 1e-6);
+    assert.equal(copy.data.components[0].properties.parentObjectId, parent.id);
+    assert.equal(child.data.components[0].properties.localZ, 2);
+
+    for (const entity of [child, parent]) world._onCameraSelectionClick({ entityId: entity.id, shift: true });
+    await world._duplicateSelection();
+    const [newChild, newParent] = batches[1];
+    const delta = newParent.position.clone().sub(parent.position);
+    assert.deepEqual(newChild.data.components[0].properties, { parentObjectId: newParent.id, localZ: 2 });
+    assert.ok(resolved(newChild).distanceTo(before.add(delta)) < 1e-6);
+    assert.ok(resolved(newChild).distanceTo(newChild.position) < 1e-6);
+});
+
+test('Clone All and Ctrl+D advance the selection as a unit and record one undo batch each', async t => {
+    const { world, cube, batches, contextMenus } = duplicateHarness(t);
+    const seats = [cube(-1, 0), cube(1, 0)];
+    for (const seat of seats) world._onCameraSelectionClick({ entityId: seat.id, shift: true });
+    cube(0.1, 1.1); // Blocks the first otherwise clear diagonal step.
+    let previous = seats;
+    for (const command of ['Clone All', 'Clone All', 'Ctrl+D']) {
+        if (command === 'Ctrl+D') await world._duplicateSelection();
+        else {
+            world._showSelectionMenu(previous[0], 20, 20);
+            await contextMenus.at(-1).items.find(item => item.label === command).action();
+        }
+        const copies = batches.at(-1);
+        assert.deepEqual([...world.selection.keys()], copies.map(copy => copy.id));
+        assert.equal(copies.length, 2);
+        assert.ok(Math.abs(copies[1].position.x - copies[0].position.x - 2) < 1e-6);
+        assert.equal(copies[0].position.z, copies[1].position.z);
+        assert.ok(copies[0].position.z - previous[0].position.z > 1);
+        previous = copies;
+    }
+    assert.equal(batches.length, 3);
+    assert.ok(batches[0][0].position.z > 2.1);
+    assert.deepEqual(seats.map(s => s.position.z), [0, 0]);
+});
+
 test('batch duplication remaps copied attachments to the copied parent', async (t) => {
     const harness = createHarness(t);
     const makeObject = (id, name, components = []) => ({
@@ -11239,4 +11436,152 @@ test('Flatland order menu supports mixed selections, reset, undo and stale targe
     objects.delete(b.id);
     stale.action();
     assert.equal(a.data.flatlandOrder,undefined);
+});
+
+function touchWorld(t, active) {
+    const harness = createHarness(t);
+    const world = new WorldInteractions(harness.grid, harness.windowManager);
+    const notices = [];
+    harness.modulesById.set('core.input', { api: {
+        bind() {}, on() {}, off() {}, getTouchControls: () => ({ active })
+    } });
+    const ui = harness.modulesById.get('core.ui');
+    ui.api.showNotification = (text, duration, action) => notices.push({ text, duration, action });
+    return { harness, world, notices };
+}
+
+test('the ground menu undoes and redoes without a keyboard', async (t) => {
+    const { harness, world } = touchWorld(t, true);
+    const calls = [];
+    const open = () => {
+        world._onWorldRightClick({ point: { x: 0, y: 0, z: 0 }, screenX: 1, screenY: 1 });
+        const { items } = harness.contextMenus.at(-1);
+        return ['Undo', 'Redo'].map((verb) => items.find(({ label }) => label?.startsWith(verb)));
+    };
+    assert.deepEqual(open().map(({ label, disabled }) => [label, disabled]), [['Undo', true], ['Redo', true]]);
+
+    world.history.push({ label: 'move', undo: () => calls.push('undo'), redo: () => calls.push('redo') });
+    let [undo, redo] = open();
+    assert.deepEqual([undo.label, undo.disabled, redo.disabled], ['Undo move', false, true]);
+    await undo.action();
+    [undo, redo] = open();
+    assert.deepEqual([undo.disabled, redo.label, redo.disabled], [true, 'Redo move', false]);
+    await redo.action();
+    assert.deepEqual(calls, ['undo', 'redo']);
+});
+
+test('deleting by touch offers an undo that never reverses a later edit', async (t) => {
+    const { world, notices } = touchWorld(t, true);
+    const undone = [];
+    const entry = (label) => ({ label, undo: () => undone.push(label), redo() {} });
+    world._canLocally = () => true;
+    world._deleteEntities = () => { world.history.push(entry('delete')); return true; };
+    const target = { id: 'a', type: 'core:cube', data: {} };
+    const entities = world.grid.modules.get('core.entities');
+    entities.api.get = () => target;
+
+    assert.equal(await world._confirmAndDeleteEntities([target]), true);
+    assert.equal(notices[0].text, 'Deleted object');
+    assert.equal(notices[0].action.label, 'Undo');
+    world.history.push(entry('later edit'));
+    notices[0].action.onClick();
+    assert.deepEqual(undone, [], 'the later edit stays');
+    assert.match(notices.at(-1).text, /changed since/);
+
+    await world.history.undo();
+    notices[0].action.onClick();
+    await Promise.resolve();
+    assert.deepEqual(undone, ['later edit', 'delete']);
+});
+
+test('on-screen undo and redo wait while an edit is still held', async (t) => {
+    const { harness, world, notices } = touchWorld(t, true);
+    const calls = [];
+    const entry = (label) => ({ label, undo: () => calls.push(`undo ${label}`), redo: () => calls.push(`redo ${label}`) });
+    world.history.push(entry('first'));
+    world.history.push(entry('second'));
+    await world.history.undo();
+    calls.length = 0;
+
+    const button = world._buildGizmoHud({ mode: 'translate', space: 'world' }).el.children
+        .find(({ textContent }) => textContent === 'Undo');
+    world._offerDeleteUndo(1);
+    const notice = notices.at(-1).action;
+    world._onWorldRightClick({ point: { x: 0, y: 0, z: 0 }, screenX: 1, screenY: 1 });
+    const { items } = harness.contextMenus.at(-1);
+    const item = (verb) => items.find(({ label }) => label?.startsWith(verb));
+    const presses = [() => button.dispatch('click'), () => notice.onClick(),
+        () => item('Undo').action(), () => item('Redo').action()];
+
+    for (const gesture of ['moveState', 'dragState', 'rotateState', 'boxState', '_gizmoUndoBefore']) {
+        world[gesture] = {};
+        for (const press of presses) {
+            await press();
+            assert.match(notices.at(-1).text, /Finish the current edit/);
+        }
+        world[gesture] = null;
+    }
+    assert.deepEqual(calls, []);
+    assert.deepEqual([world.history.undoStack.length, world.history.redoStack.length], [1, 1]);
+
+    await button.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ['undo first'], 'undo works again once the edit is finished');
+});
+
+test('deleting without touch controls shows no undo notice', async (t) => {
+    const { world, notices } = touchWorld(t, false);
+    world._canLocally = () => true;
+    world._deleteEntities = () => true;
+    const target = { id: 'a', type: 'core:cube', data: {} };
+    world.grid.modules.get('core.entities').api.get = () => target;
+    assert.equal(await world._confirmAndDeleteEntities([target]), true);
+    assert.deepEqual(notices, []);
+});
+
+for (const active of [true, false]) {
+    test(`Move and Rotate ${active ? 'open the matching handles on touch' : 'keep the mouse gestures elsewhere'}`, (t) => {
+        const { world } = touchWorld(t, active);
+        const modes = [];
+        const target = {
+            id: 'a', data: {}, position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1)
+        };
+        world._beginFreeTransform = (entity, { mode }) => modes.push(mode);
+        world._beginTransformEdit = () => ({});
+        world._cancelTransformEdit = () => {};
+        world._beginMove(target);
+        assert.equal(!!world.moveState, !active);
+        world._cancelMove();
+        world._beginRotate(target);
+        assert.equal(!!world.rotateState, !active);
+        world._cancelRotate();
+        assert.deepEqual(modes, active ? ['translate', 'rotate'] : []);
+    });
+}
+
+test('control hints hide and return live, and touch leaves out the Shift tip', (t) => {
+    const { harness, world } = touchWorld(t, false);
+    world._showModeChip('Moving');
+    assert.equal(world._modeChip.style.display, 'block');
+    world._applySelectionAppearance({ showControlHints: false });
+    assert.equal(world._modeChip.style.display, 'none');
+    world._showModeChip('Still moving');
+    assert.equal(world._modeChip.style.display, 'none');
+    world._applySelectionAppearance({ showControlHints: true });
+    assert.equal(world._modeChip.textContent, 'Still moving');
+    assert.equal(world._modeChip.style.display, 'block');
+    world._hideModeChip();
+    world._applySelectionAppearance({ showControlHints: true });
+    assert.equal(world._modeChip.style.display, 'none', 'a finished gesture does not bring its tip back');
+
+    const hint = (hud) => hud.el.children.find(({ tagName, textContent }) => tagName === 'SPAN' && textContent.includes('⇧'));
+    const controls = { mode: 'rotate', space: 'world' };
+    assert.equal(hint(world._buildGizmoHud(controls)).hidden, false);
+    world.showControlHints = false;
+    assert.equal(hint(world._buildGizmoHud(controls)).hidden, true);
+    world.showControlHints = true;
+    harness.modulesById.get('core.input').api.getTouchControls = () => ({ active: true });
+    const touchHud = world._buildGizmoHud(controls);
+    assert.equal(hint(touchHud).hidden, true);
+    assert.ok(touchHud.el.children.some(({ textContent }) => textContent === 'Undo'));
 });

@@ -40,6 +40,27 @@ Each view remembers its toolbar position, visibility and both mouse buttons.
 Existing profiles start with their previous assignments in both views.
 Ink color and brush settings are shared. Model view is only available in Flatland.
 
+## Tool drawers
+
+Drag an empty part of the toolbar to move it. Drag the edge handle to resize
+it or focus the handle and use Left and Right. Double-click it to restore the
+default width. The two views share the width, icon order and active drawer.
+
+Click the top-left button to cycle the lower row. Right-click, tap the corner
+or press Down Arrow for Drawing, each module with toolbar tools, All tools and
+your own drawers. Switching drawers keeps your current tool assigned.
+
+Choose **Manage drawers** or expand **Tool drawers** in Pointer Tools. Enter a
+name and press **Add**. Drag icons from either mouse row into the dashed strip,
+or choose **Add a tool**. The resulting shortcuts use the left mouse button.
+Click an icon in the custom drawer editor to remove it. Disabled module tools
+return to their saved slots when enabled again.
+
+Drag icons within a row to reorder them or use Alt+Left and Alt+Right.
+**Reset toolbar layout** restores width, default icon order and the Drawing
+drawer. **Reset** in Pointer Tools also restores mouse assignments for the
+current view. Both preserve your custom drawers.
+
 The Flatland toolbar has two rows. The top row includes selection,
 pan, scale, rotation, model view, the ink color picker and settings. Click
 Model view to cycle through Front, Top Down and Isometric. The drawing row

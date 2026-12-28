@@ -3830,6 +3830,9 @@ export class ComponentEditor {
         canvas.height = 96;
         canvas.setAttribute('role', 'img');
         canvas.setAttribute('aria-label', `${schema.label || 'Curve'} editor`);
+        // Right-click deletes a key here. A finger resting on a key is about to
+        // drag it, so touch removes keys with the Remove button instead.
+        canvas.setAttribute('data-grid-long-press', 'off');
         const hint = document.createElement('span');
         hint.className = 'ce-curve-hint';
         const defaultHint = this.readOnly

@@ -750,15 +750,28 @@ export function setGaussianSplatOpacity(root, opacity) {
     return changed;
 }
 
+// Grid loads non-editable sources. Spark walks every splat to compute
+// extents, so keep the local box for the lifetime of that source only.
+const localSplatBounds = new WeakMap();
+
+// Callers own traversal and matrix updates. A splat's renderer geometry
+// never represents its footprint, even when its bounds are still empty.
+export function expandGaussianSplatNodeBounds(object, target, scratch) {
+    if (!isGaussianSplatModel(object)) return false;
+    let local = localSplatBounds.get(object);
+    if (!local) {
+        local = object.getBoundingBox?.(false)?.clone?.();
+        if (!local || local.isEmpty()) return true;
+        localSplatBounds.set(object, local);
+    }
+    target.union(scratch.copy(local).applyMatrix4(object.matrixWorld));
+    return true;
+}
+
 export function expandGaussianSplatBounds(root, target = new THREE.Box3()) {
     root?.updateWorldMatrix?.(true, true);
-    root?.traverse?.((object) => {
-        if (!isGaussianSplatModel(object) || typeof object.getBoundingBox !== 'function') return;
-        const local = object.getBoundingBox(false)?.clone?.();
-        if (!local || local.isEmpty()) return;
-        local.applyMatrix4(object.matrixWorld);
-        target.union(local);
-    });
+    const scratch = new THREE.Box3();
+    root?.traverse?.(object => expandGaussianSplatNodeBounds(object, target, scratch));
     return target;
 }
 

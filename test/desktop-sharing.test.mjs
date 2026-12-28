@@ -1333,6 +1333,8 @@ test('computer audio is opt-in, platform gated, and local preview remains muted'
 
 test('shared viewer exposes local mute and volume only for audio streams', async () => {
     const viewer = buildSharedBrowserViewer(createSharedBrowserDescriptor(() => 'audio_share_1234567890'), fakeDocument());
+    assert.equal(viewer.video.attributes.get('data-grid-long-press'), 'off',
+        'a held finger is input for the shared page');
     const banner = viewer.element.children[0];
     const mute = banner.children[3];
     const volume = banner.children[4];

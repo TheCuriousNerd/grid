@@ -6,6 +6,7 @@ import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBo
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
+import { duplicatePlacement } from './DuplicatePlacement.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
 import { createRigPinControls } from './RigPinControls.js';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
@@ -441,6 +442,7 @@ export class WorldInteractions {
         this._selectionSettingsRevision = 0;
         this.selectionBoxDragInterior = false;
         this.highlightInteractableObjects = false;
+        this.showControlHints = true;
         this._interactionHoverHighlight = null;
         this._destroyed = false;
         this._deleteConfirmationPending = false;
@@ -594,7 +596,7 @@ export class WorldInteractions {
         this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
             if (key === SELECTION_DRAG_COLOR_SETTING ||
                 key === SELECTION_HIGHLIGHT_COLOR_SETTING || key === 'selectionBoxDragInterior'
-                || key === 'highlightInteractableObjects') {
+                || key === 'highlightInteractableObjects' || key === 'showControlHints') {
                 this._selectionSettingsRevision++;
                 this._applySelectionAppearance({ [key]: value });
             }
@@ -784,6 +786,11 @@ export class WorldInteractions {
         if (Object.hasOwn(settings, 'highlightInteractableObjects')) {
             this.highlightInteractableObjects = settings.highlightInteractableObjects === true;
             if (!this.highlightInteractableObjects) this._clearInteractionHoverHighlight();
+        }
+        if (Object.hasOwn(settings, 'showControlHints')) {
+            this.showControlHints = settings.showControlHints !== false;
+            this._syncModeChip();
+            this.freeTransform?.hud?.sync?.();
         }
         if (Object.hasOwn(settings, 'selectionBoxDragInterior')) {
             this.selectionBoxDragInterior = settings.selectionBoxDragInterior === true;
@@ -1973,9 +1980,24 @@ export class WorldInteractions {
         return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion });
     }
 
+    _editGestureActive() {
+        return !!(this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore);
+    }
+
+    // Undo and redo for on-screen buttons, which a second finger can press
+    // while the first still holds an edit that owns its own undo entry.
+    _stepHistory(direction) {
+        if (this._editGestureActive()) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Finish the current edit before you ${direction}.`, 3000);
+            return false;
+        }
+        return this.history[direction]();
+    }
+
     // --- Global shortcuts ---
     _onDeleteSelection(event) {
-        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
+        if (this._editGestureActive()) return;
         const targets = [...this.selection.values()].map(({ entity }) => entity);
         if (!targets.length) return;
 
@@ -1997,7 +2019,7 @@ export class WorldInteractions {
         }
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
-        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
+        if (this._editGestureActive()) return;
 
         const key = event.key.toLowerCase();
         // Undo and redo are the history's wherever the user is in Grid: the
@@ -2538,10 +2560,34 @@ export class WorldInteractions {
                     'The objects or permissions changed. Review the deletion again.', 4000);
                 return false;
             }
-            return this._deleteEntities(allowed, label);
+            const deleted = this._deleteEntities(allowed, label);
+            if (deleted) this._offerDeleteUndo(allowed.length);
+            return deleted;
         } finally {
             this._deleteConfirmationPending = false;
         }
+    }
+
+    // A keyboard has Ctrl/Cmd+Z; touch gets the same undo on the notice.
+    _offerDeleteUndo(count) {
+        if (!this._usesTouch()) return;
+        const entry = this.history.undoStack.at(-1);
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        ui()?.showNotification?.(count === 1 ? 'Deleted object' : `Deleted ${count} objects`, 8000, {
+            label: 'Undo',
+            onClick: () => {
+                if (this._destroyed) return;
+                // The notice can outlive its place at the top of the history,
+                // and undoing something else would be a surprise.
+                if (this.history.undoStack.at(-1) === entry) void this._stepHistory('undo');
+                else ui()?.showNotification?.(
+                    'Something else changed since. Long-press empty ground to undo step by step.', 4000);
+            }
+        });
+    }
+
+    _usesTouch() {
+        return this.grid.modules.get('core.input')?.api?.getTouchControls?.()?.active === true;
     }
 
     _deleteEntities(list, label = 'delete') {
@@ -2672,7 +2718,7 @@ export class WorldInteractions {
         return data;
     }
 
-    async _duplicateEntities(targets, offset, { onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
+    async _duplicateEntities(targets, offset, { autoPlace = false, onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
@@ -2727,6 +2773,9 @@ export class WorldInteractions {
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated && this._canLocally(
             'entity:duplicate', t.data?.owner, t.data?.mutationAccess));
+        if (autoPlace) {
+            offset = duplicatePlacement(targets, entities?.api?.getAll?.() || [], activeIds, offset);
+        }
         const plannedIdBySource = new Map();
         const reservedIds = new Set();
         for (const target of targets) {
@@ -2796,20 +2845,32 @@ export class WorldInteractions {
                     if (componentIdBySourceId.has(target.componentId)) target.componentId = componentIdBySourceId.get(target.componentId);
                 }
             }
-            if (atomic && getParentAttachmentComponent(source)) {
-                const resolved = resolveAttachmentWorldMatrix(source, entities.api);
-                if (resolved.error) throw new Error(resolved.error);
-                const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
-                const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
-                world.decompose(position, rotation, scale);
-                const euler = new THREE.Euler().setFromQuaternion(rotation);
-                data.position = this._plainFiniteVector(position); data.rotation = this._plainFiniteVector(euler); data.scale = this._plainFiniteVector(scale);
-                const attachment = getParentAttachmentComponent(source);
-                if (!plannedIdBySource.has(attachment.properties.parentObjectId)) {
-                    const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api);
-                    if (adjusted.error) throw new Error(adjusted.error);
-                    const copiedAttachment = data.components.find(c => c.id === componentIdBySourceId.get(attachment.id));
-                    copiedAttachment.properties = adjusted.properties;
+            const attachment = (atomic || autoPlace) && getParentAttachmentComponent(source);
+            if (attachment) {
+                const options = autoPlace ? { activeIds } : {};
+                const resolved = resolveAttachmentWorldMatrix(source, entities.api, options);
+                // Broken links already render the authored fallback moved by
+                // _cloneData. Keep them editable, as for manual transforms.
+                if (resolved.error && atomic) throw new Error(resolved.error);
+                if (!resolved.error) {
+                    const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
+                    Object.assign(data, this._transformFromMatrix(world));
+                    const props = attachment.properties;
+                    const frameId = String(props.parentBone || '').trim()
+                        ? boneModelObjectId(props) : String(props.parentObjectId || '').trim();
+                    // A copied parent already supplies the translation. Only
+                    // children staying in an existing frame need new locals.
+                    if (!plannedIdBySource.has(frameId)) {
+                        const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api, options);
+                        if (adjusted.error) {
+                            if (atomic) throw new Error(adjusted.error);
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(adjusted.error, 3000);
+                            return [];
+                        }
+                        const copiedAttachment = getParentAttachmentComponent({ data });
+                        copiedAttachment.properties = adjusted.properties;
+                        this._remapDirectComponentObjectIds([copiedAttachment], plannedIdBySource);
+                    }
                 }
             }
             const sourceInstanceId = source.data?.prefabLink?.instanceId
@@ -2919,11 +2980,15 @@ export class WorldInteractions {
             return;
         }
 
-        const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
-        if (!spawned.length) return;
-        this._pushSpawnUndo('duplicate', spawned);
+        return this._duplicateGroup(targets, 'duplicate');
+    }
 
-        // Move the selection onto the copies so repeated Ctrl+D stamps a trail.
+    async _duplicateGroup(targets, label) {
+        const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 }, { autoPlace: true });
+        if (!spawned.length || this._destroyed) return;
+        this._pushSpawnUndo(label, spawned);
+
+        // Clone All and Ctrl+D both leave the new batch ready to move.
         this._clearSelection();
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
@@ -3002,6 +3067,19 @@ export class WorldInteractions {
                 }
             }
         ];
+
+        // Undo is otherwise a keyboard chord, which a phone cannot type.
+        const historyItem = (verb, stack, run) => ({
+            label: stack.length ? `${verb} ${stack.at(-1).label}` : verb,
+            icon: verb === 'Undo' ? 'grid:chevronLeft' : 'grid:chevronRight',
+            disabled: !stack.length,
+            action: run
+        });
+        items.push(
+            { separator: true },
+            historyItem('Undo', this.history.undoStack, () => this._stepHistory('undo')),
+            historyItem('Redo', this.history.redoStack, () => this._stepHistory('redo'))
+        );
 
         ui.api.showContextMenu(screenX, screenY, items, { point });
     }
@@ -4097,7 +4175,7 @@ export class WorldInteractions {
     }
 
     async _clone(entity) {
-        const spawned = await this._duplicateEntities([entity], { x: 1.5, y: 0, z: 0 });
+        const spawned = await this._duplicateEntities([entity], { x: 1.5, y: 0, z: 0 }, { autoPlace: true });
         if (spawned.length) this._pushSpawnUndo('clone', spawned);
     }
 
@@ -4352,10 +4430,7 @@ export class WorldInteractions {
                 label: 'Clone All',
                 icon: 'grid:copy',
                 disabled: !canDuplicate,
-                action: async () => {
-                    const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
-                    if (spawned.length) this._pushSpawnUndo('clone', spawned);
-                }
+                action: () => this._duplicateGroup(targets, 'clone')
             },
             {
                 label: 'Transform',
@@ -4886,7 +4961,7 @@ export class WorldInteractions {
         }
     }
 
-    _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
+    _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null, mode = 'scale' } = {}) {
         this._endFreeTransform();
 
         const scene = this.grid.modules.get('core.scene');
@@ -4923,7 +4998,7 @@ export class WorldInteractions {
 
         const controls = new TransformControls(activeCamera, scene.renderer.domElement);
         if (flatlandAdapter) this._configureFlatlandRotationMath(controls);
-        controls.setMode('scale');
+        controls.setMode(resizeOnly ? 'scale' : mode);
         this._configureFreeTransformControls(controls, {
             flatland: !!flatlandAdapter,
             resizeOnly
@@ -5100,13 +5175,20 @@ export class WorldInteractions {
             'border-radius:22px;padding:6px 10px;z-index:10001;font-family:Inter,sans-serif;font-size:12px;' +
             'box-shadow:0 8px 32px rgba(0,0,0,0.4);';
 
+        // Finger-sized buttons, spaced to fit a 360px phone.
+        const touch = this._usesTouch();
+        if (touch) {
+            hud.style.gap = '2px';
+            hud.style.padding = '3px 6px';
+        }
+
         const makeButton = (label, title, onClick) => {
             const btn = document.createElement('button');
             btn.textContent = label;
             btn.title = title;
             btn.style.cssText =
-                'background:none;border:1px solid transparent;color:#bbb;padding:4px 10px;' +
-                'border-radius:14px;cursor:pointer;font:inherit;';
+                `background:none;border:1px solid transparent;color:#bbb;padding:${touch ? '12px 8px' : '4px 10px'};` +
+                `border-radius:${touch ? 20 : 14}px;cursor:pointer;font:inherit;`;
             btn.addEventListener('click', onClick);
             hud.appendChild(btn);
             return btn;
@@ -5147,6 +5229,8 @@ export class WorldInteractions {
         const hint = document.createElement('span');
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
+        // Shift is out of a finger's reach, and so is the undo chord.
+        if (touch) makeButton('Undo', 'Undo the last change', () => void this._stepHistory('undo'));
 
         const doneBtn = makeButton(
             'Done',
@@ -5173,6 +5257,7 @@ export class WorldInteractions {
             hint.textContent = resizeOnly
                 ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
                 : `${flatland ? 'Flatland axes · ' : ''}⇧ ${lock ? 'keep ratio' : 'snap'}`;
+            hint.hidden = touch || this.showControlHints === false;
             hint.title = lock ? 'Hold Shift to scale proportionally' : 'Hold Shift while dragging to snap';
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
@@ -5242,6 +5327,16 @@ export class WorldInteractions {
 
     // --- Mode chip: persistent indicator for click-driven modes ---
     _showModeChip(text) {
+        this._modeChipText = text;
+        this._syncModeChip();
+    }
+
+    _syncModeChip() {
+        const text = this.showControlHints === false ? null : this._modeChipText;
+        if (!text) {
+            if (this._modeChip) this._modeChip.style.display = 'none';
+            return;
+        }
         if (!this._modeChip) {
             this._modeChip = document.createElement('div');
             this._modeChip.style.cssText =
@@ -5256,7 +5351,8 @@ export class WorldInteractions {
     }
 
     _hideModeChip() {
-        if (this._modeChip) this._modeChip.style.display = 'none';
+        this._modeChipText = null;
+        this._syncModeChip();
     }
 
     // True while the pointer is on (or dragging) a gizmo handle — world
@@ -8687,7 +8783,9 @@ export class WorldInteractions {
                 excludeIds: new Set((excludeIds || []).map(String))
             };
             window.addEventListener('keydown', this._onEntityPickKeyDown, true);
-            this._showModeChip('Pick an object in the world · Esc to cancel');
+            this._showModeChip(this._usesTouch()
+                ? 'Tap an object in the world · tap empty space to cancel'
+                : 'Pick an object in the world · Esc to cancel');
         });
     }
 
@@ -8710,6 +8808,9 @@ export class WorldInteractions {
 
     _beginMove(entity) {
         this._cancelMove();
+        // The click-driven gesture follows a hovering mouse and cancels with
+        // Esc. Touch has neither, so it gets the draggable handles instead.
+        if (this._usesTouch()) return this._beginFreeTransform(entity, { mode: 'translate' });
 
         const undoBefore = this._beginTransformEdit([entity], { live: true });
 
@@ -9700,6 +9801,7 @@ export class WorldInteractions {
     // --- Rotate mode (context menu): mouse rotates, click locks in ---
     _beginRotate(entity) {
         this._cancelRotate();
+        if (this._usesTouch()) return this._beginFreeTransform(entity, { mode: 'rotate' });
 
         const undoBefore = this._beginTransformEdit([entity]);
 

@@ -184,6 +184,8 @@ export function buildSharedBrowserViewer(
     // controls carrying this marker. Without it remote scrolling works in 2D
     // and silently becomes world zoom at grazing 3D angles.
     video.setAttribute('data-grid-window-wheel-control', 'true');
+    // A held finger is input for the shared page, and there is no menu here.
+    video.setAttribute('data-grid-long-press', 'off');
     const objectFit = videoFit === 'contain' ? 'contain' : 'fill';
     video.style.cssText = `display:block;width:100%;height:100%;object-fit:${objectFit};` +
         'background:#05070a;';

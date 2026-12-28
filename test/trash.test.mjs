@@ -9,7 +9,7 @@ import { restoredName } from '../src/modules/core/storage/restoredName.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import { ObjectTemplateManager } from '../src/modules/core/inventory/ObjectTemplateManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
-import { timeLeft } from '../src/modules/core/ui/TrashWindow.js';
+import { TrashWindow, timeLeft } from '../src/modules/core/ui/TrashWindow.js';
 
 const HASH = 'a'.repeat(64);
 
@@ -429,4 +429,54 @@ test('another person’s layer can never be restored into yours', async () => {
     assert.equal(await manager.restoreTrashItem({ kind: 'layer' }, {
         layer: { layerInfo: { id: 4, name: 'Theirs', owner: 'someone' }, entities: [] }
     }), null);
+});
+
+test('Trash distinguishes same-name drafts by time and previews only the selected copy as text', async (t) => {
+    const now = Date.now();
+    let clock = now;
+    const { grid, trash, storage } = harness({ now: () => clock });
+    await trash.load();
+    for (const text of ['<b>west</b>', '<b>east</b>']) {
+        await trash.discard({ ...entry('plan.md', { text }), module: 'core.ui', kind: 'draft' }, () => true);
+        clock += 1000;
+    }
+    await trash.discard(entry('plan.md'), () => true);
+    const load = t.mock.method(storage, 'loadBlob');
+    const original = globalThis.document;
+    t.after(() => { globalThis.document = original; });
+    globalThis.document = {
+        createElement: (tag) => ({
+            tag, children: [],
+            appendChild(child) { child.parentNode = this; this.children.push(child); },
+            replaceChildren() { this.children = []; },
+            setAttribute(key, value) { this[key] = value; }
+        })
+    };
+    const win = new TrashWindow(grid).build();
+    t.after(win.onDispose);
+    const [other, east, west] = win.content.children.find(n => n.className === 'gt-list').children;
+    const toggle = row => row.children.find(n => n['aria-expanded'] !== undefined);
+    const preview = row => row.children.find(n => n.tag === 'pre');
+    const click = async row => {
+        toggle(row).onclick();
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    assert.equal(toggle(other), undefined);
+    assert.equal(load.mock.callCount(), 0);
+    for (const [row, time, direction] of [[west, now, 'west'], [east, now + 1000, 'east']]) {
+        assert.ok(preview(row)['aria-label'].includes(new Date(time).toLocaleString()));
+        await click(row);
+        assert.equal(preview(row).textContent, `<b>${direction}</b>`);
+        assert.equal(preview(row).hidden, false);
+        assert.equal(toggle(row)['aria-expanded'], 'true');
+        await click(row);
+        assert.equal(preview(row).hidden, true);
+        assert.equal(preview(row).textContent, '');
+    }
+    assert.equal(load.mock.callCount(), 2);
+    assert.equal(trash.list().length, 3);
+    load.mock.mockImplementation(async () => null);
+    await click(west);
+    assert.equal(preview(west).hidden, true);
+    assert.match(win.content.children.find(n => n.className === 'gt-status').textContent, /missing/);
 });
