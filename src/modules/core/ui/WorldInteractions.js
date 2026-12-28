@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
-import { pdfSource, pdfFallbackBlob } from '../files/pdfSource.js';
+import { pdfFallbackBlob } from '../files/pdfSource.js';
+import { mountPdfView } from './PdfView.js';
 import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
@@ -4290,7 +4291,7 @@ export class WorldInteractions {
         }
 
         this._syncPropertiesWindowTitles(entity.id, entity);
-        this._refreshPropertiesWindows(entity.id, 'Properties');
+        this._syncPropertiesLabels(entity);
         return true;
     }
 
@@ -5966,6 +5967,28 @@ export class WorldInteractions {
             if (String(win.params?.entityId) !== String(entityId)) continue;
             if (tab && win.params?.tab !== tab) continue;
             win.refresh?.();
+        }
+    }
+
+    // Leaving the Label field commits it in the middle of the click that left
+    // it. Rebuilding the pane then would remove whatever was being clicked, so
+    // every open copy is updated in place instead.
+    _syncPropertiesLabels(entity) {
+        const label = this._normalizeDisplayLabel(entity.data?.displayLabel);
+        const name = this._propertiesWindowTitle(entity).replace('Properties — ', '');
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== 'entity-properties') continue;
+            if (String(win.params?.entityId) !== String(entity.id)) continue;
+            const find = (selector) => win.body?.querySelector?.(selector);
+            const input = find('.entity-properties-display-label');
+            // Leave a label someone is typing in another copy alone.
+            if (input && input !== document.activeElement && input.value !== label) input.value = label;
+            const visible = entity.data?.visible !== false;
+            find('.entity-properties-visibility-toggle')
+                ?.setAttribute('aria-label', `${visible ? 'Hide' : 'Show'} ${name}`);
+            const locked = entity.data?.movementLocked === true;
+            find('.entity-properties-movement-lock-toggle')
+                ?.setAttribute('aria-label', `${locked ? 'Unlock' : 'Lock'} movement for ${name}`);
         }
     }
 
@@ -7984,9 +8007,12 @@ export class WorldInteractions {
             }
         };
         let moduleReloadHandler = null;
-        let pdfLifetime;
+        // Ends with the window, not with the DOM: a placed window leaves the
+        // document for a moment whenever it changes compositing layer.
+        let pdfLifetime = null;
+        let pdfView = null;
+        let closed = false;
         const clearViewerBindings = () => {
-            pdfLifetime?.abort();
             clearTransferListeners();
             if (moduleReloadHandler) {
                 this.grid.modules.off('module:reloaded', moduleReloadHandler);
@@ -8096,26 +8122,25 @@ export class WorldInteractions {
                 const viewerEntity = currentEntity || this._makeLocalModelViewerEntity(currentData);
                 await this._mountModelViewer(content, viewerEntity, localBlob);
             } else if (currentMime === 'application/pdf') {
-                content.replaceChildren();
-                // Rendered with pdf.js onto canvases rather than an <iframe>:
-                // the browser's built-in PDF plugin blanks out inside CSS 3D
-                // transforms, so an iframe viewer breaks the moment the
-                // window is placed into the world. Canvases transform fine.
-                const scroller = document.createElement('div');
-                scroller.style.cssText =
-                    'flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;' +
-                    'gap:10px;align-items:center;';
-                const note = document.createElement('div');
-                note.textContent = 'Rendering PDF…';
-                note.style.cssText = 'color:#999;padding:20px;text-align:center;';
-                scroller.appendChild(note);
-                content.appendChild(scroller);
-                const source = directUrl || localBlob;
+                if (closed) return;
+                const state = pdfView?.getState() || null;
                 pdfLifetime?.abort();
                 pdfLifetime = new AbortController();
-                this._renderPdfPages(source, scroller, note, currentData.hash || entityId, pdfLifetime.signal).catch((e) => {
-                    note.textContent = `Could not render PDF: ${e.message}`;
-                });
+                const lifetime = pdfLifetime;
+                pdfView = null;
+                try {
+                    pdfView = await this._mountPdfViewer(content, directUrl || localBlob, {
+                        signal: lifetime.signal,
+                        state,
+                        onOpenExternal: () => void (currentEntity
+                            ? currentEntity.open?.()
+                            : getFiles()?.api?.openLocalFile?.(currentData))
+                    });
+                } catch (error) {
+                    if (lifetime.signal.aborted) return;
+                    status.textContent = `Could not render PDF: ${error?.message || error}`;
+                    content.replaceChildren(status);
+                }
             } else if (currentMime.startsWith('image/')) {
                 content.replaceChildren();
                 if (Number(displaySize) > 64 * 1024 * 1024) {
@@ -8258,7 +8283,13 @@ export class WorldInteractions {
             height: isDoc ? 680 : isModel ? 560 : 520,
             resizable: true,
             minWidth: 280,
-            minHeight: 220
+            minHeight: 220,
+            onDispose: () => {
+                closed = true;
+                pdfLifetime?.abort();
+                clearViewerBindings();
+                detachObserver?.disconnect();
+            }
         };
     }
 
@@ -8280,13 +8311,7 @@ export class WorldInteractions {
 
     async mountEditorPreview(content, file, signal) {
         if (file.kind === 'pdf') {
-            const pages = document.createElement('div');
-            pages.style.cssText = 'overflow:auto;flex:1;min-height:0;padding:12px;';
-            const note = document.createElement('div');
-            note.textContent = 'Rendering PDF…';
-            pages.appendChild(note);
-            content.replaceChildren(pages);
-            await this._renderPdfPages(file.blob, pages, note);
+            await mountPdfView(content, file.blob, { signal });
             return;
         }
         const cleanup = await this._mountModelViewer(content, this._makeLocalModelViewerEntity(file), file.blob);
@@ -8532,224 +8557,33 @@ export class WorldInteractions {
         disposeModelAsset(model);
     }
 
-    // Render PDF pages onto canvases with pdf.js (dynamically imported so
-    // it stays out of the main bundle until a PDF is actually opened).
-    // Rendered pages are cached per content hash: in the packaged app
-    // pdf.js runs on the main thread (file:// can't spawn workers), so
-    // re-parsing the document on every open is what made reopening slow.
-    async _renderPdfPages(source, scroller, note, cacheKey = null, desktopSignal = null) {
-        if (!this._pdfRenderCache) this._pdfRenderCache = new Map();
-        const cached = cacheKey ? this._pdfRenderCache.get(cacheKey) : null;
-        if (cached) {
-            for (const canvas of cached.canvases) {
-                scroller.insertBefore(this._adoptCanvas(canvas), note);
-            }
-            if (cached.truncatedText) {
-                note.textContent = cached.truncatedText;
-                note.style.padding = '4px';
-            } else {
-                note.remove();
-            }
-            if (desktopSignal) this._shrinkViewerToContent(scroller);
-            return;
-        }
-
-        let task = null;
-        let doc;
-        let setupAbandoned = false;
-        let setupTaskDestroyed = false;
-        let watchdogId = null;
-        const destroySetupTask = async () => {
-            if (!task || setupTaskDestroyed) return;
-            setupTaskDestroyed = true;
-            await task.destroy?.();
-        };
+    async _mountPdfViewer(content, source, options) {
+        let view;
         try {
-            // Watchdog around the whole pdf.js bring-up — the module import
-            // itself can stall (e.g. a dev server mid-reoptimization), not
-            // just the worker — so every step must race the timer or the
-            // viewer sits on "Rendering PDF…" forever.
-            const timeout = new Promise((_, reject) => {
-                watchdogId = setTimeout(() => {
-                    setupAbandoned = true;
-                    reject(new Error('pdf.js did not start'));
-                }, 12000);
-            });
-            doc = await Promise.race([
-                (async () => {
-                    // The legacy build also supports older hosted browsers.
-                    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-                    if (window.location.protocol === 'file:') {
-                        // Packaged Electron app (file://): real Workers can't
-                        // be created from file URLs, so run the engine on
-                        // the main thread. pdf.js uses globalThis.pdfjsWorker
-                        // (when it exposes WorkerMessageHandler) instead of
-                        // spawning a Worker — registering it explicitly is
-                        // required; the module doesn't self-register.
-                        if (!globalThis.pdfjsWorker?.WorkerMessageHandler) {
-                            globalThis.pdfjsWorker =
-                                await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
-                        }
-                    } else if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-                        pdfjs.GlobalWorkerOptions.workerSrc =
-                            (await import('pdfjs-dist/legacy/build/pdf.worker.mjs?url')).default;
-                    }
-                    // Runtime assets: cmaps for CJK text, standard fonts,
-                    // and the wasm image decoders (JPEG2000/JBIG2 — without
-                    // wasmUrl those images silently render as blanks).
-                    const assetBase = import.meta.env.DEV
-                        ? '/node_modules/pdfjs-dist/'
-                        : new URL('pdfjs/', document.baseURI).href;
-                    const input = await pdfSource(source);
-                    task = pdfjs.getDocument({
-                        ...input,
-                        cMapUrl: `${assetBase}cmaps/`,
-                        cMapPacked: true,
-                        standardFontDataUrl: `${assetBase}standard_fonts/`,
-                        wasmUrl: `${assetBase}wasm/`,
-                        iccUrl: `${assetBase}iccs/`
-                    });
-                    if (setupAbandoned) {
-                        await destroySetupTask();
-                        throw new Error('pdf.js startup was abandoned');
-                    }
-                    const loaded = await task.promise;
-                    if (setupAbandoned) {
-                        await destroySetupTask();
-                        throw new Error('pdf.js startup was abandoned');
-                    }
-                    return loaded;
-                })(),
-                timeout
-            ]);
-        } catch (e) {
-            // pdf.js unavailable (e.g. dev server started before the
-            // dependency was installed, worker blocked): fall back to the
+            view = await mountPdfView(content, source, options);
+        } catch (error) {
+            if (options.signal.aborted) return null;
+            // pdf.js unavailable (a dev server started before the dependency
+            // was installed, a blocked worker) or refused the file: use the
             // browser's built-in viewer. It works on the desktop; it only
             // blanks out when the window is placed into 3D.
-            setupAbandoned = true;
-            await destroySetupTask();
-            if (!desktopSignal) throw e;
-            if (desktopSignal.aborted) return;
-            console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', e);
-            const blob = await pdfFallbackBlob(source, desktopSignal);
-            if (!desktopSignal.aborted) this._renderPdfFallback(blob, scroller, desktopSignal);
-            return;
-        } finally {
-            clearTimeout(watchdogId);
+            console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', error);
+            const blob = await pdfFallbackBlob(source, options.signal);
+            if (!options.signal.aborted) this._renderPdfFallback(blob, content, options.signal);
+            return null;
         }
-        const MAX_PAGES = 40;
-        const MAX_CANVAS_DIMENSION = 4096;
-        const MAX_PAGE_PIXELS = 4_000_000;
-        const MAX_DOCUMENT_PIXELS = 16_000_000;
-        const MAX_CACHE_PIXELS = 24_000_000;
-        const pageCount = Math.min(doc.numPages, MAX_PAGES);
-        const canvases = [];
-        let renderedPixels = 0;
-
-        let taskDestroyed = false;
-        const destroyTask = async () => {
-            if (taskDestroyed) return;
-            taskDestroyed = true;
-            await task?.destroy?.();
-        };
-
-        try {
-            for (let i = 1; i <= pageCount; i++) {
-                if (!scroller.isConnected && i > 1) break; // window closed mid-render
-                note.textContent = `Rendering page ${i} of ${pageCount}…`;
-                const page = await doc.getPage(i);
-                try {
-                    // Supersample when it is cheap, but cap both individual canvas
-                    // dimensions and the document's aggregate RGBA allocation.
-                    const baseViewport = page.getViewport({ scale: 1 });
-                    const basePixels = Math.max(1, baseViewport.width * baseViewport.height);
-                    const scale = Math.min(
-                        1.5,
-                        MAX_CANVAS_DIMENSION / Math.max(1, baseViewport.width),
-                        MAX_CANVAS_DIMENSION / Math.max(1, baseViewport.height),
-                        Math.sqrt(MAX_PAGE_PIXELS / basePixels)
-                    );
-                    if (!Number.isFinite(scale) || scale <= 0) {
-                        throw new Error('PDF page dimensions are invalid');
-                    }
-                    const viewport = page.getViewport({ scale });
-                    const canvasWidth = Math.max(1, Math.floor(viewport.width));
-                    const canvasHeight = Math.max(1, Math.floor(viewport.height));
-                    const pagePixels = canvasWidth * canvasHeight;
-                    if (renderedPixels + pagePixels > MAX_DOCUMENT_PIXELS) break;
-                    const canvas = document.createElement('canvas');
-                    canvas.width = canvasWidth;
-                    canvas.height = canvasHeight;
-                    canvas.style.cssText =
-                        'width:100%;height:auto;background:#fff;border-radius:4px;flex-shrink:0;';
-                    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-                    scroller.insertBefore(canvas, note);
-                    canvases.push(canvas);
-                    renderedPixels += pagePixels;
-                } finally {
-                    page.cleanup?.();
-                }
-            }
-
-            let truncatedText = null;
-            if (doc.numPages > canvases.length) {
-                truncatedText =
-                    `Showing first ${canvases.length} of ${doc.numPages} pages — ${desktopSignal ? 'use Open External' : 'download'} for the full document`;
-                note.textContent = truncatedText;
-                note.style.padding = '4px';
-            } else {
-                note.remove();
-            }
-            // v6 API: destroy lives on the loading task (frees the doc and
-            // terminates its worker; the painted canvases stay).
-            await destroyTask();
-
-            if (cacheKey && canvases.length > 0) {
-                this._pdfRenderCache.delete(cacheKey);
-                this._pdfRenderCache.set(cacheKey, { canvases, truncatedText, pixels: renderedPixels });
-                const cachePixels = () => [...this._pdfRenderCache.values()]
-                    .reduce((sum, entry) => sum + (entry.pixels || 0), 0);
-                while (this._pdfRenderCache.size > 2 || cachePixels() > MAX_CACHE_PIXELS) {
-                    this._pdfRenderCache.delete(this._pdfRenderCache.keys().next().value);
-                }
-            }
-            if (desktopSignal) this._shrinkViewerToContent(scroller);
-        } catch (error) {
-            await destroyTask();
-            throw error;
-        }
+        this._shrinkViewerToContent(view);
+        return view;
     }
 
-    // Cached canvases normally just move into the new window; if one is
-    // still on screen elsewhere (two entities sharing the same content
-    // hash, both open), hand out a pixel copy instead of stealing it.
-    _adoptCanvas(canvas) {
-        if (!canvas.isConnected) return canvas;
-        const copy = document.createElement('canvas');
-        copy.width = canvas.width;
-        copy.height = canvas.height;
-        copy.style.cssText = canvas.style.cssText;
-        copy.getContext('2d').drawImage(canvas, 0, 0);
-        return copy;
-    }
-
-    // Trim the dead space below short documents: the viewer spawns tall
-    // (480-680px), which leaves a dark void under a one-page PDF. Only
-    // shrinks, only on the desktop (a placed window's size is its 3D
-    // shape). Measured window-bottom to content-bottom — the scroller
-    // itself stretches with its content, so its own overflow is always 0.
-    _shrinkViewerToContent(scroller) {
-        const el = scroller.closest('.grid-window');
+    // Trim the dead space below short documents: the viewer spawns tall, which
+    // leaves a dark void under a one-page PDF. Only shrinks, only on the
+    // desktop (a placed window's size is its 3D shape).
+    _shrinkViewerToContent(view) {
+        const el = view.root.closest('.grid-window');
         if (!el || el.style.transform) return;
-        const last = scroller.lastElementChild;
-        if (!last) return;
-        const excess = el.getBoundingClientRect().bottom
-            - last.getBoundingClientRect().bottom - 12; // body padding
-        if (excess > 16) {
-            const height = Math.max(240, el.getBoundingClientRect().height - excess);
-            el.style.height = `${height}px`;
-        }
+        const excess = view.scroller.clientHeight - view.layout.height;
+        if (excess > 16) el.style.height = `${Math.max(240, el.offsetHeight - excess)}px`;
     }
 
     // Browser-plugin PDF viewer, used only when pdf.js can't run. Fully

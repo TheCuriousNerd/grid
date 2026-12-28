@@ -232,7 +232,9 @@ test('the actual scheduler applies pose after animation and before following anc
     f.source.data.components = [registry.create('animation-test', {}, { id: 'animation', targetKind: 'object' })];
     const control = f.control('UpperArm', { localRotationZ: 45 });
     const prop = f.add('prop', { parentObjectId: f.source.id, parentBone: f.key('Hand') });
-    const manager = new ComponentRuntimeManager(f.grid, registry, { get: () => null }, { api: {} });
+    // This is about order, so time stands still: on a busy machine the real clock
+    // charged the animation for time it never used, and the scheduler paused it.
+    const manager = new ComponentRuntimeManager(f.grid, registry, { get: () => null }, { api: {} }, { scheduler: { now: () => 0 } });
     const api = { registerScheduledTask: options => manager.registerScheduledTask(options) };
     f.modules.set('core.components', { api, runtime: manager });
     const dispose = api.registerScheduledTask({ id: 'pose-test', owner: 'core.assets', phase: 'rig-pose', continuous: true, run: frame => f.poses.applyFrame(frame) });

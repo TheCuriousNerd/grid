@@ -870,7 +870,17 @@ npm run build:mac:unsigned
 Use the resulting app under `dist-electron/`. Release `npm run build:mac`
 requires signing/notarization credentials; `build:mac:local` is signed but
 unnotarized and is also for local testing. Quit any running copy before
-installing a release DMG. The packaged app locates Codex
+installing a release DMG.
+
+## Codex CLI discovery
+
+On Windows, AI Dev tries a configured executable and `codex` on `PATH`, then
+looks for npm's `codex.cmd` in absolute `PATH` directories and `%APPDATA%\npm`.
+It launches the package's native x64 or ARM64 `codex.exe` directly for both
+the version check and sign-in. For a custom installation outside those paths,
+set `GRID_CODEX_BIN` to the full path of `codex.exe` and restart Grid.
+
+On macOS, the packaged app locates Codex
 through `PATH`, the current `Codex.app/Contents/Resources/codex-cli/bin/codex`
 launcher, and the older `Contents/Resources/codex` layout. It checks both
 `/Applications` and `~/Applications`, plus common Homebrew executable paths.

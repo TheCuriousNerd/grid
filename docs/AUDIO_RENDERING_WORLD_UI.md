@@ -170,7 +170,12 @@ GLSL is never gated.
 
 Two fields deliberately remain raw JSON because they are authored documents
 rather than settings records, and want purpose-built editors instead of generic
-schema forms: **VFX Graph**'s `asset` and **World UI**'s `document`.
+schema forms: **VFX Graph**'s `asset` and **World UI**'s `document`. Both declare
+`editor: 'json'`. A `type: 'any'` property without it falls back to a one-line
+text box, which cannot show or save an object. The JSON box checks the component's
+own `validate` before saving and keeps the typed text when it reports a problem.
+Saving still fills keys the document leaves out from `defaultProperties`, so
+removing the default button also means setting `"initialFocus": ""`.
 
 **Timeline / Sequencer** exposes named object and component pickers for clip
 bindings and cue targets, including in nested timelines. Authors still edit
