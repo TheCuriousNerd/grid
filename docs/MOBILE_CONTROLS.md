@@ -35,6 +35,41 @@ with its original finger and does not turn into a pinch.
 - Release keeps the window inside the managed desktop bounds. Cancellation,
   lost capture, page hiding, closing, minimizing and UI teardown end the drag.
 
+## Long press for right-click menus
+
+Hold one finger still for about half a second to open the menu a right click
+would open. This works in the 3D world and on Grid's own interface: Inventory
+and Prefabs, the Objects list, the title bars of placed windows, tabs, chat
+names, and circular buttons. Lifting the finger leaves the menu open and does
+not activate what was held.
+
+- Moving, scrolling, adding a second finger, using a pen or mouse, or lifting
+  early cancels it.
+- Once the menu is open, a pen or mouse can use it while the finger still rests.
+  A second finger can do so only where the browser reports taps during
+  multi-touch; Chrome does not. Lifting the first finger always works.
+- Text fields, and text that is already selected, keep the system's own long
+  press for the caret, selection and **Paste**.
+- Where nothing has a menu, the press is untouched: a slow tap still taps and
+  text can still be selected.
+- A draggable Inventory or Prefabs item can still be carried after its menu
+  opens; keep holding, then move. The menu closes when the item lifts.
+- The microphone circle does not open its menu this way, because touching it
+  already talks or mutes. Its options are under **Cyberdeck → Settings**.
+- In the Component Editor, a curve key is removed with its **Remove** button.
+
+`src/modules/core/input/LongPressMenus.js` handles every window, because iPhone
+and iPad browsers do not send `contextmenu` for a held finger. A window needs
+only an ordinary `contextmenu` listener that calls `preventDefault()`. Set
+`data-grid-long-press="off"` on an element whose own gesture is a hold, or whose
+right click acts immediately instead of opening a menu. The world canvas belongs
+to `TouchControls.js`. After a menu opens, the handler suppresses only what the
+browser still sends for that press: events are matched by pointer id, or by the
+nearest pointer when the event names none. The handler does not depend on the
+touch-controls setting, and is replaced when `core.input` reloads. It does not
+reach pages shown inside browser panels, or the desktop app's separate browser
+window.
+
 ## Circular controls
 
 - Tap a circle to perform its usual action; drag it to arrange the controls.
@@ -115,6 +150,13 @@ with a second-finger pinch, second-finger release without a drop, and original
 finger release with a drop. Confirm that Move joystick/look, Flatland anchored
 pan/zoom, drawing, touches over windows, cancellation, and reload still retain
 their existing behavior.
+
+For long press, open a menu from a Prefabs card and from empty list space, an
+Inventory item, a circular button and a placed window's title bar. Lifting must
+leave the menu open. Check that scrolling, an early release and a second finger
+open nothing, that a text field shows the system menu, that a dragged item still
+moves, and that Android shows one menu rather than two. While the finger still
+rests, click a menu item with a mouse or pen; it must work.
 
 The original gesture checks passed 349 focused tests across the input, widget,
 window and Help suites and the production build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for

@@ -27,7 +27,7 @@ const LIFT_DEADZONE_PX = 16;
 // A short, still touch is an ordinary world click rather than navigation.
 // Keep the slop close to the joystick deadzone so natural finger jitter does
 // not eat object selection, while an intentional drag never clicks on release.
-const TAP_SLOP_PX = 10;
+export const TAP_SLOP_PX = 10;
 const TAP_MAX_MS = 500;
 const DOUBLE_TAP_SLOP_PX = 24;
 const DOUBLE_TAP_MAX_MS = 500;
@@ -35,7 +35,7 @@ const DOUBLE_TAP_MAX_MS = 500;
 // replays the desktop right-click contract, which is how touch reaches the
 // world context menus. Long enough that a hesitant tap or a thumb settling
 // onto the joystick does not open a menu; short enough to not feel stuck.
-const LONG_PRESS_MS = 550;
+export const LONG_PRESS_MS = 550;
 // Finger spacing below which a pinch ratio is too noisy to zoom by.
 const PINCH_MIN_PX = 12;
 // One natural-log spacing step maps to the existing mouse-wheel distance scale.
