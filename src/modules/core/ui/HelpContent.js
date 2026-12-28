@@ -623,6 +623,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
             field of view from 30° to 120°, or reset it to 75°.</p>
+            <p>The third-person camera moves closer when a solid collider blocks the view and
+            returns to your chosen distance when clear. To let it pass through walls, turn off
+            <strong>Third-person camera collision</strong> in Cyberdeck → Settings → General → Controls.</p>
             <ul>
                 <li><strong>Scroll over the world</strong> — move the third-person camera closer to or farther
                     from your avatar. Scrolling all the way in smoothly enters first person; scrolling out
