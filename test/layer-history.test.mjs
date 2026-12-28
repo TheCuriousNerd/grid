@@ -1380,6 +1380,75 @@ test('reverting a component that the commit did not have removes it, keeping ord
     );
 });
 
+// The bytes of one stored object are lost: gone from the store, not only the cache.
+async function loseStoredObject(harness, commitHash, entityId) {
+    const store = harness.manager.layerHistory;
+    const tree = await store.readTree((await store.readCommit(commitHash)).tree);
+    harness.blobs.delete(tree.entities[entityId]);
+    store._objectCache.delete(tree.entities[entityId]);
+}
+
+test('an object whose stored bytes are lost is left alone, not deleted', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', {
+        components: [{ id: 'c1', type: 'core:light', properties: { intensity: 1 } }]
+    }));
+    const ball = harness.addEntity(makeEntity('sphere-1', 'core:sphere'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 9;
+    ball.position.x = 9;
+    const second = await harness.manager.commitLayer(LAYER, { message: 'two' });
+    await loseStoredObject(harness, first.hash, 'cube-1');
+
+    const access = await harness.manager.inspectLayerCommitAccess(first.hash);
+    assert.equal(access.level, 'view');
+    assert.deepEqual(access.unreadable, ['cube-1']);
+
+    harness.signedBroadcasts.length = 0;
+    const failed = await harness.manager.applyLayerCommitObjects(LAYER, first.hash, ['cube-1']);
+    assert.deepEqual(failed, { applied: [], removed: [], failed: ['cube-1'] });
+    assert.equal(harness.entities.get('cube-1')?.position.x, 9);
+    assert.equal(harness.signedBroadcasts.length, 0, 'visitors are not told it was removed');
+    assert.equal(harness.manager.getLayerHistory(LAYER).head, second.hash);
+    assert.equal(
+        await harness.manager.restoreLayerObjectComponent(LAYER, first.hash, 'cube-1', 'c1'), false
+    );
+    assert.equal(await harness.manager.revertLayerToCommit(LAYER, first.hash), false);
+
+    // The rest of that version is still readable, and still usable.
+    const applied = await harness.manager.applyLayerCommitObjects(LAYER, first.hash, ['sphere-1']);
+    assert.deepEqual(applied.applied, ['sphere-1']);
+    assert.equal(harness.entities.get('sphere-1').position.x, 0);
+});
+
+test('reading an object tells lost apart from absent', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const { hash } = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    const store = harness.manager.layerHistory;
+
+    assert.equal(await store.readEntityAt(hash, 'never-there'), null);
+    await loseStoredObject(harness, hash, 'cube-1');
+    await assert.rejects(store.readEntityAt(hash, 'cube-1'), /could not be read/);
+    await assert.rejects(store.readEntityAt('f'.repeat(64), 'cube-1'), /could not be read/);
+});
+
+test('copying a version that cannot be read does not copy the layer as it is now', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 9;
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+    await loseStoredObject(harness, first.hash, 'cube-1');
+
+    const layers = harness.manager.layerInfo.size;
+    assert.equal(await harness.manager.forkLayer(LAYER, { commit: first.hash }), null);
+    assert.equal(harness.manager.layerInfo.size, layers);
+});
+
 test('only the active layer owner may apply commit objects', async () => {
     const harness = createHarness({ currentUserKey: VISITOR_KEY });
     await harness.manager.layerHistory.load();
@@ -1837,6 +1906,84 @@ test('a clean merge combines both sides and records a commit with two parents', 
     assert.deepEqual(merge.parents, [ours.hash, theirs.hash]);
     assert.equal(harness.manager.getLayerHistory(LAYER).branches.main, result.commit,
         'the merge lands on the branch that was checked out');
+});
+
+// Two branches that differ in the layer's name and space.
+async function renamedOnABranch(harness) {
+    const { manager } = harness;
+    await manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const base = await manager.commitLayer(LAYER, { message: 'base' });
+    await manager.createLayerBranch(LAYER, 'side');
+    await manager.checkoutLayerHistory(LAYER, 'side');
+    manager.renameLayer(LAYER, 'Gallery');
+    manager.layerInfo.get(LAYER).spaceId = 'showroom';
+    manager.layers.set(LAYER, 'showroom');
+    const theirs = await manager.commitLayer(LAYER, { message: 'renamed' });
+    return { base, theirs };
+}
+
+test('switching branches brings each one its own layer name and space', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await renamedOnABranch(harness);
+
+    assert.equal((await manager.checkoutLayerHistory(LAYER, 'main')).ok, true);
+    assert.equal(manager.getLayerInfo(LAYER).name, 'Workshop');
+    assert.equal(manager.layers.get(LAYER), 'home');
+    assert.equal(await manager.hasUncommittedLayerChanges(LAYER), false,
+        'the layer is exactly the version it was moved to');
+    // Not forced: there is nothing unrecorded to protect.
+    assert.equal((await manager.checkoutLayerHistory(LAYER, 'side')).ok, true);
+    assert.equal(manager.getLayerInfo(LAYER).name, 'Gallery');
+});
+
+test('a merge applies the layer name and space it accepted', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    const { theirs } = await renamedOnABranch(harness);
+    await manager.checkoutLayerHistory(LAYER, 'main');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    await manager.commitLayer(LAYER, { message: 'ours' });
+
+    harness.events.length = 0;
+    const result = await manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(result.ok, true);
+    assert.equal(manager.getLayerInfo(LAYER).name, 'Gallery');
+    assert.equal(manager.getLayerInfo(LAYER).spaceId, 'showroom');
+    assert.equal(manager.layers.get(LAYER), 'showroom');
+    assert.equal(manager.getLayerInfo(LAYER).owner, OWNER_KEY);
+    assert.deepEqual(
+        harness.events.filter(({ event }) => event === 'layer:renamed').map(({ payload }) => payload),
+        [{ layerId: LAYER, name: 'Gallery' }]
+    );
+    assert.equal(harness.documents.get('space_state.json').layers[LAYER].layerInfo.name, 'Gallery',
+        'the name is saved together with the world');
+
+    assert.equal(await manager.hasUncommittedLayerChanges(LAYER), false);
+    const next = await manager.commitLayer(LAYER, { message: 'nothing new' });
+    assert.equal(next.committed, false, 'the next version does not undo the accepted name');
+});
+
+test('a merge that cannot be applied leaves the layer name and space alone', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    const { theirs } = await renamedOnABranch(harness);
+    await manager.checkoutLayerHistory(LAYER, 'main');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    await manager.commitLayer(LAYER, { message: 'ours' });
+
+    const replace = manager._replaceLayerEntities.bind(manager);
+    manager._replaceLayerEntities = async (snapshot, layerId, reason) => {
+        if (!reason.endsWith('-rollback')) throw new Error('no room');
+        return await replace(snapshot, layerId, reason);
+    };
+    harness.events.length = 0;
+    const result = await manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(result.reason, 'restore-failed');
+    assert.equal(manager.getLayerInfo(LAYER).name, 'Workshop');
+    assert.equal(manager.layers.get(LAYER), 'home');
+    assert.ok(!harness.events.some(({ event }) => event === 'layer:renamed'));
 });
 
 test('a merge replaces the world through the signed authoritative path', async () => {
@@ -2368,6 +2515,22 @@ test('a commit whose tree object is missing reads as unavailable, not unchanged'
     assert.ok(changes, 'the commit still gets a summary line');
     assert.equal(changes.textContent, 'Changes unavailable',
         'a summary that could not be read must not claim the commit changed nothing');
+});
+
+test('a version that lost an object says so instead of saying it matches', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Pedestal' }));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    harness.entities.get('cube-1').position.x = 5;
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+    await loseStoredObject(harness, first.hash, 'cube-1');
+
+    const { body } = await openHistoryWindowBody(t, harness);
+    body.querySelectorAll('.glh-commit')[1].querySelector('.glh-btn').click();
+    await waitForHistoryDOM(() => body.querySelector('.glh-warning'));
+    assert.ok(body.allText.includes('1 object in this version could not be read.'));
+    assert.ok(!body.allText.includes('already matches'));
 });
 
 test('every open history window reads its own history, not only the newest one', async (t) => {

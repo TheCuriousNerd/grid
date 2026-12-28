@@ -103,10 +103,13 @@ version:
 |---|---|---|
 | `full` | Everything is understood | Everything |
 | `view` | Some components are newer than the installed ones | Compare, open as a new layer (newer parts are kept as they are), bring back objects that have none. Not replacing the world |
+| `view` with `unreadable` | The stored bytes of the listed objects are absent or damaged | Compare and bring back the other objects. Not replacing the world or opening as a new layer |
 | `timeline` | The version's layout is newer | Listing: message, author, time |
 | `missing` | Bytes are absent or damaged | Nothing |
 
-An unreadable version is never presented as an empty world. An index written by
+An unreadable version is never presented as an empty world, and an unreadable
+object is never taken for a deleted one: `readEntityAt()` returns null only when
+the version did not contain the object, and throws otherwise. An index written by
 a newer build makes the whole store view-only here: nothing is written over it,
 and blob GC is vetoed.
 
@@ -414,6 +417,10 @@ conflicts. Merging only entity hashes would quietly drop a lighting change or a
 rename. Between two different layers the name and space are left out: a copy called
 "Home (fork)" is not asking to rename the original.
 
+Merge and checkout put the resulting name and space on the live layer along with
+its objects, so the layer equals its new head. A restore keeps the current name
+and records it in the forward commit.
+
 Histories that share neither a version nor an object are `unrelated`. Merging one
 only adds its objects, so `mergeLayerCommit` refuses until it is passed
 `allowUnrelated`, and the window asks first.
@@ -532,7 +539,9 @@ would multiply an encoded image across every revision. Both are exactly what
 rollback-compatible projection: a build that predates this history still finds
 the history it knows how to read, exactly like the dual `templates`/`prefabs`
 payload. This history is the durable one, and a revision stays readable long
-after the ring has dropped it.
+after the ring has dropped it. Linked copies, variants and mounts resolve the
+revision they name from the ring, so restoring or replacing a Prefab puts the
+outgoing revision there first.
 
 Recording hooks `_changed(definition, message)`, which runs once per mutation
 after the definition reaches its final state, so the ring and the commit log

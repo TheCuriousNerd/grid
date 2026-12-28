@@ -2172,6 +2172,30 @@ export class SpaceManager {
         }
     }
 
+    // Moving head to a version makes the layer that version, its name and space
+    // included. Left behind, they would read as unrecorded work at once, and the
+    // next commit would undo them. The world and its name are saved together.
+    async _applyHistoryVersion(snapshot, layerInfo, layerId, reason) {
+        const info = this.layerInfo.get(layerId);
+        const before = { name: info?.name, spaceId: info?.spaceId, loaded: this.layers.get(layerId) };
+        if (info && layerInfo) {
+            // Imported versions are other people's data.
+            const { name, spaceId } = layerInfo;
+            if (typeof name === 'string' && name.trim()) info.name = name.slice(0, 160);
+            info.spaceId = typeof spaceId === 'string' ? spaceId : null;
+            this.layers.set(layerId, info.spaceId);
+        }
+        const applied = await this._applyAuthoritativeSnapshot(snapshot, layerId, reason);
+        if (info && !applied) {
+            info.name = before.name;
+            info.spaceId = before.spaceId;
+            this.layers.set(layerId, before.loaded);
+        } else if (info && info.name !== before.name) {
+            this.grid.modules.emit('layer:renamed', { layerId, name: info.name });
+        }
+        return applied;
+    }
+
     // --- Layer history ----------------------------------------------------
     // History is owner-authoritative and identity scoped: only the owner of a
     // personal layer records or applies commits. Visited and network layers are
@@ -2259,7 +2283,7 @@ export class SpaceManager {
             && !entityIds.some((id) => access.objects.includes(id))) return true;
         console.warn(
             `[Spaces] Version '${commitHash}' cannot replace this world (${access.level}): `
-            + (access.missing.join(', ') || 'missing or unreadable')
+            + ([...access.missing, ...(access.unreadable || [])].join(', ') || 'missing or unreadable')
         );
         return false;
     }
@@ -2567,7 +2591,9 @@ export class SpaceManager {
         if (!snapshot) return { ok: false, reason: 'malformed-commit' };
 
         if (force) await this._recordCheckpointBeforeReplace(layerId);
-        if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, 'layer-history-checkout')) {
+        if (!await this._applyHistoryVersion(
+            snapshot, materialized.layerInfo, layerId, 'layer-history-checkout'
+        )) {
             return { ok: false, reason: 'restore-failed' };
         }
         await this.layerHistory.setHead(layerId, { commit: commitHash, branch: branchName });
@@ -2774,6 +2800,8 @@ export class SpaceManager {
                     upstream: { ...upstream, commit: target }
                 };
             }
+            // The layer as it is now is not the version that was asked for.
+            if (commit) return null;
         }
 
         const current = this._snapshotLayer(sourceLayerId);
@@ -3095,7 +3123,9 @@ export class SpaceManager {
 
         const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
         if (!normalized) return { ok: false, reason: 'malformed-merge' };
-        if (!await this._applyAuthoritativeSnapshot(normalized, layerId, 'layer-history-merge')) {
+        if (!await this._applyHistoryVersion(
+            normalized, merged.layerInfo, layerId, 'layer-history-merge'
+        )) {
             return { ok: false, reason: 'restore-failed' };
         }
 

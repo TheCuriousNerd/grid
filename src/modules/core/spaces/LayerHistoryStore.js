@@ -71,6 +71,10 @@ function unstoredObjects(pendingWrites) {
 
 // Deep exact-id substitution, the same rule the world-snapshot remap uses:
 // entity ids appear as values, and as keys in id-keyed maps.
+function isStoredEntity(object, id) {
+    return object?.id === id && typeof object.type === 'string';
+}
+
 function remapObjectIds(value, idMap) {
     if (typeof value === 'string') return idMap.get(value) || value;
     if (Array.isArray(value)) return value.map((entry) => remapObjectIds(entry, idMap));
@@ -472,16 +476,28 @@ export class LayerHistoryStore {
         const stored = await Promise.all(
             Object.entries(tree.entities).map(async ([id, hash]) => [id, await this.readObject(hash)])
         );
+        const unreadable = [];
         for (const [id, object] of stored) {
+            if (!isStoredEntity(object, id)) {
+                unreadable.push(id);
+                continue;
+            }
             // Prefab records nest their nodes; world objects carry components
             // directly.
-            const found = [object?.data, ...(object?.data?.nodes || [])]
+            const found = [object.data, ...(object.data?.nodes || [])]
                 .flatMap((node) => newer(node?.data?.components ?? node?.components));
             if (found.length) objects.push(id);
             for (const record of found) names.add(record.type);
         }
-        return names.size
-            ? { level: 'view', missing: [...names].sort(), objects }
+        // `objects` are the ones that must not go into a live world as they are;
+        // `unreadable` are those of them whose stored bytes are lost or damaged.
+        return names.size || unreadable.length
+            ? {
+                level: 'view',
+                missing: [...names].sort(),
+                objects: [...objects, ...unreadable],
+                ...(unreadable.length ? { unreadable } : {})
+            }
             : { level: 'full', missing: [], objects: [] };
     }
 
@@ -876,13 +892,20 @@ export class LayerHistoryStore {
         return compareTrees(parentTree, tree);
     }
 
-    // The stored form of one object at one commit, or null when that commit
-    // did not contain it.
+    // The stored form of one object at one commit, or null when that commit did
+    // not contain it. Callers delete on null, so anything that merely could not
+    // be read has to throw instead.
     async readEntityAt(commitHash, entityId) {
         const commit = await this.readCommit(commitHash);
         const tree = commit ? await this.readTree(commit.tree) : null;
-        const hash = tree?.entities?.[entityId];
-        return hash ? await this.readObject(hash) : null;
+        if (!tree) throw new Error(`Version ${commitHash} could not be read`);
+        const hash = tree.entities?.[entityId];
+        if (!hash) return null;
+        const object = await this.readObject(hash);
+        if (!isStoredEntity(object, entityId)) {
+            throw new Error(`Object '${entityId}' in version ${commitHash} could not be read`);
+        }
+        return object;
     }
 
     /**
@@ -991,7 +1014,7 @@ export class LayerHistoryStore {
         const entities = [];
         for (const id of Object.keys(tree.entities || {}).sort()) {
             const object = await this.readObject(tree.entities[id]);
-            if (!object || object.id !== id || typeof object.type !== 'string') return null;
+            if (!isStoredEntity(object, id)) return null;
             entities.push({ id: object.id, type: object.type, data: object.data ?? {} });
         }
 

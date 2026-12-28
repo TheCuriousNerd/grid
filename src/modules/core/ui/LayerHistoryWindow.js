@@ -70,6 +70,12 @@ export function formatCommitTime(value, now = Date.now()) {
     return new Date(value).toLocaleDateString();
 }
 
+function unreadableObjects({ unreadable }) {
+    return unreadable.length === 1
+        ? '1 object in this version could not be read.'
+        : `${unreadable.length} objects in this version could not be read.`;
+}
+
 // "3 added, 1 changed" — the counts a tree comparison already produced, with
 // the zeroes left out so an ordinary commit reads at a glance.
 export function summarizeChanges(changes) {
@@ -1024,9 +1030,11 @@ export class LayerHistoryWindow {
         if (access?.level === 'view') {
             const warning = document.createElement('div');
             warning.className = 'glh-diff-caption glh-warning';
-            warning.textContent = `Made with newer versions of: ${access.missing.join(', ')}. `
-                + 'Those parts may not show or run here. You can open this as a new layer, where they are '
-                + 'kept as they are, but it cannot replace this one.';
+            warning.textContent = access.unreadable
+                ? `${unreadableObjects(access)} This version cannot replace the layer.`
+                : `Made with newer versions of: ${access.missing.join(', ')}. `
+                    + 'Those parts may not show or run here. You can open this as a new layer, where they are '
+                    + 'kept as they are, but it cannot replace this one.';
             target.appendChild(warning);
         }
 
@@ -1040,7 +1048,9 @@ export class LayerHistoryWindow {
         if (!diff.objects.length && !diff.spaceComponents.length && !diff.layerInfo.length) {
             const empty = document.createElement('div');
             empty.className = 'glh-empty';
-            empty.textContent = live ? 'The layer already matches this commit.' : 'No object changes.';
+            empty.textContent = access?.unreadable
+                ? 'Nothing else differs.'
+                : (live ? 'The layer already matches this commit.' : 'No object changes.');
             target.appendChild(empty);
             return;
         }
@@ -1256,7 +1266,7 @@ export class LayerHistoryWindow {
             try {
                 const access = await this.spaces?.api?.inspectLayerCommitAccess?.(commit.hash);
                 if (access && access.level !== 'full') {
-                    this._notify(access.level === 'view'
+                    this._notify(access.unreadable ? unreadableObjects(access) : access.level === 'view'
                         ? `This version uses newer parts (${access.missing.join(', ')}). Open it as a new layer instead.`
                         : 'This version cannot be opened here.');
                     return;

@@ -2,6 +2,7 @@ import { isZipFile } from '../spaces/HistoryGit.js';
 import { PACKAGE_MAX_BYTES } from '../spaces/LayerHistoryPackage.js';
 import { LayerHistoryStore } from '../spaces/LayerHistoryStore.js';
 import { normalizeAnyPrefab } from './ObjectTemplateManager.js';
+import { recordPrefabRevision } from './PrefabLinks.js';
 import {
     PREFAB_HISTORY_FILE_PREFIX,
     diffPrefabDefinitions,
@@ -411,14 +412,22 @@ export class PrefabHistoryManager {
         const index = this.templates.templates.indexOf(definition);
         if (index < 0) return false;
 
+        // Linked copies, variants and mounts still name the outgoing revision,
+        // and resolve it from the ring.
+        const outgoing = { ...definition };
+        recordPrefabRevision(outgoing);
+        // A lone object's first version predates the graph its linked copies need.
+        const content = definition.version === 2
+            ? this.templates._promoteLegacyDefinition(next)
+            : next;
         const replacement = normalizeAnyPrefab({
-            ...next,
+            ...content,
             id: definition.id,
             authorPublicKey: definition.authorPublicKey,
-            revision: (definition.revision || 1) + 1,
-            revisionHistory: definition.revisionHistory || [],
+            revision: outgoing.revision,
+            revisionHistory: outgoing.revisionHistory,
             createdAt: definition.createdAt,
-            updatedAt: Date.now(),
+            updatedAt: outgoing.updatedAt,
             ...(definition.thumbnail ? { thumbnail: definition.thumbnail } : {})
         });
         if (!replacement) return false;

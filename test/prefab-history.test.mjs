@@ -374,6 +374,86 @@ test('reverting a Prefab restores an older definition and moves its history forw
         assert.ok(commits[0].message.startsWith('Reverted to '));
     });
 
+// Enough of a world for linked copies to be placed and updated in.
+function installWorld(harness) {
+    const live = new Map();
+    const place = (type, data) => {
+        const entity = { id: data.id, type, data: structuredClone(data) };
+        for (const field of ['position', 'rotation', 'scale']) entity[field] = { ...data[field] };
+        live.set(entity.id, entity);
+        return entity;
+    };
+    harness.modules.set('core.entities', {
+        api: {
+            getTypes: () => ['core:cube'],
+            get: (id) => live.get(id) || null,
+            getAll: () => [...live.values()],
+            spawn: async (type, data) => (live.has(data.id) ? null : place(type, data)),
+            remove: (id) => live.delete(id)
+        }
+    });
+    harness.modules.set('core.components', {
+        api: {
+            cloneComponents: (components) => cloneComponentInstances(components),
+            listDefinitions: () => [],
+            attachObject() {},
+            reconcileObject() {}
+        }
+    });
+    harness.modules.set('core.spaces', {
+        api: { getActiveEntityIds: () => new Set(live.keys()), getActiveLayer: () => 0 }
+    });
+    harness.modules.set('core.ui', {
+        api: {
+            spawnEntityGraphFromData: async (records) => records.map(({ type, data }) => place(type, data)),
+            registerUndo() {},
+            showNotification() {}
+        }
+    });
+    return live;
+}
+
+test('linked copies follow a Prefab to a restored version', async () => {
+    const { harness, manager, history } = await createManager();
+    const live = installWorld(harness);
+    const created = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, created.id, 'Second');
+    const second = (await history.listCommits(created.id))[0];
+    await manager.reviseDefinition(created.id, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Third' }
+    ]);
+    const { id } = await manager.instantiateLinked(created.id, { x: 1, y: 0, z: 0 });
+    live.get(id).data.color = 'blue';
+
+    const outgoing = manager.get(created.id).revision;
+    assert.equal(await history.revert(created.id, second.hash), true);
+
+    const definition = manager.get(created.id);
+    assert.equal(definition.revision, outgoing + 1);
+    assert.equal(definition.revisionHistory.at(-1).revision, outgoing);
+    assert.equal(definition.revisionHistory.at(-1).snapshot.nodes[0].data.name, 'Third');
+    assert.ok(!harness.emitted.some(({ name }) => name === 'prefab:reconcile-error'));
+    assert.equal(live.get(id).data.name, 'Second');
+    assert.equal(live.get(id).data.color, 'blue', 'a change made only to this copy stays');
+    assert.equal(manager.inspectInstance(id).instanceRevision, definition.revision);
+});
+
+test('restoring the first version, saved before a Prefab had linked copies, updates them', async () => {
+    const { harness, manager, history } = await createManager();
+    const live = installWorld(harness);
+    const created = await manager.createFromEntity(sourceEntity());
+    const first = (await history.listCommits(created.id))[0];
+    assert.equal((await history.definitionAt(first.hash)).version, 1);
+    await promoteToGraph(manager, created.id, 'Second');
+    const { id } = await manager.instantiateLinked(created.id, { x: 1, y: 0, z: 0 });
+
+    assert.equal(await history.revert(created.id, first.hash), true);
+    assert.equal(manager.get(created.id).version, 2);
+    assert.equal(manager.get(created.id).authorPublicKey, OWNER_KEY);
+    assert.ok(!harness.emitted.some(({ name }) => name === 'prefab:reconcile-error'));
+    assert.equal(live.get(id).data.name, 'Lamp');
+});
+
 test('a Prefab revision stays readable past the twenty-snapshot ring', async () => {
     const { manager, history } = await createManager();
     const created = await manager.createFromEntity(sourceEntity());
