@@ -474,6 +474,14 @@ ctx.use(grid.modules.get('core.ui').api.registerPointerTool({
 }, { owner: grid.moduleId }));
 ```
 
+For a drawer button that leaves both mouse assignments unchanged, use
+`ui.registerToolbarAction({ id, label, icon, onActivate({ anchor }) { ... } }, { owner: grid.moduleId })`.
+Pass its disposer to `ctx.use`. Actions share tool IDs and custom drawer ordering.
+With `dropdown: true`, click, right-click and ArrowDown invoke the same action.
+The module owns the popup and its cleanup. Use `ui.openWidgetSettings(id)` to
+open Settings → UI → Buttons and focus a circular widget's visibility toggle.
+Check for these methods when supporting earlier clients.
+
 The tool appears in both mouse assignment rows in Pointer Tools. Grid groups
 canvas tools by their owning module in the Flatland and spatial toolbar
 drawer menus. Click the drawer button to cycle, or right-click to choose.
