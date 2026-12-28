@@ -116,8 +116,11 @@ export default {
         await this.templateManager.reconcileOutdatedInstances();
     },
 
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
         this.window?.destroy?.();
+        this.window = null;
+        // Everything below runs in one go, after the last Prefab write.
+        await this.prefabHistory?.close();
         this.manager?.destroy?.();
         this.templateManager?.destroy?.();
         // The preview renderer owns a GL context that outlives this module
@@ -137,11 +140,10 @@ export default {
                 // Older module definitions only know this state key. Keeping
                 // it also makes a failed reload safe to roll back.
                 templates: rollbackTemplates,
-                // Live refs, not a re-read: a reload must not race a commit.
+                // Live refs, not a re-read. Nothing writes to them any more.
                 ...(this.prefabHistory?.captureState?.() || {})
             }
             : null;
-        this.window = null;
         this.manager = null;
         this.templateManager = null;
         this.prefabHistory = null;

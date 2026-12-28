@@ -120,8 +120,8 @@ export class LayerHistoryStore {
         // A read that failed is not the same as "no history": GC must veto
         // rather than treat every history object as an orphan.
         this.unreadable = false;
-        // Unknown features the stored index needs. It was written by a newer
-        // build: read what can be read, and never write over it.
+        // Unknown features the stored index or a segment needs. A newer build
+        // wrote it: read what can be read, and never write over it.
         this.newerFormat = [];
         this.index = new LayerHistoryIndex(() => this._storage(), () => this.filename());
         this._retain = new Set();
@@ -134,6 +134,7 @@ export class LayerHistoryStore {
         // object is stored, so "no entry" only means "no history" while the
         // queue is idle.
         this._writesInFlight = 0;
+        this._closed = false;
         this._objectCache = new Map();
         this._storedObjects = new Set();
     }
@@ -166,8 +167,15 @@ export class LayerHistoryStore {
         return Number.isSafeInteger(layerId) && layerId >= 0 ? layerId : null;
     }
 
-    // Live state carried across a core.spaces hot reload: re-reading the
-    // document would be correct but would also race a commit in flight.
+    // Before a reload: let writes under way finish, then refuse any more. The
+    // replacement copies the refs, so what is written here afterwards would be
+    // missing there, and lost at its next write.
+    async close() {
+        while (this._writesInFlight) await this._writeQueue;
+        this._closed = true;
+    }
+
+    // Live state carried across a hot reload, so nothing has to be read again.
     captureState() {
         return {
             refs: this.refs,
@@ -216,13 +224,14 @@ export class LayerHistoryStore {
             if (stored && stored.format !== HISTORY_INDEX_FORMAT) {
                 throw new Error('The history index is not in a format this build knows');
             }
-            const { retain, signatures } = await this.index.load(stored);
+            const { retain, signatures, newer } = await this.index.load(stored);
             this.refs = this._normalizeRefs(stored);
             this.refs.extra = unknownFields(stored, INDEX_FIELDS);
             this.newerFormat = stored
                 ? [
                     ...(stored.version === HISTORY_INDEX_VERSION ? [] : [`index ${stored.version}`]),
-                    ...missingHistoryFeatures({ needs: stored.needs })
+                    ...missingHistoryFeatures({ needs: stored.needs }),
+                    ...newer
                 ]
                 : [];
             this._retain = retain;
@@ -729,6 +738,7 @@ export class LayerHistoryStore {
     // Writing would replace what could not be read, or could not be fully
     // understood, with less than was there.
     _assertWritable() {
+        if (this._closed) throw new Error('This history was reloaded, so it is no longer changed from here');
         if (this.unreadable) {
             throw new Error('Layer history could not be read; refusing to overwrite it');
         }
@@ -800,6 +810,19 @@ export class LayerHistoryStore {
             hash = Array.isArray(commit.parents) ? commit.parents[0] : null;
         }
         return commits;
+    }
+
+    // The newest version in the same line that recorded this revision, however
+    // far back. A list is cut to what is shown; a lookup must not be.
+    async findRevision(layerId, revision) {
+        const seen = new Set();
+        for (let hash = this.getLayerRefs(layerId)?.head; hash && !seen.has(hash);) {
+            seen.add(hash);
+            const commit = await this.readCommit(hash);
+            if (!commit || commit.worldRevision === revision) return commit;
+            [hash] = commit.parents || [];
+        }
+        return null;
     }
 
     // `needs` names what this build is missing, from the parts already at hand.
@@ -1098,10 +1121,11 @@ export class LayerHistoryStore {
 
     // Ancestors of a commit with their distance from it, so a merge base can
     // be chosen deterministically rather than by whichever parent came first.
-    async _ancestorDistances(commitHash, { limit = 2000 } = {}) {
+    // There is no limit: stopping early would call two related histories unrelated.
+    async _ancestorDistances(commitHash) {
         const distances = new Map();
         const queue = [[commitHash, 0]];
-        while (queue.length > 0 && distances.size < limit) {
+        while (queue.length > 0) {
             const [hash, distance] = queue.shift();
             if (!isHistoryHash(hash)) continue;
             const known = distances.get(hash);

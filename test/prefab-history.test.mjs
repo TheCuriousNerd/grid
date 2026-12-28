@@ -14,6 +14,7 @@ import {
     prefabHistoryRecord
 } from '../src/modules/core/inventory/PrefabHistory.js';
 import { TrashManager } from '../src/modules/core/storage/TrashManager.js';
+import inventoryModule from '../src/modules/core/inventory/index.js';
 import { PrefabHistoryManager } from '../src/modules/core/inventory/PrefabHistoryManager.js';
 
 const OWNER_KEY = 'owner-key-1234567890';
@@ -625,6 +626,99 @@ test('Prefab history survives a core.inventory hot reload without re-reading sto
         assert.equal(replacement.getRefs(created.id).head, head);
         assert.equal(replacement.unreadable, false);
     });
+
+// core.inventory's own unload, so the order it does things in is what is tested.
+function reloadInventory(harness, manager, history, options = { reloading: true }) {
+    return inventoryModule.onUnload.call({
+        window: null,
+        manager: { items: [], prefs: {}, _saving: Promise.resolve(), destroy() {} },
+        templateManager: manager,
+        prefabHistory: history
+    }, harness.grid, options);
+}
+
+test('a Prefab save still being written when core.inventory reloads keeps its version', async () => {
+    const harness = createHarness();
+    const { manager, history } = await createManager(harness);
+    const created = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, created.id);
+    const storage = harness.modules.get('core.storage').api;
+    const { saveBlob, saveFile } = storage;
+    const slow = (work) => async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return await work(...args);
+    };
+    storage.saveBlob = slow(saveBlob);
+    storage.saveFile = slow(saveFile);
+
+    const rename = (value) => [{ nodeId: 'node-1', path: ['data', 'name'], value }];
+    const first = manager.reviseDefinition(created.id, rename('In flight'));
+    const second = manager.reviseDefinition(created.id, rename('Queued'));
+    const state = await reloadInventory(harness, manager, history);
+    const next = new PrefabManager(harness.grid);
+    await next.init(state);
+    const nextHistory = new PrefabHistoryManager(harness.grid, next);
+    await nextHistory.init(state);
+    next.history = nextHistory;
+    await Promise.all([first, second]);
+    const names = async () => Promise.all((await nextHistory.listCommits(created.id)).slice(0, 3)
+        .map(async ({ hash }) => (await nextHistory.definitionAt(hash)).nodes[0].data.name));
+    assert.deepEqual((await names()).slice(0, 2), ['Queued', 'In flight']);
+    await next.reviseDefinition(created.id, rename('After'));
+    assert.deepEqual(await names(), ['After', 'Queued', 'In flight']);
+
+    // What the old module still holds can no longer write over the new one.
+    const saved = structuredClone([...harness.documents]);
+    await assert.rejects(manager.reviseDefinition(created.id, rename('Late')), /reloaded/);
+    await assert.rejects(history.store.dropLayer(created.id), /reloaded/);
+    assert.deepEqual([...harness.documents], saved);
+});
+
+test('someone else\'s read-only Prefab cannot be restored or merged over', async () => {
+    const publisher = await createManager();
+    const created = await publisher.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(publisher.manager, created.id, 'Theirs');
+    const variant = await publisher.manager.createVariant(created.id, 'Their variant');
+    await publisher.manager.reviseDefinition(created.id, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Newer' }
+    ]);
+
+    const { manager, history } = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
+    const adopted = {};
+    for (const { id } of [created, variant]) {
+        const { bytes } = await publisher.history.exportRepository(id);
+        const imported = await history.importFile(new Blob([bytes]));
+        adopted[id] = await history.adoptImported(imported.head);
+        assert.equal(adopted[id].editable, false);
+    }
+    const before = structuredClone(manager.templates);
+    const commits = await history.listCommits(created.id);
+    await assert.rejects(history.revert(created.id, commits.at(-1).hash), /owner/);
+    await assert.rejects(history.mergeFromBase(variant.id), /owner/);
+    assert.deepEqual(manager.templates, before);
+    assert.equal(history.getRefs(created.id).head, commits[0].hash);
+});
+
+test('a Prefab revision is found however many versions came after it', async () => {
+    const { manager, history } = await createManager();
+    const base = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, base.id);
+    const { revision } = manager.get(base.id);
+    const variant = await manager.createVariant(base.id, 'Old variant');
+    const definition = structuredClone(manager.get(base.id));
+    for (let step = 1; step <= 520; step++) {
+        definition.revision = revision + step;
+        definition.nodes[0].data.name = `Name ${step}`;
+        await history.record(definition, 'step');
+    }
+    Object.assign(manager.get(base.id), definition, { revisionHistory: [] });
+
+    const diff = await history.diffRevisions(base.id, revision);
+    assert.equal(diff.from.revision, revision);
+    assert.equal(diff.to.revision, revision + 520);
+    assert.equal((await history.mergeFromBase(variant.id)).ok, true);
+    assert.equal(await history.diffRevisions(base.id, 99999), null);
+});
 
 test('an editable copy gets its own root, not the publisher\'s commit as its head', async () => {
     const author = await createManager();

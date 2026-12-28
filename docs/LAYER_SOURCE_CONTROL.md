@@ -165,7 +165,9 @@ Segments exist so that recording a version does not rewrite the whole list. New
 entries go to the last one until it holds 256; eight of one size merge into one
 of the next. Segments are written before the index that names them, and a
 replaced one is blanked afterwards, so a crash can only list too much. Dropping
-history recomputes the closure into one new segment.
+history recomputes the closure into one new segment. Because they are rebuilt, a
+segment with another `version`, an unknown name in `needs`, or any other unknown
+field makes the whole history view-only, as a newer index does.
 
 Deleting a layer or Prefab moves its history to Trash with it. The Trash payload
 holds `{ entry, retain, signatures }`: the refs, every object they reach, and the
@@ -493,7 +495,8 @@ and backup and import controls. Older commits load in pages of 40, up to
 Restore, selective apply, branch checkout and merge use Grid's managed
 confirmation dialog and recheck the layer state after approval. Merge conflicts
 have inline choices instead of browser prompts. Closing the window or unloading
-UI cancels pending confirmations; history ref writes drain before spaces reload.
+UI cancels pending confirmations; history writes finish before `core.spaces` or `core.inventory` reloads, and the
+old instance then refuses any more.
 
 The layer id lives in the window's serializable params, so a copy placed in 3D
 and a reload both come back pointing at the same layer. Closing a window cancels its pending review state; unloading UI also releases
@@ -535,6 +538,9 @@ still means what it meant: its node gone from the base is a conflict, and so is
 the base changing that exact path, because keeping the override would silently
 discard the base's new value — the very thing "update from base" was pressed
 for. Resolving `theirs` drops the override; `ours` keeps it.
+
+Restoring or merging a Prefab changes its definition, so like any other edit it is
+refused for someone else's read-only one. Make an editable copy first.
 
 **Linked-instance reconcile reads as a pull.** `diffPrefabInstancePull` answers
 what reconciling would bring an instance pinned at an older revision, resolved

@@ -1,6 +1,6 @@
 import { isZipFile } from '../spaces/HistoryGit.js';
 import { LayerHistoryStore } from '../spaces/LayerHistoryStore.js';
-import { normalizeAnyPrefab } from './ObjectTemplateManager.js';
+import { normalizeAnyPrefab, trackOperations } from './ObjectTemplateManager.js';
 import { recordPrefabRevision } from './PrefabLinks.js';
 import {
     PREFAB_HISTORY_FILE_PREFIX,
@@ -31,6 +31,16 @@ export class PrefabHistoryManager {
             filePrefix: PREFAB_HISTORY_FILE_PREFIX,
             keyKind: 'id'
         });
+        trackOperations(templateManager, this, [
+            'revert', 'mergeFromBase', 'importFile', 'adoptImported', 'discardIncoming'
+        ]);
+    }
+
+    // Everything that changes a Prefab or its history has finished after this,
+    // and nothing can start: a replacement can take over the live state.
+    async close() {
+        await this.templates?.close();
+        await this.store.close();
     }
 
     async init(previousState = null) {
@@ -146,11 +156,11 @@ export class PrefabHistoryManager {
      * resolved through history, so the answer survives past the ring's twenty.
      */
     async diffRevisions(definitionId, fromRevision, toRevision = null) {
-        const commits = await this.listCommits(definitionId, { limit: 500 });
-        const at = (revision) => commits.find((commit) => commit.worldRevision === revision);
-        const from = at(fromRevision);
+        const from = await this.store.findRevision(definitionId, fromRevision);
         if (!from) return null;
-        const to = toRevision === null ? commits[0] : at(toRevision);
+        const to = toRevision === null
+            ? await this.readCommit(this.getRefs(definitionId).head)
+            : await this.store.findRevision(definitionId, toRevision);
         if (!to) return null;
         const before = await this.definitionAt(from.hash);
         const after = await this.definitionAt(to.hash);
@@ -211,6 +221,7 @@ export class PrefabHistoryManager {
     async mergeFromBase(definitionId, { resolutions = {} } = {}) {
         const variant = this.templates?.get?.(definitionId);
         if (!variant?.variant) return { ok: false, reason: 'not-a-variant' };
+        this.templates._assertDefinitionAuthority(variant);
         const base = this.templates?.get?.(variant.variant.baseDefinitionId);
         if (!base) return { ok: false, reason: 'missing-base' };
         if (base.revision === variant.variant.baseRevision) {
@@ -252,8 +263,7 @@ export class PrefabHistoryManager {
     // A definition at a revision, preferring durable history and falling back
     // to the ring for revisions recorded before this history existed.
     async _definitionAtRevision(definitionId, revision) {
-        const commits = await this.listCommits(definitionId, { limit: 500 });
-        const match = commits.find((commit) => commit.worldRevision === revision);
+        const match = await this.store.findRevision(definitionId, revision);
         if (match) {
             const stored = await this.definitionAt(match.hash);
             if (stored) return stored;
@@ -362,6 +372,8 @@ export class PrefabHistoryManager {
     async _replaceDefinition(definition, next, message) {
         const index = this.templates.templates.indexOf(definition);
         if (index < 0) return false;
+        // The version-1 shape names no author, so it is always this profile's.
+        if (definition.version === 2) this.templates._assertDefinitionAuthority(definition);
 
         // Linked copies, variants and mounts still name the outgoing revision,
         // and resolve it from the ring.

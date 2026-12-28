@@ -645,7 +645,7 @@ test('multi-object Prefabs capture a parent-first local graph and keep a rollbac
     assert.equal(payload.templates[0].data.components.some((component) =>
         component.type === 'parent-attachment'), false);
 
-    const reloadState = CoreInventory.onUnload.call({
+    const reloadState = await CoreInventory.onUnload.call({
         window: { destroy() {} },
         manager: { items: [], prefs: {}, destroy() {} },
         templateManager: manager
@@ -1293,7 +1293,7 @@ test('Prefab hot-reload state accepts both names and retains the rollback key', 
         manager: { items: [], prefs: {}, destroy() {} },
         templateManager: manager
     };
-    const state = CoreInventory.onUnload.call(context, null, { reloading: true });
+    const state = await CoreInventory.onUnload.call(context, null, { reloading: true });
     assert.equal(state.prefabs, prefabs);
     assert.equal(state.templates, prefabs,
         'the legacy key remains available if a reload rolls back to older code');

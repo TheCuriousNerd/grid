@@ -453,6 +453,7 @@ export class SpaceManager {
             this._persistQueue
         ]);
         await this._authoritativeBroadcastQueue.catch(() => {});
+        await this.layerHistory.close();
     }
 
     destroy() {

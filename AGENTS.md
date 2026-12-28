@@ -1045,6 +1045,13 @@ Invariants that must not be relaxed:
   object. `core.spaces` also contributes a `files:gc-keep` handler that returns
   `null` — vetoing the whole pass — when the index or a segment could not be read
   or is newer than this build.
+- Index segments are rebuilt, so unlike the index they cannot carry a field an
+  older build does not know. Any addition there makes that history view-only in
+  older builds; put optional data in the index instead.
+- A history lookup (a revision, an ancestor) walks as far as the history goes.
+  Only a list for display takes a `limit`.
+- Close a history store before a reload copies its state. What the old instance
+  wrote afterwards would be lost at the replacement's next write.
 - `core.storage.api.readFile` returns null for BOTH an absent document and a
   read that failed. Any caller that rewrites the whole document it read must use
   `readFileResult` and check `ok`; history does, because a failed read taken as

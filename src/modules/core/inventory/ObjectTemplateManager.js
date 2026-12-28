@@ -626,12 +626,51 @@ export function normalizeAnyPrefab(raw) {
     return normalizePrefabDefinition(raw) || normalizeObjectTemplate(raw);
 }
 
+// Run these methods of `target` as operations `manager.close()` waits for. An
+// operation saves the library, its history and linked copies in several steps,
+// so waiting for the write queues alone could stop between two of them.
+export function trackOperations(manager, target, names) {
+    for (const name of names) {
+        const method = target[name];
+        target[name] = (...args) => manager._track(() => method.apply(target, args));
+    }
+}
+
 export class ObjectTemplateManager {
     constructor(grid) {
         this.grid = grid;
         this.templates = [];
         this.loaded = false;
         this._saving = Promise.resolve();
+        this._operations = new Set();
+        this._closed = false;
+        trackOperations(this, this, [
+            'setSpawnDefaults', 'createFromEntity', 'createVariant', 'addNestedPrefab',
+            'removeNestedPrefab', 'reviseDefinition', 'rename', 'rebaseDependency', 'remove',
+            'restoreTrashItem', 'applyInstance'
+        ]);
+    }
+
+    async _track(work) {
+        if (this._closed) throw new Error('Prefabs were reloaded. Try again.');
+        const operation = work();
+        this._operations.add(operation);
+        try {
+            return await operation;
+        } finally {
+            this._operations.delete(operation);
+        }
+    }
+
+    // One already running may start others, so this only shuts the door once
+    // everything is quiet.
+    async close() {
+        let saving;
+        do {
+            saving = this._saving;
+            await Promise.allSettled([...this._operations, saving]);
+        } while (this._operations.size || saving !== this._saving);
+        this._closed = true;
     }
 
     // Preferred product vocabulary without duplicating or migrating the live
@@ -2500,8 +2539,8 @@ export class ObjectTemplateManager {
         };
         this.grid.modules.get('core.ui')?.api?.registerUndo?.({
             label: 'apply prefab override',
-            undo: () => restoreDefinitions(beforeById, 'Undid instance overrides'),
-            redo: () => restoreDefinitions(afterById, 'Reapplied instance overrides')
+            undo: () => this._track(() => restoreDefinitions(beforeById, 'Undid instance overrides')),
+            redo: () => this._track(() => restoreDefinitions(afterById, 'Reapplied instance overrides'))
         });
         return true;
     }

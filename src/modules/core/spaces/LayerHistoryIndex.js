@@ -1,14 +1,19 @@
-import { isHistoryHash } from './LayerHistory.js';
+import { isHistoryHash, missingHistoryFeatures } from './LayerHistory.js';
 
 export const HISTORY_INDEX_FORMAT = 'grid-history-index';
 export const HISTORY_INDEX_VERSION = 1;
 export const HISTORY_SEGMENT_FORMAT = 'grid-history-segment';
+export const HISTORY_SEGMENT_VERSION = 1;
+
+const SEGMENT_FIELDS = ['format', 'version', 'needs', 'retain', 'signatures'];
 
 const OPEN_SEGMENT_LIMIT = 256;
 const MERGE_FACTOR = 8;
 
 // Fields a newer build added that this one has no use for. They are written
-// back unchanged, because dropping them would lose that build's data.
+// back unchanged, because dropping them would lose that build's data. Not so in
+// a segment: segments are merged and rebuilt, so what a field there describes
+// would no longer match. One that is not understood makes the history view-only.
 export function unknownFields(value, known) {
     if (!value || typeof value !== 'object') return {};
     return Object.fromEntries(Object.entries(value).filter(([key]) => !known.includes(key)));
@@ -58,12 +63,18 @@ export class LayerHistoryIndex {
     // drop its entries at the next save and let GC delete what they protect.
     async load(document) {
         const slots = Array.isArray(document?.segments) ? document.segments : [];
+        const newer = [];
         const segments = await Promise.all(slots.map(async (slot) => {
             if (!Number.isSafeInteger(slot) || slot < 0) throw new Error('Malformed history index');
             const { ok, content } = await this._storage().readFileResult(this.segmentFilename(slot));
             if (!ok || content?.format !== HISTORY_SEGMENT_FORMAT) {
                 throw new Error(`History index segment ${slot} could not be read`);
             }
+            newer.push(
+                ...(content.version === HISTORY_SEGMENT_VERSION ? [] : [String(content.version)]),
+                ...missingHistoryFeatures({ needs: content.needs }),
+                ...Object.keys(unknownFields(content, SEGMENT_FIELDS))
+            );
             return {
                 slot,
                 retain: (Array.isArray(content.retain) ? content.retain : [])
@@ -78,7 +89,8 @@ export class LayerHistoryIndex {
         this._segments = segments;
         return {
             retain: new Set(segments.flatMap((segment) => segment.retain)),
-            signatures: new Map(segments.flatMap((segment) => segment.signatures))
+            signatures: new Map(segments.flatMap((segment) => segment.signatures)),
+            newer: [...new Set(newer)].map((name) => `segment ${name}`.slice(0, 80))
         };
     }
 
@@ -181,7 +193,7 @@ export class LayerHistoryIndex {
     _segmentDocument({ retain = [], signatures = [] }) {
         return {
             format: HISTORY_SEGMENT_FORMAT,
-            version: HISTORY_INDEX_VERSION,
+            version: HISTORY_SEGMENT_VERSION,
             retain: retain.map((hash) => ({ hash })),
             signatures: Object.fromEntries(signatures)
         };

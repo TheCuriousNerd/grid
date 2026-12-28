@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 
 import {
+    treeObject,
+    commitObject,
+    encodeHistoryObject,
     SPACE_COMPONENTS_ATTRIBUTION_ID,
     canonicalize,
     collectAssetHashes,
@@ -989,6 +992,59 @@ test('a layer with damaged or newer history can still be deleted and restored', 
     await second.trash.restore(second.trash.list()[0].id);
     assert.ok(newer.manager.layerInfo.has(3));
     assert.deepEqual(newer.historyDocument(), stored, 'newer history is never rewritten');
+});
+
+test('one index segment from a newer Grid makes the whole history view-only', async () => {
+    const changes = {
+        'segment 2': { version: 2 },
+        'segment packed-lists': { needs: ['packed-lists'] },
+        'segment notes': { notes: { kept: true } }
+    };
+    for (const [reason, change] of Object.entries(changes)) {
+        const harness = createHarness();
+        const store = harness.manager.layerHistory;
+        await store.load();
+        harness.addEntity(makeEntity('cube-1'));
+        const { hash } = await harness.manager.commitLayer(LAYER, { message: 'one' });
+        const [slot] = harness.historyDocument().segments;
+        const filename = store.index.segmentFilename(slot);
+        harness.documents.set(filename, { ...harness.documents.get(filename), ...change });
+        const stored = clone(harness.documents.get(filename));
+
+        await store.load();
+        assert.deepEqual(store.newerFormat, [reason]);
+        assert.equal(store.unreadable, false);
+        assert.equal((await harness.manager.listLayerCommits(LAYER))[0].hash, hash, 'still shown');
+        harness.entities.get('cube-1').position.x = 5;
+        await assert.rejects(harness.manager.commitLayer(LAYER, { message: 'two' }), /newer version of Grid/);
+        await assert.rejects(store.createBranch(LAYER, 'idea'), /newer version of Grid/);
+        assert.deepEqual(harness.documents.get(filename), stored);
+    }
+});
+
+test('two long histories still find the version they share', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    const put = async (value) => {
+        const { hash, text } = await encodeHistoryObject(value);
+        harness.blobs.set(hash, text);
+        return hash;
+    };
+    const tree = await put(treeObject({ entities: {} }));
+    const extend = async (parent, count, side) => {
+        let head = parent;
+        for (let n = 0; n < count; n++) {
+            head = await put(commitObject({ parents: head ? [head] : [], tree, committedAt: n, message: side }));
+        }
+        return head;
+    };
+    const shared = await extend(null, 1, 'shared');
+    const ours = await extend(shared, 2100, 'ours');
+    const theirs = await extend(shared, 3, 'theirs');
+    assert.equal(await store.isAncestor(shared, ours), true);
+    assert.equal(await store.isAncestor(theirs, ours), false);
+    assert.equal(await store.findMergeBase(ours, theirs), shared);
 });
 
 test('a new layer never takes a number that still has someone else’s history', async () => {

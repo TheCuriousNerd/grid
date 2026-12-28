@@ -163,11 +163,11 @@ test('Inventory reload carries pending import cleanup ahead of replacement saves
     const gate = deferSave(h);
     const pending = h.manager.importAssetFile(h.file);
     await gate.started;
-    const state = inventoryModule.onUnload.call({ manager: h.manager }, h.manager.grid, { reloading: true });
+    const state = await inventoryModule.onUnload.call({ manager: h.manager }, h.manager.grid, { reloading: true });
     const firstReplacement = new InventoryManager(h.manager.grid);
     await firstReplacement.init(state);
     const firstEdit = firstReplacement.addItems([{ cid: 'replacement-edit' }]);
-    const secondState = inventoryModule.onUnload.call({ manager: firstReplacement }, h.manager.grid, { reloading: true });
+    const secondState = await inventoryModule.onUnload.call({ manager: firstReplacement }, h.manager.grid, { reloading: true });
     const replacement = new InventoryManager(h.manager.grid);
     await replacement.init(secondState);
     const added = replacement.addItems([{ cid: 'second-replacement-edit' }]);
