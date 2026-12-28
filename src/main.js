@@ -5,7 +5,7 @@ import { isSafeBoot } from './core/ModuleManager.js';
 import { loadCoreImage } from './core/CoreImageLoader.js';
 import { lockGuestIsolation } from './core/guestIsolation.js';
 import { activateLocalGridStore } from './core/LocalGridStore.js';
-import { detectGridServer, resolveStandalonePreference } from './core/serverEndpoint.js';
+import { detectGridServer, pinOwnServer, resolveStandalonePreference } from './core/serverEndpoint.js';
 import { LocalProfileTransport } from './profiles/LocalProfileTransport.js';
 import { ProfileManager } from './profiles/ProfileManager.js';
 import { takeCoreReloadSession, finishCoreReloadTransition } from './core/CoreReload.js';
@@ -19,6 +19,9 @@ lockGuestIsolation();
 // The store is activated (and its blob handles warmed) before the engine
 // exists so StorageManager can adopt it synchronously in its constructor.
 async function prepareStandaloneTransport() {
+    // Before any request or preference reads the URL: a page served by a Grid
+    // on another loopback port belongs to that Grid, not the one on 312.
+    await pinOwnServer();
     const preference = resolveStandalonePreference();
     if (preference === 'server') return null;
     if (preference === 'auto' && await detectGridServer()) return null;

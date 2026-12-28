@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
     detectGridServer,
     isStandaloneRuntime,
+    pinOwnServer,
     resolveServerApiBase,
     resolveStandalonePreference,
     standaloneModeUrl
@@ -115,6 +116,72 @@ test('detectGridServer rejects static-host and unreachable answers', async () =>
                 () => reject(new DOMException('Aborted', 'AbortError')));
         })
     }), false);
+});
+
+// A page location plus a history whose replaceState moves it, as a browser does.
+function pageAt(href) {
+    const location = { ...at(href), href };
+    const history = {
+        state: { kept: true },
+        replaceState(state, _title, next) {
+            assert.deepEqual(state, { kept: true });
+            Object.assign(location, at(next), { href: next });
+        }
+    };
+    return { location, history };
+}
+
+test('pinOwnServer keeps a page on the Grid that served it', async () => {
+    const page = pageAt('http://localhost:4431/?guest=1');
+    const asked = [];
+    assert.equal(await pinOwnServer(page.location, {
+        history: page.history,
+        fetchImpl: async (url) => { asked.push(url); return jsonResponse({ mobileAccess: false }); }
+    }), true);
+    assert.deepEqual(asked, ['http://localhost:4431/api/app-settings']);
+    assert.equal(page.location.href, 'http://localhost:4431/?guest=1&serverPort=4431');
+    // Everything resolved afterwards, including by an older core image that
+    // only understands the query parameter, reaches that server.
+    assert.equal(resolveServerApiBase('/api/storage', page.location),
+        'http://localhost:4431/api/storage');
+    assert.equal(resolveStandalonePreference(page.location), 'server');
+
+    // The companion HTTPS listener is a different port and scheme.
+    const secure = pageAt('https://127.0.0.1:313/');
+    await pinOwnServer(secure.location, {
+        history: secure.history,
+        fetchImpl: async () => jsonResponse({ mobileAccess: false })
+    });
+    assert.equal(resolveServerApiBase('/api/storage', secure.location),
+        'https://127.0.0.1:313/api/storage');
+});
+
+test('pinOwnServer leaves Vite, static hosts and chosen servers alone', async () => {
+    // Vite answers the API path with the app shell.
+    const vite = pageAt('http://localhost:5173/');
+    assert.equal(await pinOwnServer(vite.location, {
+        history: vite.history,
+        fetchImpl: async () => jsonResponse('<!doctype html>', { contentType: 'text/html' })
+    }), false);
+    assert.equal(vite.location.href, 'http://localhost:5173/');
+    assert.equal(resolveServerApiBase('/api/storage', vite.location),
+        'http://localhost:312/api/storage');
+
+    for (const href of [
+        'http://localhost:312/',
+        'http://localhost:4431/?serverPort=313',
+        'http://localhost:4431/?serverHost=box',
+        'http://localhost:4431/?standalone=1',
+        'https://mac.tailnet.ts.net:8443/',
+        'file:///Users/me/grid.html'
+    ]) {
+        const page = pageAt(href);
+        assert.equal(await pinOwnServer(page.location, {
+            history: page.history,
+            fetchImpl: async () => { throw new Error(`${href} must not be probed`); }
+        }), false);
+        assert.equal(page.location.href, href);
+    }
 });
 
 test('standaloneModeUrl pins or clears the flag and keeps other coordinates', () => {

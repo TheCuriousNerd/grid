@@ -137,7 +137,8 @@ npm run test:physics    # Spatial queries, contacts, solver, Physics Lab scenari
 npm run physics:lab     # Readable Physics Lab scorecard (headless edge-case scenarios)
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Keyboard/touch/gamepad/adapters and mobile viewport
-npm run test:remote     # Remote-origin and loopback access guards
+npm run test:all        # Every test file, as pull requests run it
+npm run test:remote     # Remote-origin and loopback access guards, compressed app files
 npm run test:public-peers # Endpoint parsing/DNS, server identity, public mesh handshake
 npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
 npm run test:camera     # Camera FOV, third-person behavior, and Flatland
@@ -169,12 +170,14 @@ npm run build:linux     # Linux x64 and ARM64 AppImages in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
-There is no lint script or single catch-all test command. Run the focused script
-for the changed surface plus `npm run build` and/or `npm run smoke:test` as the
+There is no lint script. `npm run test:all` runs every test file, bundled
+modules' included; the **Tests** workflow runs it on each pull request. It finds
+files on disk, so a new test needs no registration, but a test that needs the
+mesh must be named in a script that sets `GRID_P2P_NO_UDP=true`; all others run
+with `GRID_DISABLE_P2P=true`. While working, run the focused script for the
+changed surface plus `npm run build` and/or `npm run smoke:test` as the
 verification matrix requires, then exercise affected UI in the browser or
-Electron. Some tests are not wired into a package script; inspect
-`test/*.test.mjs` and `public/modules/*/test/` for adjacent coverage. `npm run
-mvp` invokes `electron:dev`, which starts Vite but launches Electron with
+Electron. `npm run mvp` invokes `electron:dev`, which starts Vite but launches Electron with
 `npm_lifecycle_event=electron:dev`. `electron/main.js` selects Vite only for
 `npm_lifecycle_event=electron`, so `mvp` serves existing `dist/` and requires
 `npm run build` first. Use `DEV_LOCAL_DATA=true npm run electron` for repository
@@ -225,7 +228,11 @@ private paths or credentials. See `docs/CONSOLE_COMMANDS.md` for usage.
 - The static web build also has a serverless IndexedDB mode. `main.js` selects it
   before profile startup: `?standalone=1` forces local, explicit server
   coordinates force a server, a non-HTTP(S) page is local, and an ordinary web
-  page otherwise probes for Grid. `LocalGridStore` mirrors document, blob,
+  page otherwise probes for Grid. A loopback page on another port than 312 first
+  asks its own address (`pinOwnServer`) and, if a Grid answers, records
+  `serverPort` in the URL; otherwise it would use whichever Grid holds 312. The
+  URL carries it because core images bundle their own copy of
+  `serverEndpoint.js`. `LocalGridStore` mirrors document, blob,
   partial-transfer, GC, and statistics shapes; `LocalProfileTransport` omits
   machine-wide app-settings. Network and update services stand down.
   The feedback button opens GitHub Issues in a new browser tab. Server-backed
@@ -321,6 +328,7 @@ shared/core-image-contract.js      Ordered core IDs, API/schema and image identi
 shared/semver.js                   Shared module/image compatibility matching
 server/server.js                    Express storage/static API + WebSocket router
 server/core-images.js               Host verifier, install/selection, boot/rollback
+server/compressed-assets.js         Gzip for built app files and the active core image
 server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
@@ -1054,7 +1062,7 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 
 - The window's flex layout belongs in the `.grid-window` stylesheet class. Three's CSS3DRenderer writes `element.style.display`; an inline `display:flex` will be erased during placement and content will clip.
 - The frame keeps `overflow:hidden`; the body uses `flex:1`, `min-height:0`, and `overflow:auto` so resized content scrolls.
-- Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content.
+- Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content. Content that zooms on Ctrl + wheel or a trackpad pinch sets `data-grid-window-wheel-zoom="true"` on the element that listens, or a placed window scrolls it instead; `data-grid-window-wheel-control="true"` is for content that owns every wheel gesture.
 - A tab strip inside a window goes through `ui/TabStripScroll.js`: give the strip `overflow-x:auto`, keep its tabs from shrinking below their labels (`flex:1 0 0; min-width:max-content` where the row divides evenly, `flex:0 0 auto` otherwise), and call `enableTabStripWheelScroll(strip)` so the wheel reaches tabs a resize pushed past the edge — Chromium, unlike Firefox, does not turn a vertical wheel into horizontal scrolling on its own. The marker attribute it sets is also how `WindowManager` recognises the strip on the placed-window wheel path, where the strip's own listener never runs. A panel that rebuilds its strip should read `captureTabStripOffset(oldStrip)` before the rebuild and pass the result to `restoreTabStripOffset(newStrip, offset)`; where the user scrolled to outranks revealing the selected tab, and a strip scrolled to its left edge is a position to restore, not a missing one. Pass `null` for the renders where the selection should win instead — a first render, or one that switched tabs, since a tab chosen from outside the strip can sit past its right edge.
 - Keep the native resize handle usable for placed windows and verify both desktop and 3D forms.
 - `contentPadding:false` creates a clipped inner `win.frame` inside an
@@ -1580,7 +1588,7 @@ preload, and disconnect observers/media on teardown. Preview reads must not
 advance blob `lastAccessAt`; an explicit refresh/recovery action owns expensive
 reference revalidation.
 
-Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
+Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. The PDF reader is `ui/PdfView.js` (layout and search arithmetic in `ui/PdfViewModel.js`, loading in `files/pdfDocument.js`), shared with the editor's preview. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
 
 PDF/Electron constraints are deliberate:
 
@@ -1591,7 +1599,7 @@ PDF/Electron constraints are deliberate:
     (`SKIP_BABEL`), so its real floor is roughly Chrome 147 — `Math.sumPrecise`,
     `Map.prototype.getOrInsertComputed`, `Uint8Array.fromBase64`, `Promise.try`.
     Below that, `getDocument()` **hangs instead of rejecting**, which is why the
-    watchdog in `WorldInteractions._loadPdfDocument` is load-bearing.
+    watchdog in `files/pdfDocument.js` is load-bearing.
   - The **legacy** build's own declared floor is Chrome >= 125 (pdf.js
     `ENV_TARGETS`); it adds core-js polyfills but does not transpile syntax.
   Chromium 150 clears both, so the modern build would now technically run in
@@ -1600,10 +1608,16 @@ PDF/Electron constraints are deliberate:
   working, so it is not an Electron-version workaround and does not expire with
   one. Gate any future switch on the *runtime's* Chrome version, never on
   "we upgraded Electron".
-- One latent consequence of the old Chromium 120 pairing is now fixed by the
-  bump: `getTextContent()` needs `ReadableStream` async iteration (Chrome 124)
-  and threw below it. Grid never called it, so PDF text selection/search was
-  quietly unavailable; on Chromium 150 it works.
+- Text selection and search need `getTextContent()`, which needs `ReadableStream`
+  async iteration (Chrome 124) and throws below it. A page without a text layer
+  must still be drawn.
+- Only pages near the visible part are in the DOM, drawn one at a time and
+  released by a pixel budget. A page only costs pixels once it is drawn, so room
+  is made just before each canvas is allocated. Never cap the page count.
+- Position pages from `scrollTop` and the computed layout, never
+  `getBoundingClientRect()`, which is projected in a placed window. Moving a
+  window between 2D and 3D resets its scroll without a scroll event; the reader
+  restores it. A reader ends with its window's `onDispose`, not on disconnect.
 - Importing the legacy build installs core-js polyfills onto the renderer's
   globals (`Promise.try`, `URL.parse`, `Set.prototype.union`, …). Since pdf.js
   is dynamically imported only when a PDF opens, nothing outside the PDF path
@@ -2045,6 +2059,13 @@ outside the Mobile access switch below — and never, under any mechanism, to th
 public internet.
 No-Origin renderer WebSockets are reserved for direct loopback tools; proxy
 requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
+
+Other devices receive the built app files and the active core image gzipped
+(`server/compressed-assets.js`). Files are compressed on first request and kept
+in a bounded memory cache; the machine running Grid gets them uncompressed. The
+access guards run first, core images are compressed only from bytes that just
+passed their hash check, and `no-store` stays. Do not extend this to other `/api`
+routes, which can mix private and caller-chosen content.
 
 #### Mobile access
 
@@ -2511,7 +2532,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
 | WebXR | `npm run test:webxr`; session/frame-driver ownership, hand/controller input, selection versus grab threshold, permission-aware local preview, one final commit/undo, cancellation, dependency teardown, and camera restoration; repeat core interactions on real hardware |
-| PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
+| PDF or Electron loading | `npm run test:files` and `npm run build`; packaged/static HTTP path; real image-bearing PDF, a document of 100+ pages, search and selection on desktop and in a placed window, and fallback |
 | macOS packaging paths | `npm run test:build-mac`; use `npm run build:mac:unsigned` for an unsigned local packaging smoke build, `build:mac:local` only with a signing identity, and release `build:mac` only with complete notarization credentials |
 | Windows draft-release packaging | `node --test test/windows-release.test.mjs`; exact source/draft/tag/version guards, unsigned x64/ia32 PE checks, installer/blockmap/updater/checksum parity, immutable same-name upload behavior and preservation of existing assets; run the Windows workflow for real packages and exercise install/update separately |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |

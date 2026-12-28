@@ -4299,28 +4299,7 @@ export class WindowManager {
             event.preventDefault?.();
             if (!forwarded) return;
             event.stopPropagation?.();
-            const WheelEventCtor = globalThis.WheelEvent;
-            if (typeof WheelEventCtor !== 'function' || !target.dispatchEvent) return;
-            this.forwardingPlacedWindowEvent = true;
-            try {
-                target.dispatchEvent(new WheelEventCtor('wheel', {
-                    bubbles: true,
-                    cancelable: true,
-                    composed: true,
-                    clientX: Number(event.clientX) || 0,
-                    clientY: Number(event.clientY) || 0,
-                    deltaX: Number(event.deltaX) || 0,
-                    deltaY: Number(event.deltaY) || 0,
-                    deltaZ: Number(event.deltaZ) || 0,
-                    deltaMode: Number(event.deltaMode) || 0,
-                    ctrlKey: event.ctrlKey === true,
-                    shiftKey: event.shiftKey === true,
-                    altKey: event.altKey === true,
-                    metaKey: event.metaKey === true
-                }));
-            } finally {
-                this.forwardingPlacedWindowEvent = false;
-            }
+            this._forwardWheel(event, target);
             return;
         }
         let node = target;
@@ -4330,6 +4309,12 @@ export class WindowManager {
             // and its own wheel listener never runs here: the native event
             // went to the canvas, not into the transformed DOM.
             if (isTabStripElement(node) && scrollTabStripByWheel(node, event)) break;
+            // Content that zooms on Ctrl + wheel or a trackpad pinch gets that
+            // gesture, and still scrolls here on a plain wheel.
+            if (event.ctrlKey && node.getAttribute?.('data-grid-window-wheel-zoom') === 'true') {
+                this._forwardWheel(event, node);
+                break;
+            }
             if (node.scrollHeight > node.clientHeight + 1
                 && /(auto|scroll)/.test(getComputedStyle(node).overflowY)) {
                 node.scrollTop += event.deltaY;
@@ -4341,6 +4326,31 @@ export class WindowManager {
         // through a window you're pointing at.
         event.preventDefault?.();
         event.stopPropagation?.();
+    }
+
+    _forwardWheel(event, target) {
+        const WheelEventCtor = globalThis.WheelEvent;
+        if (typeof WheelEventCtor !== 'function' || !target.dispatchEvent) return;
+        this.forwardingPlacedWindowEvent = true;
+        try {
+            target.dispatchEvent(new WheelEventCtor('wheel', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clientX: Number(event.clientX) || 0,
+                clientY: Number(event.clientY) || 0,
+                deltaX: Number(event.deltaX) || 0,
+                deltaY: Number(event.deltaY) || 0,
+                deltaZ: Number(event.deltaZ) || 0,
+                deltaMode: Number(event.deltaMode) || 0,
+                ctrlKey: event.ctrlKey === true,
+                shiftKey: event.shiftKey === true,
+                altKey: event.altKey === true,
+                metaKey: event.metaKey === true
+            }));
+        } finally {
+            this.forwardingPlacedWindowEvent = false;
+        }
     }
 
     _restoreTo2D(win) {
