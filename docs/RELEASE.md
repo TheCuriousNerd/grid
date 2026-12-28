@@ -1,5 +1,18 @@
 # Verifying a Grid Zero release
 
+## Release preparation and pull requests
+
+**Open a pull request, including a draft PR, only when the maintainer
+explicitly asks for one.** A request to prepare a release for publication
+can include building and verifying packages, writing release notes, creating
+an unpublished GitHub release draft and uploading the verified assets.
+Publishing requires separate explicit approval.
+
+If the intended version is already set in the package and lockfile, use it.
+Do not bump it again or open a PR just to record release notes or inventory
+changes. If the maintainer requests a PR, include any required release
+documentation in it.
+
 ## When to change a version
 
 The maintainer chooses when to prepare a release. Merge ordinary PRs without
@@ -29,8 +42,8 @@ Keep track of local edits separately.
 
 ### Shell release notes
 
-Prepare `docs/releases/<version>.md` in the release PR. During Alpha, start
-with `# Grid Zero <version> — Alpha`. Include highlights, upgrade instructions,
+Prepare `docs/releases/<version>.md` in the release source commit.
+During Alpha, start with `# Grid Zero <version> — Alpha`. Include highlights, upgrade instructions,
 compatibility limits, exact installer and standalone HTML filenames, and
 the matching source archive link. See the [0.0.43 example](releases/0.0.43.md).
 The `build` rehearsal works without release notes. Both `assets` and
