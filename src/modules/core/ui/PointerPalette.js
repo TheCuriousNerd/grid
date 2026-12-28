@@ -76,7 +76,7 @@ export function choices(tools, key, canvas) {
     if (!tools.isFlatland()) options[1].label = 'Camera';
     if (key === 'right') options.splice(1,1);
     for (const entry of tools.registry.entries.values()) {
-        if ((!canvas || entry.canvas) && tools.available(entry)) options.push(entry);
+        if ((canvas ? entry.canvas : !entry.onActivate) && tools.available(entry)) options.push(entry);
     }
     return options;
 }
@@ -405,6 +405,27 @@ export function populate(root, tools) {
         const buttons = options.map(option => {
             const { id, label, icon, shortcut } = option;
             if (grouped && id === 'rectangle') return shapeButton(tools);
+            if (option.onActivate) {
+                const activate = event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (tools.registry.entries.get(id) === option && tools.available(option)) {
+                        tools.invoke(option, 'onActivate', { anchor:button });
+                    }
+                };
+                const button = action(label, icon, activate, 'palette-tool');
+                button.dataset.tool = id;
+                if (option.dropdown) {
+                    button.classList.add('palette-group');
+                    button.append(node('i'));
+                    button.setAttribute('aria-haspopup', 'dialog');
+                    button.addEventListener('contextmenu', activate);
+                    button.addEventListener('keydown', e => {
+                        if (e.key === 'ArrowDown') activate(e);
+                    });
+                }
+                return button;
+            }
             const button = action(label, icon, () => tools.choose(key, id, canvas), 'palette-tool');
             button.dataset.toolButton = key;
             button.dataset.tool = id;
@@ -636,12 +657,27 @@ export class PointerRegistry {
     assigned = {};
     flatlandAssigned = {};
 
-    register(definition, { owner } = {}) {
-        const { id, label, icon, shortcut, onStart } = definition;
+    registerAction(definition, options) {
+        if (typeof definition.onActivate !== 'function' || definition.onStart !== undefined
+            || definition.shortcut != null || definition.canvas === false) {
+            throw new TypeError('Toolbar actions require onActivate and cannot take pointer assignments');
+        }
+        return this._register(definition, options);
+    }
+
+    register(definition, options) {
+        if (typeof definition.onStart !== 'function' || definition.onActivate !== undefined) {
+            throw new TypeError('Pointer tools require onStart');
+        }
+        return this._register(definition, options);
+    }
+
+    _register(definition, { owner } = {}) {
+        const { id, label, icon, shortcut } = definition;
         if (typeof owner !== 'string' || !owner || owner !== owner.trim() || owner.length > 128
             || typeof id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)
-            || typeof label !== 'string' || !label.trim() || typeof onStart !== 'function') {
-            throw new TypeError('Pointer tools require an owner, id, label and onStart');
+            || typeof label !== 'string' || !label.trim()) {
+            throw new TypeError('Pointer tools require an owner, id and label');
         }
         const key = owner + ':' + id;
         if (this.entries.has(key)) throw new Error('Duplicate pointer tool ' + key);
