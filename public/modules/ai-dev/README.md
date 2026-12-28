@@ -901,6 +901,19 @@ archived chats stay inactive and prompts are never replayed. An incomplete
 installation is retried. If a saved conversation cannot resume, its transcript
 is retained and the next explicit message retries the existing recovery path.
 
+If the Codex process exits unexpectedly, Grid marks active turns interrupted,
+expires their approvals and stops queued delivery. Review the workspace and
+world before continuing. An action may already have committed even if its
+result was lost. Pending messages and attachment references stay in the
+transcript. Resend only what you still want to run.
+
+Grid starts a replacement, checks its restricted permission profile and
+resumes loaded conversations before accepting new work. A failed chat stays
+available for an explicit retry. If the process itself cannot reconnect, run
+`ai_dev status` in the Grid console after correcting the problem. Backend logs
+include the PID, exit code, signal, uptime, protocol failure reason and selected
+stderr keywords. Raw stderr can contain private content and is omitted.
+
 ## Security boundaries
 
 - `/api/addons/ai-dev` accepts only loopback upgrades from a trusted localhost

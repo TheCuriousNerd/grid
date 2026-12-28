@@ -638,11 +638,11 @@ export class CodexAppServerAdapter extends EventEmitter {
 
     async start() {
         if (this.ready) return await this.ready;
-        this.ready = this._start();
+        const ready = this.ready = this._start();
         try {
-            return await this.ready;
+            return await ready;
         } catch (error) {
-            this.ready = null;
+            if (this.ready === ready) this.ready = null;
             throw error;
         }
     }
@@ -664,18 +664,27 @@ export class CodexAppServerAdapter extends EventEmitter {
             env: minimalChildEnvironment(process.env, this.localRuntime)
         });
         this.child = child;
+        this.startedAt = Date.now();
+        this.protocolError = null;
+        for (const pipe of [child.stdin, child.stdout, child.stderr]) {
+            pipe.on('error', error => {
+                if (this.child === child && !this.stopping) {
+                    this._protocolFailure(new Error('Codex app-server pipe failed', { cause: error }));
+                }
+            });
+        }
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => { if (this.child === child) this._onStdout(chunk); });
+        child.stdout.on('data', (chunk) => { if (this.child === child && !this.protocolError) this._onStdout(chunk); });
         child.stderr.on('data', (chunk) => { if (this.child === child) this._onStderr(chunk); });
         child.once('error', (error) => { if (this.child === child) this._onExit(error); });
         child.once('exit', (code, signal) => {
             if (this.child !== child) return;
-            this._onExit(new Error(
+            this._onExit(this.protocolError || new Error(
                 this.stopping
                     ? 'Codex app-server stopped'
                     : `Codex app-server exited (${signal || code})`
-            ));
+            ), code, signal);
         });
 
         await this.request('initialize', {
@@ -686,6 +695,7 @@ export class CodexAppServerAdapter extends EventEmitter {
             },
             capabilities: { experimentalApi: true }
         }, 15_000, { skipStart: true });
+        if (this.child !== child) throw new Error('Codex connection interrupted');
         this.notify('initialized', {});
 
         // Restricted-read profiles and runtime workspace roots are the current
@@ -711,6 +721,7 @@ export class CodexAppServerAdapter extends EventEmitter {
                 'Codex did not allow AI Dev\'s restricted-read permission profile'
             );
         }
+        if (this.child !== child) throw new Error('Codex connection interrupted');
         this.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
         return { binary, version };
     }
@@ -784,12 +795,7 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     _onStderr(chunk) {
-        if (this.stderrBuffer.length < MAX_STDERR_BYTES) {
-            this.stderrBuffer += chunk;
-            if (this.stderrBuffer.length > MAX_STDERR_BYTES) {
-                this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BYTES);
-            }
-        }
+        this.stderrBuffer = (this.stderrBuffer + chunk).slice(-MAX_STDERR_BYTES);
     }
 
     bindThread(threadId, providerThreadId) {
@@ -868,15 +874,29 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     _protocolFailure(error) {
-        this.emit('error', error);
+        // Report once at exit, with the reason Grid initiated termination.
+        this.protocolError ||= error;
         try { this.child?.kill('SIGKILL'); } catch { /* already exited */ }
     }
 
-    _onExit(error) {
+    _onExit(error, code = null, signal = null) {
         const child = this.child;
         if (!child) return;
         this.child = null;
         this.ready = null;
+        this.loginPending = false;
+        this.permissionProfileId = null;
+        if (!this.stopping) {
+            // Never log arbitrary stderr (prompts, paths and credentials can occur there).
+            const stderr = this.stderrBuffer.match(/out of memory|memory allocation failed|stack overflow|panicked|access denied|permission denied|sandbox|fatal error/gi);
+            console.warn('[AI Dev] Unexpected Codex exit', {
+                pid: child.pid, code, signal, uptimeMs: Date.now() - this.startedAt,
+                reason: this.protocolError?.message || (error.code ? 'process error' : 'process exit'),
+                stderr: [...new Set((stderr || []).map(s => s.toLowerCase()))],
+                stderrPresent: !!this.stderrBuffer
+            });
+        }
+        this.stderrBuffer = '';
         for (const pending of this.pending.values()) {
             clearTimeout(pending.timer);
             pending.reject(error);
@@ -890,7 +910,11 @@ export class CodexAppServerAdapter extends EventEmitter {
         // update check cannot stop the child during request admission.
         this.requestsInFlight++;
         try {
-            if (!skipStart) await this.start();
+            // Only the host may replace a process. A request admitted against
+            // one child must never migrate to another while awaiting startup.
+            const child = this.child;
+            if (!skipStart) await this.ready;
+            if (child !== this.child || this.protocolError) throw new Error('Codex connection interrupted');
             if (!this.child?.stdin?.writable) throw new Error('Codex app-server is not running');
             if (!rawThreadId && params.threadId) params = { ...params, threadId: this.threadBindings.get(params.threadId) || params.threadId };
             const id = this.nextRequestId++;
@@ -1102,10 +1126,13 @@ export class CodexAppServerAdapter extends EventEmitter {
         return await this.request('turn/steer', { threadId, expectedTurnId, input: turnInput(prompt, attachments) });
     }
 
-    async watchSubagent(threadId) {
+    async watchSubagent(threadId, { resumeOnly = false } = {}) {
         // Subscribe to the native child without overriding its inherited task,
         // model, instructions, permissions, or workspace.
         const result = await this.request('thread/resume', { threadId, excludeTurns: true });
+        // After a crash the host already has the transcript. Do not re-import
+        // stale in-progress turns or request a potentially oversized history.
+        if (resumeOnly) return { thread: result.thread, turns: [] };
         const history = await this.request('thread/turns/list', { threadId, limit: 5, sortDirection: 'desc', itemsView: 'full' });
         return { thread: result.thread, turns: (history.data || []).slice().reverse() };
     }

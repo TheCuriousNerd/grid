@@ -678,6 +678,7 @@ export class AgentHost {
         this.delegations = new Map();
         this.adapter = null;
         this.adapterReady = null;
+        this.adapterGeneration = 0;
         this.adapterOperations = 0;
         this.adapterOperationWaiters = new Set();
         this.adapterUpdateCheck = null;
@@ -980,6 +981,7 @@ export class AgentHost {
 
     async _getAdapter() {
         if (this.adapterReady) return await this.adapterReady;
+        if (this.adapter) return await this._recoverCodex();
         let startingAdapter = null;
         this.adapterReady = (async () => {
             const adapter = this.adapterFactory
@@ -991,8 +993,12 @@ export class AgentHost {
             this.adapter = adapter;
             adapter.on('notification', (message) => this._onAdapterNotification(message));
             adapter.on('server-request', (request) => this._onAdapterRequest(request));
-            adapter.on('error', (error) => this._onAdapterError(error));
+            let initialized = false;
+            adapter.on('error', () => {
+                if (initialized && this.adapter === adapter && !this.closed) this._onAdapterExit();
+            });
             await adapter.start();
+            initialized = true;
             return adapter;
         })();
         try {
@@ -1024,6 +1030,7 @@ export class AgentHost {
     async _checkCodexUpdate({ force = false } = {}) {
         if (this.closed) return false;
         if (this.adapterUpdateCheck) return await this.adapterUpdateCheck;
+        if (this.adapterRestartPromise) return false;
         const adapter = this.adapter;
         if (!adapter?.hasRuntimeUpdate || !this.adapterReady) return false;
         if (!this.codexUpdatePending && !force && Date.now() - this.lastCodexUpdateCheck < 30_000) return false;
@@ -1031,7 +1038,7 @@ export class AgentHost {
             if (!this.codexUpdatePending) {
                 this.lastCodexUpdateCheck = Date.now();
                 const changed = await adapter.hasRuntimeUpdate();
-                if (this.closed || this.adapter !== adapter) return false;
+                if (this.closed || this.adapter !== adapter || this.adapterRestartPromise) return false;
                 this.codexUpdatePending = changed;
             }
             if (!this.codexUpdatePending || !this._codexConnectionIdle()) return false;
@@ -1070,10 +1077,16 @@ export class AgentHost {
             throw error;
         }
         await adapter.stop();
+        return await this._resumeCodex(adapter, roots);
+    }
+
+    async _resumeCodex(adapter, roots) {
+        const generation = this.adapterGeneration;
         try {
             if (this.closed) throw new Error('Grid is shutting down');
             await adapter.start();
             if (this.closed) throw new Error('Grid is shutting down');
+            if (generation !== this.adapterGeneration) throw new Error('Codex disconnected during startup');
         } catch (error) {
             // Failed initialize/permission negotiation can leave a child alive.
             // Stop it before a status read or later poll retries startup.
@@ -1090,8 +1103,15 @@ export class AgentHost {
                     runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
                     conversationContext: this.conversations.editContext(thread)
                 });
+                if (generation !== this.adapterGeneration) throw new Error('Codex disconnected during resume');
                 thread.providerResumePending = false;
-            } catch {
+                delete thread.recoverAfterExit;
+            } catch (error) {
+                if (generation !== this.adapterGeneration) throw error;
+                console.warn('[AI Dev] Codex thread resume failed', {
+                    threadId: thread.id, code: Number.isInteger(error.code) ? error.code : null,
+                    missing: /not found|no rollout/i.test(error.message)
+                });
                 // Keep the transcript and retry recovery on the next explicit
                 // send. Never recreate an archived chat or replay a prompt.
             }
@@ -1912,7 +1932,7 @@ export class AgentHost {
         this._clearTurnTimeout(thread);
         if (thread.activeTurnId) {
             const adapter = await this._getAdapter();
-            await adapter.interruptTurn(thread.id, thread.activeTurnId);
+            if (thread.activeTurnId) await adapter.interruptTurn(thread.id, thread.activeTurnId);
         }
         this._clearThreadApprovals(thread.id, 'cancel');
         this._clearThreadSpaceTools(thread.id, 'The Grid thread was closed');
@@ -2061,25 +2081,42 @@ export class AgentHost {
             text: prompt,
             attachments: attachments.map(publicAttachment)
         });
+        const generation = this.adapterGeneration;
+        const checkConnection = () => {
+            if (generation !== this.adapterGeneration) throw new Error('Codex disconnected during submission');
+        };
         thread.turnStarting = true;
         thread.completedUnknownTurnWhileStarting = false;
         try {
             const adapter = await this._getAdapter();
+            checkConnection();
             if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
             delegation?.assertActive();
             if (thread.providerResumePending) {
                 // Recover only on an explicit send, using history from before
                 // this prompt so it is not supplied twice to the provider.
                 const saved = { ...thread, chatHistory: recoveryHistory };
-                await this.conversations.resumeSaved(saved, {
+                const settings = {
                     threadId: thread.id, providerThreadId: thread.providerThreadId || thread.id,
                     cwd: thread.cwd, mode: thread.mode, model: thread.model,
                     runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
                     conversationContext: this.conversations.editContext(saved)
-                }, adapter);
+                };
+                // A live crash does not authorize replacing a persisted binding
+                // with a new thread reconstructed from the local transcript.
+                if (thread.recoverAfterExit) await adapter.resumeThread(settings);
+                else await this.conversations.resumeSaved(saved, settings, adapter);
+                checkConnection();
                 Object.assign(thread, { providerThreadId: saved.providerThreadId || thread.id,
                     editedFrom: saved.editedFrom, editContextSequence: saved.editContextSequence });
                 thread.providerResumePending = false;
+                const recovered = thread.recoverAfterExit;
+                delete thread.recoverAfterExit;
+                if (recovered) {
+                    for (const child of this.threads.values()) {
+                        if (child.rootThreadId === thread.id && child.parentThreadId) void this._watchSubagent(child);
+                    }
+                }
                 try { this._persistThreadStateNow(); }
                 catch (error) { thread.providerResumePending = true; throw error; }
                 if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
@@ -2100,6 +2137,7 @@ export class AgentHost {
                 attachments,
                 runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
+            checkConnection();
             if (!started?.turnId) throw new Error('Codex did not return a turn id');
             if (submission?.isCurrent?.() === false) {
                 await adapter.interruptTurn(thread.id, started.turnId);
@@ -2127,14 +2165,18 @@ export class AgentHost {
             }
             throw error;
         } finally {
-            thread.turnStarting = false;
-            thread.completedUnknownTurnWhileStarting = false;
-            this.followups?.drain(thread);
+            if (generation === this.adapterGeneration) {
+                thread.turnStarting = false;
+                thread.completedUnknownTurnWhileStarting = false;
+                this.followups?.drain(thread);
+            }
         }
     }
 
     async _interruptTurn(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        const turnId = thread.activeTurnId;
+        if (payload.turnId && payload.turnId !== turnId) throw new Error('No active turn to stop');
         const pending = thread.followupSending || thread.followupQueue?.length;
         this.followups.cancel(thread, 'The user stopped the response');
         let stoppedChild = false;
@@ -2146,13 +2188,13 @@ export class AgentHost {
                 });
             }
         }
-        const turnId = payload.turnId || thread.activeTurnId;
         if (!turnId && (stoppedChild || pending)) return { interrupted: true };
         if (!turnId) throw new Error('No active turn to stop');
         this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
         this._clearThreadApprovals(thread.id, 'cancel');
         const adapter = await this._getAdapter();
+        if (thread.activeTurnId !== turnId) throw new Error('No active turn to stop');
         return await adapter.interruptTurn(thread.id, turnId);
     }
 
@@ -2195,9 +2237,9 @@ export class AgentHost {
         if (pending.availableDecisions && !pending.availableDecisions.includes(decision)) {
             throw new Error('That decision is not available for this approval');
         }
-        this.pendingApprovals.delete(pending.publicId);
-        clearTimeout(pending.timer);
         const adapter = await this._getAdapter();
+        if (!this.pendingApprovals.delete(pending.publicId)) throw new Error('Request is no longer available');
+        clearTimeout(pending.timer);
         let result;
         if (pending.method === 'item/permissions/requestApproval') {
             result = decision === 'accept' || decision === 'acceptForSession'
@@ -2242,9 +2284,9 @@ export class AgentHost {
                 answers: values.slice(0, 8).map((value) => boundedText(String(value), 4_000))
             };
         }
-        this.pendingApprovals.delete(pending.publicId);
-        clearTimeout(pending.timer);
         const adapter = await this._getAdapter();
+        if (!this.pendingApprovals.delete(pending.publicId)) throw new Error('Request is no longer available');
+        clearTimeout(pending.timer);
         adapter.respond(pending.upstreamId, { answers });
         this._appendEvent(this.threads.get(pending.threadId), {
             kind: 'user-input-resolved',
@@ -3010,14 +3052,80 @@ export class AgentHost {
         }
     }
 
+    _onAdapterExit() {
+        this.adapterGeneration++;
+        const reason = 'Codex stopped unexpectedly. Check any changes before continuing. Pending messages were not replayed.';
+        for (const thread of this.threads.values()) {
+            if (thread.parentThreadId) thread.recoverAfterExit = true;
+            else if (!thread.archived && !thread.providerResumePending) {
+                thread.providerResumePending = true;
+                thread.recoverAfterExit = true;
+            }
+            const turnId = thread.activeTurnId;
+            const interrupted = turnId || thread.turnStarting || (thread.parentThreadId &&
+                ['pendingInit', 'running', 'waitingApproval'].includes(thread.agentStatus));
+            this._clearTurnTimeout(thread);
+            this._clearThreadApprovals(thread.id);
+            this._clearThreadSpaceTools(thread.id, reason);
+            this.followups.cancel(thread, reason);
+            thread.activeTurnId = null;
+            thread.lastTurnId = null;
+            thread.turnStarting = false;
+            thread.spaceToolCallsByTurn?.clear();
+            thread.spaceReadCallsByTurn?.clear();
+            if (!interrupted) continue;
+            if (turnId) {
+                thread.completedTurnIds.add(turnId);
+                if (thread.completedTurnIds.size > 16) thread.completedTurnIds.delete(thread.completedTurnIds.values().next().value);
+            }
+            if (thread.parentThreadId) {
+                thread.agentStatus = 'interrupted';
+                this._publishSubagent(thread);
+            }
+            this._appendEvent(thread, { kind: 'turn-completed', turnId, status: 'interrupted', error: reason });
+        }
+        this._broadcastAdapterError('Codex disconnected. Reconnecting…', true);
+        this._scheduleThreadStatePersist();
+        // Never loop if the replacement itself fails during initialization.
+        if (!this.adapterRestartPromise) void this._recoverCodex();
+    }
+
+    _recoverCodex() {
+        const roots = [...this.threads.values()].filter(t => !t.parentThreadId && t.recoverAfterExit && !t.archived);
+        console.info('[AI Dev] Reconnecting to Codex', { conversations: roots.length });
+        const restart = this._resumeCodex(this.adapter, roots);
+        this.adapterRestartPromise = this.adapterReady = restart;
+        restart.then(() => {
+            this.adapterRestartPromise = null;
+            if (this.closed) return;
+            const pending = roots.filter(t => t.providerResumePending).length;
+            console.info('[AI Dev] Codex reconnected', { pending });
+            for (const thread of roots) {
+                if (this.threads.get(thread.id) !== thread || !thread.providerResumePending) continue;
+                this._appendEvent(thread, { kind: 'turn-completed', status: 'failed',
+                    error: 'Codex reconnected but could not restore this chat. Send a message to retry.' });
+            }
+            for (const session of this.sessions.values()) void this._pushStatus(session);
+        }, () => {
+            this.adapterRestartPromise = this.adapterReady = null;
+            console.warn('[AI Dev] Codex reconnection failed');
+            if (!this.closed) this._broadcastAdapterError('Codex reconnection failed. Run ai_dev status in the Grid console to retry.');
+        });
+        return restart;
+    }
+
     _onAdapterError(error) {
         for (const thread of this.threads.values()) this.followups.cancel(thread, 'Codex stopped unexpectedly');
         for (const threadId of this.threads.keys()) {
             this._clearThreadSpaceTools(threadId, 'Codex stopped before Grid completed the action');
         }
+        this._broadcastAdapterError(error.message);
+    }
+
+    _broadcastAdapterError(text, disconnected = false) {
         const message = {
             type: 'agent/error',
-            payload: { message: boundedText(error?.message || 'Codex stopped unexpectedly', 2_000) }
+            payload: { message: boundedText(text || 'Codex stopped unexpectedly', 2_000), disconnected }
         };
         for (const session of this.sessions.values()) this._broadcastSession(session, message);
     }
@@ -3172,6 +3280,7 @@ export class AgentHost {
         for (const resolve of this.adapterOperationWaiters) resolve();
         this.adapterOperationWaiters.clear();
         await this.adapterUpdateCheck?.catch(() => {});
+        await this.adapterRestartPromise?.catch(() => {});
         for (const thread of this.threads.values()) this.followups.cancel(thread, 'Grid is shutting down');
         for (const session of this.sessions.values()) this._revokeDelegation(session);
         clearInterval(this.sweepTimer);

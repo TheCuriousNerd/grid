@@ -71,16 +71,19 @@ export const subagentHostMethods = {
     async _watchSubagent(child) {
         // Archived descendants are local history. Restore alone does not grant
         // provider access either: wait for the root's explicit-send recovery.
+        const generation = this.adapterGeneration;
         const current = () => {
             const root = this._rootThread(child);
-            return this.threads.get(child.id) === child && !root?.archived && !root?.providerResumePending;
+            return generation === this.adapterGeneration && this.threads.get(child.id) === child && !root?.archived && !root?.providerResumePending;
         };
         if (!current() || !this.adapter?.watchSubagent) return;
         if (child.watching) { child.refreshAfterWatch = true; return; }
         child.watching = true;
         try {
-            const { thread, turns } = await this.adapter.watchSubagent(child.id);
+            const resumeOnly = !!child.recoverAfterExit;
+            const { thread, turns } = await this.adapter.watchSubagent(child.id, { resumeOnly });
             if (!current()) return;
+            delete child.recoverAfterExit;
             child.agentName = text(thread?.agentNickname, 80) || child.agentName;
             child.agentRole = text(thread?.agentRole, 80) || child.agentRole;
             child.model = text(thread?.model) || child.model;
@@ -101,7 +104,7 @@ export const subagentHostMethods = {
                     child.agentStatus = 'running';
                 }
             }
-            if (thread?.status?.type === 'idle') { child.activeTurnId = null; child.agentStatus = 'completed'; }
+            if (!resumeOnly && thread?.status?.type === 'idle') { child.activeTurnId = null; child.agentStatus = 'completed'; }
             this._publishSubagent(child);
         } catch (error) {
             if (!current()) return;
