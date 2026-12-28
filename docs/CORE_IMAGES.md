@@ -47,6 +47,8 @@ an atomic state change:
 
 Every boot re-hashes the selected image before it is served. A missing or
 modified file therefore falls back before its JavaScript is evaluated.
+Other devices receive the image gzipped, compressed from the bytes that passed
+that check; the installed files and the `.gridcore` format are unchanged.
 
 Core image v1 requires data schema `1`. Images must keep their durable data
 backward-compatible with the bundled core; irreversible schema migrations do

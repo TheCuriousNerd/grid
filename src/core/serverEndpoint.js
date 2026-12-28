@@ -16,6 +16,12 @@
 //   * `?serverHost=`/`?serverPort=`/`?serverProtocol=` override both, so the
 //     two-instance local testing recipe still works from any origin.
 //
+// A built Grid can also serve its own page on a loopback port other than 312
+// (`GRID_PORT=4431 npm run serve:remote`, or the companion HTTPS listener).
+// The synchronous rules below cannot tell that page from a Vite one, so boot
+// first runs pinOwnServer(), which asks the page's own origin and records the
+// answer as an ordinary `serverPort`.
+//
 // The loopback/non-loopback split is not a guess. server.js only serves the app
 // bundle to a loopback Host header, so a non-loopback origin serving Grid at
 // all means an operator deliberately put a proxy in front of it — the same
@@ -171,6 +177,36 @@ export function resolveStandalonePreference(location = globalThis.location) {
     const protocol = location?.protocol || '';
     if (protocol !== 'http:' && protocol !== 'https:') return 'local';
     return 'auto';
+}
+
+// Boot-time answer to "is the page's own address a Grid server?" for loopback
+// pages on a port other than the default. Without it such a page would read and
+// save through whichever Grid happens to hold port 312.
+//
+// The answer is written into the URL as `serverPort`, the coordinate Electron
+// already passes, instead of a private flag: core images bundle their own copy
+// of this file, and an image that did not know about the flag would talk to
+// port 312 while the shell used the right server. Returns true when it pinned.
+export async function pinOwnServer(location = globalThis.location, {
+    history = globalThis.history,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 2000
+} = {}) {
+    // Forced standalone, a non-HTTP page, or coordinates that already name a server.
+    if (resolveStandalonePreference(location) === 'local') return false;
+    const url = new URL(location.href);
+    if (['serverHost', 'serverPort', 'serverProtocol'].some((name) => url.searchParams.get(name))) {
+        return false;
+    }
+    if (!isLoopbackHostname(url.hostname)) return false;
+    const secure = url.protocol === 'https:';
+    const port = endpointPort(url.port || undefined, secure ? 443 : 80);
+    if (port === DEFAULT_SERVER_PORT) return false;
+
+    url.searchParams.set('serverPort', String(port));
+    if (!await detectGridServer(url, { fetchImpl, timeoutMs })) return false;
+    history.replaceState(history.state, '', url.toString());
+    return true;
 }
 
 // The exact denial server.js sends a renderer it does not trust. Accepting
