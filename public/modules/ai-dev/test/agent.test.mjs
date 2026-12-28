@@ -1972,6 +1972,41 @@ test('batch creation and movement locks consume individual world-action allowanc
 });
 
 
+test('Windows Codex discovery follows npm shims without running them', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid npm & test-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const prefix = path.join(root, 'custom prefix');
+    const appData = path.join(root, 'Roaming');
+    const fallback = path.join(appData, 'npm');
+    const env = { PATH: ['.', '"' + prefix + '"', prefix].join(path.delimiter), APPDATA: appData };
+    const options = { platform: 'win32', arch: 'x64', env };
+    const install = async (base, relative) => {
+        const file = path.join(base, relative);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, '');
+        return file;
+    };
+    const x64 = await install(prefix,
+        'node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe');
+    const arm = await install(prefix,
+        'node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe');
+    const legacy = await install(fallback,
+        'node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe');
+    assert.deepEqual(codexBinaryCandidates(null, options), ['codex']);
+    await install(prefix, 'codex.cmd');
+    await install(fallback, 'codex.cmd');
+    const override = path.join(root, 'preferred.exe');
+    assert.deepEqual(codexBinaryCandidates(override, options), [override, 'codex', x64, arm, legacy]);
+    assert.deepEqual(codexBinaryCandidates(null, { ...options, arch: 'arm64' }), ['codex', arm, x64, legacy]);
+    assert.deepEqual(codexBinaryCandidates(null, { ...options, env: { APPDATA: appData } }), ['codex', legacy]);
+
+    // Use Node as a working --version executable after a broken platform package.
+    const adapter = new CodexAppServerAdapter();
+    assert.deepEqual(await adapter._resolveBinary([x64, process.execPath]), {
+        binary: process.execPath, version: process.version
+    });
+});
+
 test('Codex discovery supports current and legacy macOS bundles without relying on shell PATH', () => {
     const candidates = codexBinaryCandidates('/custom/codex', { platform: 'darwin', homeDir: '/Users/test' });
     assert.deepEqual(candidates.slice(0, 2), ['/custom/codex', 'codex']);
