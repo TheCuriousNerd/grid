@@ -1945,7 +1945,7 @@ export function createVFXGraphComponentDefinition() {
             syncPlayback: true
         },
         propertySchema: {
-            asset: { type: 'any', label: 'VFX asset (JSON)' },
+            asset: { type: 'any', editor: 'json', rows: 12, label: 'VFX asset (JSON)' },
             pointSize: {
                 type: 'number', label: 'Point size', min: 0.001, max: 100, step: 0.01
             },
