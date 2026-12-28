@@ -47,6 +47,7 @@ const BUILT_IN = [
     [ui, 'Grid Editor', 'Ask before opening folders', 'workspace permission reconnect files editor'],
     [ui, 'Buttons', 'Folder button groups on desktop', 'launcher circles'],
     [ui, 'Buttons', 'Auto-hide buttons', 'launcher circles edge'],
+    [ui, 'Hints', 'Control hints', 'tips tooltip help text shift snap esc move rotate hide'],
     [ui, 'Windows', 'Edge-to-edge maximized windows', 'full screen gap'],
     [ui, 'Selection Appearance', 'Highlight interactable objects', 'outline hover'],
     [ui, 'Selection Appearance', 'Drag selection box interiors', 'move select'],

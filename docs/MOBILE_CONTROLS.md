@@ -94,6 +94,28 @@ layer dimensions, including late safe-area changes. Corner docking and group
 membership remain intact. Hidden layers with zero dimensions do not overwrite
 button positions. Pending layout work and observers are removed on UI teardown.
 
+## Moving, rotating and undoing
+
+**Edit → Move** and **Edit → Rotate** open Free Transform on the matching
+handles while touch controls are active, because the desktop gestures follow a
+hovering mouse and cancel with Esc. Drag a handle, then tap **Done**. A finger
+that starts on a handle edits the object only, in both MOVE and INTERACT; it
+does not steer, look or open a menu.
+
+**Undo** and **Redo** are at the bottom of the empty-ground long-press menu, and
+**Undo** is also on the transform toolbar. Deleting objects shows a notice with
+**Undo** for eight seconds; it only reverses that deletion, never a later edit.
+
+**Cyberdeck → Settings → UI → General → Control hints** hides on-screen tips
+such as “hold Shift to snap”. Touch leaves out the Shift tip in either case.
+
+## Page scale after rotation
+
+The viewport tag sets `minimum-scale=1.0`. Without it, returning from landscape
+leaves the canvas wider than the screen, the browser zooms out to fit it, and
+Grid sizes itself from that wider `innerWidth` until a reload. There is no
+`maximum-scale`, so pinch zoom for reading still works.
+
 ## Adding files
 
 Long-press empty ground and choose **Add Files…** to pick photos or files and

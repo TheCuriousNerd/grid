@@ -28,6 +28,8 @@ test('mobile viewport preserves user zoom', () => {
     const viewport = indexHtml.match(/<meta\s+name="viewport"\s+content="([^"]+)"/s)?.[1] || '';
 
     assert.match(viewport, /\bwidth=device-width\b/);
+    // Stops the browser fitting the old landscape canvas after a rotation.
+    assert.match(viewport, /\bminimum-scale=1(\.0)?\b/);
     assert.doesNotMatch(viewport, /\bmaximum-scale\s*=/);
     assert.doesNotMatch(viewport, /\buser-scalable\s*=\s*no\b/);
 });

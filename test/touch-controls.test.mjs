@@ -95,6 +95,7 @@ function setup({
     createMouseEvent,
     createWheelEvent,
     objectDrag = null,
+    handleDrag = null,
     timers = null,
     view = {}
 } = {}) {
@@ -109,6 +110,7 @@ function setup({
         ...(now ? { now } : {}),
         ...(createMouseEvent ? { createMouseEvent } : {}),
         ...(createWheelEvent ? { createWheelEvent } : {}),
+        ...(handleDrag ? { resolveHandleDrag: handleDrag } : {}),
         ...(objectDrag ? { resolveObjectDrag: objectDrag } : {}),
         // Manual timers so a long press can be fired — or shown not to fire —
         // without waiting on a real clock.
@@ -1666,5 +1668,35 @@ test('an inert pinch survivor never acquires altitude actions after primary rele
         assert.equal(events.filter(event => event.type === 'mouseup').length, 1);
         document.dispatch('touchend', touchEvent(worldCanvas, point(2, 550, 590)));
         touch.dispose();
+    }
+});
+
+test('a finger on a transform handle edits the object without steering or opening a menu', () => {
+    for (const interact of [false, true]) {
+        const timers = [];
+        const dispatched = [];
+        const world = recordingCanvas(dispatched);
+        let handle = true;
+        const { controller, document, touch } = setup({
+            canvasRef: world, timers, handleDrag: () => handle,
+            createMouseEvent: (type) => ({ type })
+        });
+        touch.setInteractMode(interact);
+        for (const x of [4, 200, 600]) {
+            assert.equal(document.dispatch('touchstart', touchEvent(world, point(1, x, 300))), true);
+            document.dispatch('touchmove', touchEvent(world, point(1, x + 60, 200)));
+            firePendingTimers(timers);
+            document.dispatch('touchend', touchEvent(world, point(1, x + 60, 200)));
+        }
+        assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+        assert.equal(touch.isLooking(), false);
+        assert.deepEqual(dispatched, []);
+
+        // The next finger, off the handles, drives the world again.
+        handle = false;
+        document.dispatch('touchstart', touchEvent(world, point(2, 200, 300)));
+        document.dispatch('touchmove', touchEvent(world, point(2, 200, 236)));
+        if (interact) assert.ok(dispatched.some(({ type }) => type === 'mousedown'));
+        else assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 1 });
     }
 });
