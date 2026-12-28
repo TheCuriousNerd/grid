@@ -1101,7 +1101,7 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:folder',
         title: 'Files & Media',
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
-        keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
+        keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'page', 'search', 'zoom', 'text',
             'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
             'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx', 'gaussian splat', 'spz', 'splat',
             'ksplat', 'sog', 'rad', 'double click', 'viewer', 'missing',
@@ -1120,6 +1120,10 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Right-click supported text, JSON, PDF, image, or 3D model files and choose
                     <strong>Open</strong> to start in a managed 2D preview. The preview can scroll and resize;
                     use its cube control if you then want to place it in the 3D space.</li>
+                <li>PDFs show every page. Type a page number to jump to it, zoom with the buttons or
+                    <kbd>CTRL</kbd> + wheel, and click the percentage to fit the width again. The search button,
+                    or <kbd>CTRL</kbd> / <kbd>⌘</kbd> + <kbd>F</kbd> after clicking a page, finds words. Drag
+                    across text to select it for copying. Scanned pages have no text to find or select.</li>
                 <li>Previewable files keep <strong>Open Externally</strong> (or
                     <strong>Download &amp; Open Externally</strong>) as a separate OS action. Formats without a
                     Grid preview offer only that explicitly labeled external path.</li>

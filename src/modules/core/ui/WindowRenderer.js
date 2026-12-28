@@ -2,13 +2,15 @@
 import { Matrix4 } from 'three';
 import { CSS3DRenderer } from 'three/addons/renderers/CSS3DRenderer.js';
 
-export function createWindowRenderer() {
-    // iOS browser shells also use WebKit. Desktop Chromium and Electron
-    // advertise AppleWebKit for compatibility.
+// iOS browser shells also use WebKit. Desktop Chromium and Electron
+// advertise AppleWebKit for compatibility.
+export function isWebKitBrowser() {
     const ua = window.navigator?.userAgent || '';
-    return /AppleWebKit/.test(ua) && !/(Chrome|Chromium)\//.test(ua)
-        ? new PlaneRenderer()
-        : new CSS3DRenderer();
+    return /AppleWebKit/.test(ua) && !/(Chrome|Chromium)\//.test(ua);
+}
+
+export function createWindowRenderer() {
+    return isWebKitBrowser() ? new PlaneRenderer() : new CSS3DRenderer();
 }
 
 // WebKit can paint blank descendants under nested perspective transforms

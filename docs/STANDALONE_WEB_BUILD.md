@@ -31,6 +31,10 @@ Grid chooses a storage backend before opening the profile picker.
    `/api/app-settings` endpoint. A static site without a Grid response
    starts in standalone mode.
 
+On this computer, a page served from a port other than 312 asks its own address
+first. If a Grid answers there, the page uses it and adds `serverPort` to its
+address. Otherwise it looks for Grid on port 312.
+
 Open **Cyberdeck → System → Storage mode** to choose **Go standalone** or
 **Look for a Grid server**. Switching reloads Grid. Each mode has its own
 profiles and data. Export and import a space to move it between modes.

@@ -860,12 +860,15 @@ export function createCoreImageService({
         try { stat = fs.lstatSync(absolute); } catch { return null; }
         const descriptor = manifest.files[relative];
         if (!stat.isFile() || stat.size !== descriptor.size) return null;
+        let bytes;
         try {
-            if (sha256(fs.readFileSync(absolute)) !== descriptor.sha256) return null;
+            bytes = fs.readFileSync(absolute);
+            if (sha256(bytes) !== descriptor.sha256) return null;
         } catch {
             return null;
         }
-        return { absolute, relative, manifest };
+        // `bytes` are the ones the signed hash was just checked against.
+        return { absolute, relative, manifest, bytes };
     };
 
     return {

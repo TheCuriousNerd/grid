@@ -16,6 +16,12 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import {
+    acceptsGzip,
+    compressedStatic,
+    createGzipCache,
+    isCompressiblePath
+} from './compressed-assets.js';
 import { CoreImageError, createCoreImageService } from './core-images.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 import {
@@ -1010,7 +1016,13 @@ async function startServerLocked(
             return coreImageRouteError(res, error, 'Boot rollback');
         }
     });
-    app.use('/api/core-images/active', (req, res) => {
+    // Shared by the built app and core images; see compressed-assets.js for why
+    // no other route may use it. A proxy also dials over loopback, but keeps
+    // the public Host, so only this machine's own windows skip compression.
+    const gzipCache = createGzipCache();
+    const isOwnMachineRequest = (req) => isLoopbackAddress(req.socket.remoteAddress) &&
+        isBuiltInLoopbackHostHeader(req.get('host'));
+    app.use('/api/core-images/active', async (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
             return res.status(405).set('Allow', 'GET, HEAD').end();
         }
@@ -1021,17 +1033,28 @@ async function startServerLocked(
         const [imageId, ...pathParts] = requested.split('/');
         const file = coreImageService.resolveImageFile(imageId, pathParts.join('/'));
         if (!file) return res.status(404).json({ error: 'Core image file not found' });
-        const descriptor = file.manifest.files[file.relative];
+        const { absolute, relative, manifest, bytes } = file;
+        const descriptor = manifest.files[relative];
+        const compressible = isCompressiblePath(relative);
+        let body = null;
+        if (compressible && !isOwnMachineRequest(req) && acceptsGzip(req)) {
+            // Keyed by the signed hash, so a cached copy can only ever be of
+            // these exact bytes. The plain file remains the fallback.
+            body = await gzipCache.get(descriptor.sha256, () => bytes).catch(() => null);
+        }
         res.set({
             'Cache-Control': 'no-store',
-            'Content-Length': descriptor.size,
-            'X-Core-Image-Id': file.manifest.imageId
+            'Content-Length': body ? body.length : descriptor.size,
+            'X-Core-Image-Id': manifest.imageId
         });
-        res.type(path.extname(file.relative) || 'application/octet-stream');
+        if (compressible) res.vary('Accept-Encoding');
+        if (body) res.set('Content-Encoding', 'gzip');
+        res.type(path.extname(relative) || 'application/octet-stream');
         if (req.method === 'HEAD') return res.end();
-        const stream = fs.createReadStream(file.absolute);
+        if (body) return res.end(body);
+        const stream = fs.createReadStream(absolute);
         stream.once('error', (error) => {
-            console.warn(`[CoreImages] Could not stream ${file.relative}: ${error.message}`);
+            console.warn(`[CoreImages] Could not stream ${relative}: ${error.message}`);
             if (!res.headersSent) res.status(500).end();
             else res.destroy();
         });
@@ -1124,7 +1147,10 @@ async function startServerLocked(
                 return next();
             }
             return res.status(403).type('text/plain').send('Local Grid access only');
-        }, express.static(staticDir));
+        }, compressedStatic(staticDir, {
+            cache: gzipCache,
+            skip: isOwnMachineRequest
+        }), express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
     }
 
