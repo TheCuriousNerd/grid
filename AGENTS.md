@@ -1047,34 +1047,29 @@ Invariants that must not be relaxed:
 - Checkout moves head; revert records a forward commit. Committing after
   checking out a branch must extend that branch, and checkout refuses over
   uncommitted work unless explicitly forced.
-- A fork keeps entity IDs and remaps only actual collisions (against loaded
-  *and* persisted layers), persisting the substitution table — IDs are the
-  lineage merge matches on.
+- A fork keeps entity IDs and changes only actual collisions (against loaded
+  *and* persisted layers), to `<original>~<8 hex>` — IDs are the lineage merge
+  matches on, so never store a separate table. Match a fork to its source by
+  owner, version, and shared objects, never by layer number.
 - A merge treats both sides deleting as agreement and delete-versus-modify as a
   conflict; it merges space components and layer metadata too, not only entity
   hashes; and unresolved conflicts stop it rather than defaulting to a side.
-  An imported package is recorded as an `incoming` ref, which is both the
+  An imported branch is recorded as an `incoming` ref, which is both the
   review queue and the retention root that keeps GC off an unreviewed proposal.
 - A Prefab commit's snapshot excludes `revisionHistory` and the thumbnail: the
   ring inside a commit would put every earlier revision in every commit. A
   variant merges its *overrides*, not nodes it does not have, and an override
   whose path the base itself changed is a conflict rather than a silent
-  overwrite. Publishing requires a version-2 definition, because the version-1
-  shape carries no author and the authority check would treat an import as the
+  overwrite. An imported version-1 definition always becomes a copy, because that
+  shape carries no author and the authority check would treat it as the
   receiver's own.
-- Packages carry two different signatures and they are not interchangeable:
-  per-commit signatures over each commit's own hash prove **authorship** and
-  are verified against the key the commit names; the envelope signature proves
-  only **who sent the file**. An unsigned commit cannot be exported. Import is
-  fail-closed and never touches a world. Only manifest commits are
-  signature-checked, so import also refuses any object outside the closure those
-  commits reach — an unlisted commit object would otherwise be stored unverified
-  and, because merge-base selection follows `parents`, could put a chosen tree
-  in front of a merge. Signatures are taken only for verified commits and never
-  overwrite one already held.
-- A package range follows every parent, not just the first, and names the
-  ancestors it stops at. The receiver records those as `shallow` so its
-  fail-closed retention walk can tell an incremental package from a corrupt one.
+- Git backups are the only way to share history as a file. An import is untrusted:
+  a version keeps its identity only when its files rebuild the hash it names, keeps
+  its author only when the signature over that hash checks out, and never replaces
+  a signature already held. Extra lines in a Git commit message are normal, not a
+  reason to doubt it. Importing never touches a world.
+- A shortened backup names the ancestors it stops at. They are recorded as
+  `shallow` so the fail-closed retention walk can tell it from a corrupt one.
 
 ## Managed Windows and UI
 
@@ -2595,10 +2590,10 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
 | Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
-| Layer branches/forks/packages | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and persisting only real remaps, and package import refusing a bad object hash or a commit signature that does not match its named author |
+| Layer branches/forks | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and changing only colliding ones, and forks merging back whatever number their source has |
 | History format/Git backups | `npm run test:spaces`; real Git accepting an export and its clone reading back identically, a later export extending an earlier one, a current-only export holding nothing older, importing a shortened copy without losing protection for the full history, Git edits and merges arriving unsigned, newer formats staying viewable and unwritten, bounded index writes, and the frozen samples |
-| Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a remapped fork, and incoming proposals surviving GC until discarded |
-| Prefab history | `npm run test:prefabs`; a commit per revision alongside the still-capped ring, a revision readable past it, forward-moving revert, variant merge-from-base with base-changed conflicts, publish/adopt keeping upstream lineage, and a deleted Prefab's history becoming collectible |
+| Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a fork whose IDs changed, and incoming proposals surviving GC until discarded |
+| Prefab history | `npm run test:prefabs`; a commit per revision alongside the still-capped ring, a revision readable past it, forward-moving revert, variant merge-from-base with base-changed conflicts, sharing and adopting keeping upstream lineage, and a deleted Prefab's history becoming collectible |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
 | Cameras/Flatland/animation/timelines | `npm run test:camera`, `npm run test:input`, and `npm run test:cinematics`; MMO/directional default mapping and custom-binding precedence, right-drag facing ownership with same-frame travel and per-avatar opt-out, Flatland enter/exit/zoom/resize/grounded pose, viewer-only presentation/depth/picking/transform proxies and dependency reload, authored-camera/WebXR suspension, plus cinematic activate/consent, blend, scrub/restore, reverse/loop/seek, and missing-target fallback |
 | Physics solver, joints, contacts | `npm run test:physics` (includes every Physics Lab scenario), `npm run physics:lab`, `npm run test:components`, `npm run test:replication`, `npm run test:navigation`, AI Dev tests, and `npm run build`; then `physics lab spawn all` in a live client: every component `ready`, the physics task never budget-disabled, Reset/Go pads working, and a reload restoring jointed scenarios intact |

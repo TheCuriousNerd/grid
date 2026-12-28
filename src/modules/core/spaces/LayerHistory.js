@@ -32,7 +32,6 @@ export const HISTORY_KIND_WORLD = 'world';
 export const HISTORY_KIND_PREFAB = 'prefab';
 
 const SIGNATURE_PURPOSE = 'grid-history-version';
-const PACKAGE_SIGNATURE_PURPOSE = 'grid-history-package';
 
 // Up to this many objects a tree lists them itself. Above it, the list is cut
 // into groups, so one edit rewrites one group instead of the whole list.
@@ -150,13 +149,9 @@ export function missingHistoryFeatures(object) {
 }
 
 // A signature over a bare hash could be replayed as a signature over anything
-// else that is signed as a bare hash. Both of these name what they are for.
+// else that is signed as a bare hash, so this names what it is for.
 export function versionSignaturePayload(hash) {
     return { purpose: SIGNATURE_PURPOSE, version: hash };
-}
-
-export function packageSignaturePayload(manifest) {
-    return { purpose: PACKAGE_SIGNATURE_PURPOSE, manifest: canonicalize(manifest) };
 }
 
 // FNV-1a. Decides where the object list is cut; not a security boundary.

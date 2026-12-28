@@ -1,5 +1,3 @@
-import { LAYER_HISTORY_PACKAGE_EXTENSION } from '../spaces/LayerHistoryPackage.js';
-
 /** Saving and choosing history backups, shared by worlds and Prefabs. */
 
 export const HISTORY_PREVIEW_NOTE = 'Version history is a preview, so it may still change. '
@@ -115,7 +113,7 @@ export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparin
     return filename;
 }
 
-export function downloadFile(blob, filename) {
+function downloadFile(blob, filename) {
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -132,7 +130,7 @@ export function chooseHistoryFile(signal) {
     return new Promise((resolve) => {
         const input = document.createElement('input');
         input.type = 'file';
-        input.accept = `.zip,${LAYER_HISTORY_PACKAGE_EXTENSION}`;
+        input.accept = '.zip';
         input.hidden = true;
         const finish = (file) => {
             input.remove();

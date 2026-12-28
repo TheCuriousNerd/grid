@@ -9,7 +9,7 @@ import { describeConflict } from './LayerHistoryMerge.js';
 
 // One usage string: the default-case error and the registered help must not
 // drift apart as subcommands are added.
-const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] [--unrelated] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
+const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | incoming | merge <id> <commit> [--ours|--theirs] [--unrelated] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -438,24 +438,6 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     log(`Forked into ${info?.name || `Layer ${forkId}`} (${forkId}).`, 'success');
                     break;
                 }
-                case 'package': {
-                    const layerId = parseLayerId(args[1], { required: false });
-                    requireLayer(api, layerId);
-                    const base = args[2] ? (await resolveCommit(api, layerId, args[2])).hash : null;
-                    const envelope = await api.exportLayerHistoryPackage?.(layerId, {
-                        baseCommit: base
-                    });
-                    const embedded = envelope.assets.filter((asset) => asset.bytes).length;
-                    log(
-                        `Packaged ${envelope.manifest.commits.length} commit(s), `
-                        + `${Object.keys(envelope.objects).length} object(s), `
-                        + `${embedded}/${envelope.assets.length} asset(s) embedded.`,
-                        'success'
-                    );
-                    log(`Head ${envelope.manifest.head.slice(0, 8)}. `
-                        + 'Use the History window to save it to a file.', 'muted');
-                    break;
-                }
                 case 'incoming': {
                     const incoming = api.listIncomingHistory?.() || [];
                     if (!incoming.length) {
@@ -465,7 +447,7 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     log(`Imported history (${incoming.length}):`);
                     for (const entry of incoming) {
                         log(`  ${entry.head.slice(0, 8)}  ${entry.label || '(no label)'}  `
-                            + `from ${userLabel(grid, entry.sourceOwnerPublicKey)}`, 'muted');
+                            + (entry.branch ? `branch ${entry.branch}` : ''), 'muted');
                     }
                     break;
                 }
@@ -691,10 +673,7 @@ export default {
         this.api.checkoutLayerHistory = this.api.checkoutLayerHistory.bind(this);
         this.api.hasUncommittedLayerChanges = this.api.hasUncommittedLayerChanges.bind(this);
         this.api.forkLayer = this.api.forkLayer.bind(this);
-        this.api.exportLayerHistoryPackage = this.api.exportLayerHistoryPackage.bind(this);
-        this.api.importLayerHistoryPackage = this.api.importLayerHistoryPackage.bind(this);
-        this.api.importLayerHistoryPackageFile =
-            this.api.importLayerHistoryPackageFile.bind(this);
+        this.api.importLayerHistoryFile = this.api.importLayerHistoryFile.bind(this);
         this.api.prepareLayerMerge = this.api.prepareLayerMerge.bind(this);
         this.api.mergeLayerCommit = this.api.mergeLayerCommit.bind(this);
         this.api.listIncomingHistory = this.api.listIncomingHistory.bind(this);
@@ -1082,10 +1061,6 @@ export default {
             return await this.manager.forkLayer(sourceLayerId, options);
         },
 
-        async exportLayerHistoryPackage(layerId, options = {}) {
-            return await this.manager.exportLayerHistoryPackage(layerId, options);
-        },
-
         // The layer's history as a zipped Git repository, plus a summary of
         // what is in it to show before it is saved anywhere. `currentOnly`
         // leaves out everything but the latest recorded version.
@@ -1093,12 +1068,9 @@ export default {
             return await this.manager.exportLayerHistoryRepository(layerId, options);
         },
 
-        async importLayerHistoryPackage(rawPackage) {
-            return await this.manager.importLayerHistoryPackage(rawPackage);
-        },
-
-        async importLayerHistoryPackageFile(file) {
-            return await this.manager.importLayerHistoryPackageFile(file);
+        // Reads such a zip into the list of imported history. Changes no world.
+        async importLayerHistoryFile(file) {
+            return await this.manager.importLayerHistoryFile(file);
         },
 
         // Three-way merge against the commit both sides descend from. Preview
@@ -1111,7 +1083,7 @@ export default {
             return await this.manager.mergeLayerCommit(layerId, commitHash, options);
         },
 
-        // Imported packages awaiting review.
+        // Imported history awaiting review.
         listIncomingHistory() {
             return this.manager.listIncomingHistory();
         },

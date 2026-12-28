@@ -1,7 +1,6 @@
 import {
     HISTORY_KIND_PREFAB,
     HISTORY_KIND_WORLD,
-    canonicalize,
     collectAssetHashes,
     commitObject,
     compareTrees,
@@ -9,13 +8,12 @@ import {
     encodeTree,
     entityObject,
     expandTree,
-    hashCanonicalText,
     isHistoryHash,
     missingHistoryFeatures,
-    packageSignaturePayload,
     treeObject,
     versionSignaturePayload
 } from './LayerHistory.js';
+import { originalEntityId } from './LayerHistoryMerge.js';
 import { exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
 import {
     HISTORY_INDEX_FORMAT,
@@ -23,11 +21,6 @@ import {
     LayerHistoryIndex,
     unknownFields
 } from './LayerHistoryIndex.js';
-import {
-    PACKAGE_MAX_ASSET_BYTES,
-    normalizePackage,
-    packageManifest
-} from './LayerHistoryPackage.js';
 import {
     describeSerializedEntity,
     diffEntityObjects,
@@ -51,11 +44,9 @@ const NEWER_FORMAT_MESSAGE =
     'This history was written by a newer version of Grid, so it can be viewed but not changed here';
 
 const INDEX_FIELDS = ['format', 'version', 'needs', 'layers', 'incoming', 'shallow', 'segments'];
-const INCOMING_FIELDS = [
-    'head', 'label', 'importedAt', 'sourceOwnerPublicKey', 'sourceLayerId'
-];
+const INCOMING_FIELDS = ['head', 'label', 'importedAt', 'importId', 'branch'];
 const ENTRY_FIELDS = [
-    'id', 'head', 'branch', 'detached', 'branches', 'checkpoints', 'upstream', 'remap'
+    'id', 'head', 'branch', 'detached', 'branches', 'checkpoints', 'upstream'
 ];
 
 function newHistoryId() {
@@ -69,12 +60,12 @@ function unstoredObjects(pendingWrites) {
     return new Map((pendingWrites || []).map((entry) => [entry.hash, entry.value]));
 }
 
-// Deep exact-id substitution, the same rule the world-snapshot remap uses:
-// entity ids appear as values, and as keys in id-keyed maps.
 function isStoredEntity(object, id) {
     return object?.id === id && typeof object.type === 'string';
 }
 
+// Deep exact-id substitution, the same rule the world-snapshot remap uses:
+// entity ids appear as values, and as keys in id-keyed maps.
 function remapObjectIds(value, idMap) {
     if (typeof value === 'string') return idMap.get(value) || value;
     if (Array.isArray(value)) return value.map((entry) => remapObjectIds(entry, idMap));
@@ -84,30 +75,6 @@ function remapObjectIds(value, idMap) {
         result[idMap.get(key) || key] = remapObjectIds(child, idMap);
     }
     return result;
-}
-
-// Base64 without pulling in a dependency, and without blowing the argument
-// limit on a large asset the way String.fromCharCode(...bytes) would.
-function base64FromBytes(bytes) {
-    if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
-    let binary = '';
-    const CHUNK = 0x8000;
-    for (let index = 0; index < bytes.length; index += CHUNK) {
-        binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK));
-    }
-    return btoa(binary);
-}
-
-function bytesFromBase64(text) {
-    try {
-        if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(text, 'base64'));
-        const binary = atob(text);
-        const bytes = new Uint8Array(binary.length);
-        for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-        return bytes;
-    } catch {
-        return null;
-    }
 }
 
 /**
@@ -287,12 +254,9 @@ export class LayerHistoryStore {
                 head: entry.head,
                 label: String(entry.label || '').slice(0, 80),
                 importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
-                sourceOwnerPublicKey: typeof entry.sourceOwnerPublicKey === 'string'
-                    ? entry.sourceOwnerPublicKey
-                    : null,
-                sourceLayerId: Number.isSafeInteger(entry.sourceLayerId)
-                    ? entry.sourceLayerId
-                    : null,
+                // Which import brought it, and which branch of that it is.
+                importId: typeof entry.importId === 'string' ? entry.importId : null,
+                branch: typeof entry.branch === 'string' ? entry.branch : null,
                 ...unknownFields(entry, INCOMING_FIELDS)
             });
         }
@@ -318,7 +282,7 @@ export class LayerHistoryStore {
         if (!head) {
             return {
                 ...extra, id, head: null, branch: DEFAULT_BRANCH, detached: false,
-                branches: {}, checkpoints, upstream: null, remap: null
+                branches: {}, checkpoints, upstream: null
             };
         }
 
@@ -334,8 +298,7 @@ export class LayerHistoryStore {
             ...extra,
             id,
             checkpoints,
-            upstream: this._normalizeUpstream(entry.upstream),
-            remap: this._normalizeRemap(entry.remap)
+            upstream: this._normalizeUpstream(entry.upstream)
         };
         if (!detached && !BRANCH_NAME_RE.test(branch)) {
             return { head, branch: null, detached: true, branches, ...lineage };
@@ -347,28 +310,11 @@ export class LayerHistoryStore {
     // Where a forked layer came from. Kept so a later merge can find the
     // common ancestor rather than guessing from names.
     _normalizeUpstream(value) {
-        if (!value || typeof value !== 'object') return null;
-        const ownerPublicKey = typeof value.ownerPublicKey === 'string' && value.ownerPublicKey
+        const ownerPublicKey = typeof value?.ownerPublicKey === 'string' && value.ownerPublicKey
             ? value.ownerPublicKey
             : null;
-        if (!ownerPublicKey) return null;
-        return {
-            ownerPublicKey,
-            layerId: Number.isSafeInteger(value.layerId) ? value.layerId : null,
-            commit: isHistoryHash(value.commit) ? value.commit : null
-        };
-    }
-
-    // Original entity id -> the id this layer had to give it. Only actual live
-    // collisions are ever remapped, and the table is what lets a merge
-    // translate back into the ID space both sides share.
-    _normalizeRemap(value) {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-        const remap = {};
-        for (const [from, to] of Object.entries(value)) {
-            if (typeof from === 'string' && from && typeof to === 'string' && to) remap[from] = to;
-        }
-        return Object.keys(remap).length ? remap : null;
+        const commit = isHistoryHash(value?.commit) ? value.commit : null;
+        return ownerPublicKey || commit ? { ownerPublicKey, commit } : null;
     }
 
     getLayerRefs(layerId) {
@@ -381,8 +327,7 @@ export class LayerHistoryStore {
             detached: entry.detached === true,
             branches: { ...entry.branches },
             checkpoints: (entry.checkpoints || []).map((checkpoint) => ({ ...checkpoint })),
-            upstream: entry.upstream ? { ...entry.upstream } : null,
-            remap: entry.remap ? { ...entry.remap } : null
+            upstream: entry.upstream ? { ...entry.upstream } : null
         };
     }
 
@@ -682,8 +627,7 @@ export class LayerHistoryStore {
                     ...(previous?.checkpoints || [])
                 ]
                 : previous?.checkpoints || [],
-            upstream: previousEntry?.upstream || null,
-            remap: previousEntry?.remap || null
+            upstream: previousEntry?.upstream || null
         };
         this._retain = new Set(previousRetain);
         this._retain.add(commitEncoded.hash);
@@ -718,8 +662,7 @@ export class LayerHistoryStore {
     // The author's signature over the commit's own hash. Not stored inside the
     // commit: a signature over bytes cannot live in those bytes. Signing is
     // best effort locally — an identity-less runtime still gets history — but
-    // an unsigned commit cannot be packaged, because nothing would prove who
-    // wrote it.
+    // an import of it says that nothing proves who wrote it.
     async _signCommit(commitHash, authorPublicKey) {
         const crypto = this._crypto();
         if (!crypto?.sign || !authorPublicKey) return null;
@@ -1124,24 +1067,16 @@ export class LayerHistoryStore {
         });
     }
 
-    // Record where a layer came from, for a fork that had to write its own
-    // root commit because some IDs collided and had to be remapped.
-    setLineage(layerId, { upstream = null, remap = null }) {
+    // Record where a layer came from, for a fork that wrote its own first version.
+    setLineage(layerId, { upstream = null }) {
         return this._queueRefMutation(async () => await this._mutateRefs(layerId, (current) => (
-            current
-                ? {
-                    ...current,
-                    upstream: this._normalizeUpstream(upstream),
-                    remap: this._normalizeRemap(remap)
-                }
-                : null
+            current ? { ...current, upstream: this._normalizeUpstream(upstream) } : null
         )));
     }
 
-    // Start a layer's history at an existing commit — the fork case. The
-    // upstream record and the remap table are the lineage a later merge needs.
+    // Start a layer's history at an existing commit — the fork case.
     adoptHistory(layerId, {
-        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null, remap = null
+        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null
     }) {
         return this._queueRefMutation(async () => {
             if (!await this.readCommit(commit)) {
@@ -1154,8 +1089,7 @@ export class LayerHistoryStore {
                 detached: false,
                 branches: { ...branches, [branch]: commit },
                 checkpoints: current?.checkpoints || [],
-                upstream: this._normalizeUpstream(upstream),
-                remap: this._normalizeRemap(remap)
+                upstream: this._normalizeUpstream(upstream)
             }));
         });
     }
@@ -1212,42 +1146,15 @@ export class LayerHistoryStore {
     }
 
     /**
-     * Rewrite a tree into this layer's ID space.
+     * Rewrite a tree's object ids, so copies of one object line up.
      *
-     * A fork that had to remap colliding IDs holds the same objects under
-     * different names. Merging across that boundary means rewriting the
-     * incoming entity objects — their own `id` field and any internal
-     * references — which changes their hashes, so new objects are produced.
-     * They are cached rather than written: a merge preview must not leave
-     * anything behind, and the commit path writes what it keeps.
+     * That changes the objects themselves (their own `id` and any reference to
+     * a renamed one), so new ones are produced. They are cached rather than
+     * written: a merge preview must not leave anything behind, and the commit
+     * path writes what it keeps.
      */
-    async translateTree(tree, ...renames) {
-        const steps = renames.map((step) => (step instanceof Map ? step : new Map(Object.entries(step || {}))));
-        const remap = {};
-        for (const id of new Set(steps.flatMap((step) => [...step.keys()]))) {
-            const target = steps.reduce((current, step) => step.get(current) || current, id);
-            if (target !== id) remap[id] = target;
-        }
-        return this._translateTree(tree, remap);
-    }
-
-    // The version a history started from, following its own side of any merge.
-    // Null when it reaches further back than this computer has.
-    async firstVersion(head) {
-        const seen = new Set();
-        for (let hash = head; isHistoryHash(hash) && !seen.has(hash);) {
-            seen.add(hash);
-            const commit = await this.readObject(hash);
-            if (!commit) return null;
-            if (!commit.parents?.length) return { hash, commit };
-            [hash] = commit.parents;
-        }
-        return null;
-    }
-
-    async _translateTree(tree, remap) {
-        if (!remap || !Object.keys(remap).length) return { tree, pendingWrites: [] };
-        const idMap = new Map(Object.entries(remap));
+    async translateTree(tree, idMap) {
+        if (!idMap?.size) return { tree, pendingWrites: [] };
         const entities = {};
         const pendingWrites = [];
 
@@ -1278,6 +1185,35 @@ export class LayerHistoryStore {
             }),
             pendingWrites
         };
+    }
+
+    // Which of these objects, by original id, some version up to `head` held.
+    async everHeld(head, ids) {
+        const wanted = new Set([...ids].map(originalEntityId));
+        const held = new Set();
+        if (!wanted.size) return held;
+        for (const hash of (await this._ancestorDistances(head)).keys()) {
+            const tree = await this.readTree((await this.readObject(hash))?.tree);
+            for (const id of Object.keys(tree?.entities || {}).map(originalEntityId)) {
+                if (wanted.delete(id)) held.add(id);
+            }
+            if (!wanted.size) break;
+        }
+        return held;
+    }
+
+    // The version a history started from, following its own side of any merge.
+    // Null when it reaches further back than this computer has.
+    async firstVersion(head) {
+        const seen = new Set();
+        for (let hash = head; isHistoryHash(hash) && !seen.has(hash);) {
+            seen.add(hash);
+            const commit = await this.readObject(hash);
+            if (!commit) return null;
+            if (!commit.parents?.length) return { hash, commit };
+            [hash] = commit.parents;
+        }
+        return null;
     }
 
     /**
@@ -1345,14 +1281,9 @@ export class LayerHistoryStore {
 
     // --- incoming proposals -----------------------------------------------
 
-    // An imported package's head, recorded as a ref. Two reasons, and both
-    // matter: it keeps the imported objects reachable so blob GC cannot
-    // collect a proposal before it is reviewed, and it is the list the review
-    // UI reads.
-    recordIncoming(entry) {
-        return this._queueRefMutation(() => this._recordIncomingNow([entry]));
-    }
-
+    // An imported branch, recorded as a ref. Two reasons, and both matter: it
+    // keeps the imported objects reachable so blob GC cannot collect a proposal
+    // before it is reviewed, and it is the list the review UI reads.
     async _recordIncomingNow(entries) {
         const heads = new Set(entries.map(({ head }) => head));
         const incoming = (this.refs.incoming || []).filter(({ head }) => !heads.has(head));
@@ -1360,16 +1291,14 @@ export class LayerHistoryStore {
             head: entry.head,
             label: String(entry.label || '').slice(0, 80),
             importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
-            sourceOwnerPublicKey: entry.sourceOwnerPublicKey || null,
-            sourceLayerId: Number.isSafeInteger(entry.sourceLayerId) ? entry.sourceLayerId : null,
-            // Set for a Git import: which import, and which branch of it.
-            ...(entry.importId ? { importId: entry.importId, branch: entry.branch ?? null } : {})
+            importId: entry.importId,
+            branch: entry.branch ?? null
         })));
         const previous = this.refs.incoming;
         const previousRetain = this._retain;
         const previousShallow = this.refs.shallow;
         this.refs.incoming = incoming.slice(0, INCOMING_LIMIT);
-        // An incremental package stops at an ancestor it deliberately left
+        // A shortened backup stops at an ancestor it deliberately left
         // out. Recording those boundaries is what lets the retention walk
         // tell "absent by design" from "missing", which it otherwise has
         // to treat as corruption and refuse. Only what this computer does not
@@ -1423,288 +1352,6 @@ export class LayerHistoryStore {
             }
             return true;
         });
-    }
-
-    // --- packaging --------------------------------------------------------
-
-    // Every object a set of commits reaches, as canonical text keyed by hash,
-    // plus the asset hashes those objects reference.
-    async _collectPackageObjects(commitHashes) {
-        const objects = {};
-        const assets = new Set();
-        for (const commitHash of commitHashes) {
-            const commitText = await this._readObjectText(commitHash);
-            const commit = await this.readObject(commitHash);
-            if (!commitText || !commit) throw new Error(`Commit ${commitHash} is unreadable`);
-            objects[commitHash] = commitText;
-
-            const { tree, groups } = await this._readTreeParts(commit.tree);
-            if (!tree || missingHistoryFeatures(commit).length) {
-                throw new Error(`Version ${commitHash.slice(0, 8)} cannot be fully read here`);
-            }
-            for (const hash of [commit.tree, ...groups]) {
-                objects[hash] ??= await this._readObjectText(hash);
-            }
-            collectAssetHashes(tree.components ?? [], assets);
-
-            for (const entityHash of Object.values(tree.entities || {})) {
-                if (objects[entityHash]) continue;
-                const entityText = await this._readObjectText(entityHash);
-                const entity = await this.readObject(entityHash);
-                if (!entityText || !entity) throw new Error(`Object ${entityHash} is unreadable`);
-                objects[entityHash] = entityText;
-                collectAssetHashes(entity, assets);
-            }
-        }
-        return { objects, assets };
-    }
-
-    // Canonical bytes for a stored object. Re-encoding the parsed value is
-    // exact by construction: canonical form is a fixed point.
-    async _readObjectText(hash) {
-        const value = await this.readObject(hash);
-        return value === null ? null : canonicalize(value);
-    }
-
-    /**
-     * The commits between an exclusive base and an inclusive tip.
-     *
-     * Every parent, not just the first: a merge commit's second side is real
-     * history, and a package that shipped only the first-parent spine would
-     * name trees whose entity blobs it never carried. Returns the commits and
-     * the parents the range stops at — a receiver has to be told which
-     * ancestors are absent by design rather than missing.
-     *
-     * An unreadable commit is an error, not the end of the chain. Ending
-     * quietly would let a transient read failure ship a truncated package that
-     * looks complete and is signed as such.
-     */
-    async commitRange(head, baseCommit = null, { limit = 500 } = {}) {
-        const range = [];
-        const included = new Set();
-        const boundaries = new Set();
-        const pending = [head];
-
-        while (pending.length > 0 && range.length < limit) {
-            const hash = pending.shift();
-            if (!isHistoryHash(hash) || included.has(hash)) continue;
-            if ((baseCommit && hash === baseCommit) || this.refs.shallow?.includes(hash)) {
-                boundaries.add(hash);
-                continue;
-            }
-            const commit = await this.readObject(hash);
-            if (!commit) throw new Error(`Commit ${hash.slice(0, 8)} is missing or unreadable`);
-            included.add(hash);
-            range.push(hash);
-            for (const parent of Array.isArray(commit.parents) ? commit.parents : []) {
-                if (isHistoryHash(parent)) pending.push(parent);
-            }
-        }
-
-        for (const hash of pending) {
-            if (isHistoryHash(hash) && !included.has(hash)) boundaries.add(hash);
-        }
-        return { commits: range, boundaries: [...boundaries].filter((hash) => !included.has(hash)) };
-    }
-
-    /**
-     * Build a portable package for a commit range.
-     *
-     * Refuses to export a commit whose author signature is missing: without it
-     * the receiver has a content hash and a name, which together prove nothing
-     * about who wrote the commit.
-     */
-    async exportPackage({
-        layerId = null,
-        head,
-        baseCommit = null,
-        label = '',
-        exportedAt = Date.now(),
-        embedAssets = true,
-        maxAssetBytes = PACKAGE_MAX_ASSET_BYTES,
-        ownerPublicKey = null
-    }) {
-        const { commits, boundaries } = await this.commitRange(head, baseCommit);
-        if (!commits.length) throw new Error('There is nothing to package');
-
-        const { objects, assets } = await this._collectPackageObjects(commits);
-
-        const signatures = {};
-        for (const commitHash of commits) {
-            const signature = this._signatures.get(commitHash);
-            if (!signature) {
-                throw new Error(
-                    `Commit ${commitHash.slice(0, 8)} is unsigned and cannot be packaged`
-                );
-            }
-            signatures[commitHash] = signature;
-        }
-
-        const packagedAssets = [];
-        let embeddedBytes = 0;
-        const storage = this._storage();
-        for (const hash of [...assets].sort()) {
-            let bytes = null;
-            let size = null;
-            if (embedAssets && storage?.loadBlob) {
-                try {
-                    const blob = await storage.loadBlob(hash);
-                    if (blob) {
-                        const buffer = new Uint8Array(await blob.arrayBuffer());
-                        size = buffer.byteLength;
-                        // Base64 grows by a third; budget against the encoded
-                        // size, which is what actually lands in the file.
-                        if (embeddedBytes + Math.ceil(size * 4 / 3) <= maxAssetBytes) {
-                            bytes = base64FromBytes(buffer);
-                            embeddedBytes += bytes.length;
-                        }
-                    }
-                } catch (error) {
-                    console.warn(`[Spaces] Could not embed asset ${hash}:`, error);
-                }
-            }
-            packagedAssets.push({ hash, bytes, size });
-        }
-
-        const manifest = packageManifest({
-            head,
-            commits,
-            baseCommit,
-            boundaries,
-            sourceOwnerPublicKey: ownerPublicKey,
-            sourceLayerId: layerId,
-            exportedAt,
-            label
-        });
-
-        let envelopeSignature = null;
-        const crypto = this._crypto();
-        if (crypto?.sign) {
-            try {
-                const signed = await crypto.sign(packageSignaturePayload(manifest));
-                if (signed?.signature && signed.signer) {
-                    envelopeSignature = { signature: signed.signature, signer: signed.signer };
-                }
-            } catch (error) {
-                console.warn('[Spaces] Could not sign the history package envelope:', error);
-            }
-        }
-
-        return {
-            manifest,
-            objects,
-            signatures,
-            assets: packagedAssets,
-            envelopeSignature
-        };
-    }
-
-    /**
-     * Verify and store a package's objects.
-     *
-     * Three checks, in order, all fail-closed:
-     *   1. Every object's bytes hash to the key it is filed under, so nothing
-     *      can be smuggled in under an innocent hash.
-     *   2. Every commit carries a signature by the key the commit itself names
-     *      as its author. This is the authorship proof; the envelope signature
-     *      only says who sent the file.
-     *   3. The manifest's commit list matches what the objects actually
-     *      contain, so the file cannot understate what it carries.
-     *
-     * Nothing is written until all of them pass.
-     */
-    importPackage(rawPackage) {
-        // Queued with every other write: it stores blobs and mutates the
-        // shared signature map, and a concurrent ref mutation rebuilds that
-        // map filtered by retention — which cannot include an import that
-        // has not been recorded as incoming yet.
-        return this._enqueueWrite(() => this._importPackageNow(rawPackage));
-    }
-
-    async _importPackageNow(rawPackage) {
-        const parsed = normalizePackage(rawPackage);
-        if (!parsed) throw new Error('This is not a valid layer history package');
-
-        for (const [hash, text] of Object.entries(parsed.objects)) {
-            if (await hashCanonicalText(text) !== hash) {
-                throw new Error(`Package object ${hash.slice(0, 8)} does not match its hash`);
-            }
-        }
-
-        const commits = new Map();
-        for (const commitHash of parsed.manifest.commits) {
-            const text = parsed.objects[commitHash];
-            if (!text) throw new Error(`Package is missing commit ${commitHash.slice(0, 8)}`);
-            let commit;
-            try {
-                commit = JSON.parse(text);
-            } catch {
-                throw new Error(`Package commit ${commitHash.slice(0, 8)} is malformed`);
-            }
-            if (!isHistoryHash(commit?.tree) || !parsed.objects[commit.tree]) {
-                throw new Error(`Package commit ${commitHash.slice(0, 8)} is missing its tree`);
-            }
-            const signature = parsed.signatures[commitHash];
-            const verified = await this.verifyCommitSignature(
-                commitHash, signature, commit.authorPublicKey
-            );
-            if (!verified) {
-                throw new Error(
-                    `Commit ${commitHash.slice(0, 8)} is not signed by the author it names`
-                );
-            }
-            commits.set(commitHash, commit);
-        }
-
-        const trees = await this._verifyPackageTrees(parsed, commits);
-        const tree = trees.get(parsed.manifest.head)?.tree;
-        // Only the manifest's commits were signature-checked, so nothing else
-        // may ride along. An object outside that closure would be stored
-        // unverified, and a commit smuggled in this way is reachable through
-        // `parents` — which is enough to put a chosen tree in front of
-        // findMergeBase and make our own edits look unchanged.
-        const expected = this._packageObjectClosure(commits, trees);
-        for (const hash of Object.keys(parsed.objects)) {
-            if (!expected.has(hash)) {
-                throw new Error(
-                    `Package carries object ${hash.slice(0, 8)}, which no signed commit reaches`
-                );
-            }
-        }
-
-        // Everything checked out; now write.
-        for (const [hash, text] of Object.entries(parsed.objects)) {
-            await this._storeEncoded({ hash, text, value: JSON.parse(text) });
-        }
-        // Signatures only for the commits just verified, and never over one we
-        // already hold: a package is an untrusted file, and replacing our own
-        // commit's signature with a forged one would make our next export
-        // unimportable by anyone, permanently and with no way to re-sign.
-        for (const commitHash of commits.keys()) {
-            if (this._signatures.has(commitHash)) continue;
-            this._signatures.set(commitHash, parsed.signatures[commitHash]);
-        }
-
-        const missingAssets = [];
-        for (const asset of parsed.assets) {
-            if (!asset.bytes) {
-                missingAssets.push(asset.hash);
-                continue;
-            }
-            const stored = await this._storeAssetBytes(asset);
-            if (!stored) missingAssets.push(asset.hash);
-        }
-
-        return {
-            manifest: parsed.manifest,
-            head: parsed.manifest.head,
-            boundaries: parsed.manifest.boundaries || [],
-            commits: [...commits.keys()],
-            objectCount: Object.keys(parsed.objects).length,
-            entityCount: Object.keys(tree?.entities || {}).length,
-            missingAssets,
-            envelopeSignature: parsed.envelopeSignature
-        };
     }
 
     // --- Git repositories ---------------------------------------------------
@@ -1811,71 +1458,22 @@ export class LayerHistoryStore {
         });
     }
 
-    // Every object the manifest's commits reach: the commits, their trees, and
-    // the entity blobs those trees name. A parent outside the package is a
-    // boundary, not a member — an incremental package deliberately stops
-    // somewhere.
-    _packageObjectClosure(commits, trees) {
-        const expected = new Set(commits.keys());
-        for (const [commitHash, commit] of commits) {
-            const { tree, groups } = trees.get(commitHash);
-            expected.add(commit.tree);
-            for (const hash of [...groups, ...Object.values(tree.entities)]) expected.add(hash);
-        }
-        return expected;
-    }
-
-    async _verifyPackageTrees(parsed, commits) {
-        const read = (hash) => {
-            try {
-                return parsed.objects[hash] ? JSON.parse(parsed.objects[hash]) : null;
-            } catch {
-                return null;
-            }
-        };
-        const trees = new Map();
-        for (const [commitHash, commit] of commits) {
-            const short = commitHash.slice(0, 8);
-            const root = read(commit.tree);
-            const missing = [...missingHistoryFeatures(commit), ...missingHistoryFeatures(root)];
-            if (root && missing.length) {
-                throw new Error(`Version ${short} needs a newer Grid (${missing.join(', ')})`);
-            }
-            const { tree, groups } = root ? await expandTree(root, read) : { tree: null };
-            if (!tree) throw new Error(`Package tree for ${short} is malformed`);
-            // One world has one stored form. A second way to write it would let
-            // a package name objects a rebuilt tree does not.
-            if ((await encodeTree(tree)).root.hash !== commit.tree) {
-                throw new Error(`Package tree for ${short} is malformed`);
-            }
-            for (const entityHash of Object.values(tree.entities)) {
-                if (!parsed.objects[entityHash]) {
-                    throw new Error(`Package is missing object ${String(entityHash).slice(0, 8)}`);
-                }
-            }
-            trees.set(commitHash, { tree, groups });
-        }
-        return trees;
-    }
-
     // Bytes go through the ordinary blob upload, which verifies them against
-    // the hash they claim. A package cannot introduce bytes that lie about
-    // what they are, so no package-specific transfer capability is needed.
+    // the hash they claim. A backup cannot introduce bytes that lie about what
+    // they are.
     async _storeAssetBytes(asset) {
         const storage = this._storage();
         if (!storage?.saveBlob) return false;
         try {
             if (await storage.hasBlob?.(asset.hash)) return true;
-            const bytes = asset.data || bytesFromBase64(asset.bytes);
-            if (!bytes) return false;
             const saved = await storage.saveBlob(
                 asset.hash,
-                new Blob([bytes], { type: 'application/octet-stream' }),
+                new Blob([asset.data], { type: 'application/octet-stream' }),
                 { name: asset.hash }
             );
             return saved !== false;
         } catch (error) {
-            console.warn(`[Spaces] Could not store packaged asset ${asset.hash}:`, error);
+            console.warn(`[Spaces] Could not store imported asset ${asset.hash}:`, error);
             return false;
         }
     }
@@ -1954,21 +1552,15 @@ export class LayerHistoryStore {
         return comparable(this.refs.layers[layerId]) === comparable(entry);
     }
 
-    // `idMap` lists objects that had to change id on the way back.
-    restoreHistory(layerId, saved, { idMap = null } = {}) {
+    restoreHistory(layerId, saved) {
         const entry = saved?.entry && this._normalizeLayerEntry(saved.entry);
         if (!entry) return Promise.resolve(false);
         return this._enqueueWrite(async () => {
             if (this.normalizeKey(layerId) === null) throw new Error('Malformed history key');
             if (!this.loaded && !this.unreadable) await this.load();
             // Still here when the delete could not remove it.
-            if (!idMap?.size && this._isSameEntry(layerId, entry)) return true;
+            if (this._isSameEntry(layerId, entry)) return true;
             this._assertWritable();
-            if (idMap?.size) {
-                const earlier = Object.entries(entry.remap || {})
-                    .map(([from, to]) => [from, idMap.get(to) || to]);
-                entry.remap = { ...Object.fromEntries(idMap), ...Object.fromEntries(earlier) };
-            }
             const previousEntry = this.refs.layers[layerId];
             const previousRetain = this._retain;
             const previousSignatures = this._signatures;
@@ -2019,12 +1611,12 @@ export class LayerHistoryStore {
         }
 
         // An imported proposal is a ref too: without this, blob GC would
-        // collect a package the moment it landed and before it was reviewed.
+        // collect an import the moment it landed and before it was reviewed.
         for (const entry of incoming) {
             if (isHistoryHash(entry?.head)) pending.push(entry.head);
         }
 
-        // Ancestors an imported incremental package stopped at. They were never
+        // Ancestors an imported shortened backup stopped at. They were never
         // received, so reading them is expected to fail — that is not the
         // corruption the walk otherwise refuses to work around.
         const shallow = new Set(this.refs.shallow || []);

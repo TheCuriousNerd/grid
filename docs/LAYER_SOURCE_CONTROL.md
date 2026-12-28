@@ -4,11 +4,11 @@ Status: **Implemented**, phases 1-5, and labelled **Preview** in the history
 window, the backup dialog, and Help. The label is for people; the stored format
 already follows the compatibility rules below. Personal layers have a durable, browsable
 commit history with semantic diffs, selective apply, per-object/per-component
-revert, branches, ID-preserving forks, portable signed packages, and three-way
+revert, branches, ID-preserving forks, signed Git backups, and three-way
 merge with explicit conflicts. Prefab definitions have commit-backed history on
 the same object store, with the twenty-snapshot ring kept as the
 rollback-compatible projection, variant merge-from-base, linked-instance pull
-diffs, and signed publish/pull.
+diffs, and signed backups that can be shared.
 
 Tracking issue: [#251](https://github.com/TheCuriousNerd/grid/issues/251). The
 original investigation lives in the closed draft PR #200.
@@ -130,10 +130,8 @@ Per identity, in `layer_versions_<key16>.json` (Prefabs: their own prefix):
 { format: "grid-history-index", version: 1, needs?: [...],
   layers: { "<layerId>": { id, head, branch, detached, branches: { main: hash },
                            checkpoints: [{ commit, createdAt, automatic }],
-                           upstream: { ownerPublicKey, layerId, commit } | null,
-                           remap: { "<originalId>": "<localId>" } | null } },
-  incoming: [{ head, label, importedAt, sourceOwnerPublicKey, sourceLayerId,
-               importId?, branch? }],
+                           upstream: { ownerPublicKey, commit } | null } },
+  incoming: [{ head, label, importedAt, importId, branch }],
   shallow: ["<commitHash>", ...],
   segments: [0, 3] }
 ```
@@ -148,9 +146,9 @@ and beside it, one `layer_versions_<key16>_s<n>.json` per named segment:
 
 The symbolic current branch is persisted, and a detached head is represented
 explicitly (`detached: true`, `branch: null`) rather than inferred from a
-missing field. `upstream` and `remap` are fork lineage; `incoming` is the
+missing field. `upstream` is fork lineage; `incoming` is the
 imported-proposal review queue, which is also a retention root; `shallow` names
-ancestors an incremental package deliberately left out, so the retention walk
+ancestors a shortened backup deliberately left out, so the retention walk
 stops there instead of reading their absence as corruption — plain strings, not
 `{ hash }` records, precisely so blob GC does not try to keep them alive.
 
@@ -183,11 +181,15 @@ draft of this format. They are not read or changed.
 
 ### Checkpoints
 
-A checkpoint is a version recorded automatically: when a world save is made, and
-before a restore or branch switch replaces unrecorded work. It hangs off the head
-it was taken from without moving it, so the branch holds only what a person
-recorded. Past 30 automatic ones the oldest are dropped back to 20;
-`keepLayerCheckpoint` exempts one.
+A checkpoint is a version recorded automatically: when a world save is made or
+saved over, and before a restore, a branch switch or loading a saved world replaces
+unrecorded work. It hangs off the head it was taken from without moving it, so the
+branch holds only what a person recorded. Past 30 automatic ones the oldest are
+dropped back to 20; `keepLayerCheckpoint` exempts one.
+
+Saving over a world save first puts the old one in the history of the layer it was
+made from, unless it is already the latest state there. A save without such a layer
+(made while visiting, imported, or from a layer since deleted) goes to Trash instead.
 
 ### Git repositories
 
@@ -207,11 +209,18 @@ assets/<sha256>.<ext>                    attached files
 
 What Git has no place for travels in commit-message trailers (`Grid-Version`,
 `Grid-Meta`, `Grid-Signature`), not in a file, because a file that every version
-changes would conflict on every Git merge.
+changes would conflict on every Git merge. Other tools add lines there too, such as
+a sign-off or a change id. Those are ignored: a version is recognized by its hash,
+not by how its message looks. The text Grid writes is already tidied the way Git
+tidies a message it amends, with the original kept in `Grid-Meta` when they differ.
+
+An object's file is named after its id, including the `~` of a copy
+(`<original>~<8 hex>.json`). An id a file system could trip over gets a hashed name.
 
 - **Exports are deterministic**, so a later one continues an earlier one. The
   layout, the constant files, and the trailers are therefore frozen;
-  `test/fixtures/history/` pins the resulting Git ids. The exception is an
+  `test/fixtures/history/` pins the resulting Git ids for a world, copied layers,
+  and a Prefab. The exception is an
   attached file that was missing during one export and present in the next.
 - **Reading back rebuilds and compares hashes.** A match is the original
   version, and keeps its author only if the signature verifies. Anything edited
@@ -237,8 +246,7 @@ changes would conflict on every Git merge.
   other. The version's message, author keys, and the ids of the versions before
   it do remain.
 - **Import accepts** a zipped clone (loose or packed, any branches) and a site's
-  "Download ZIP", which has only the latest files. It lands in the review queue
-  like a package. **Open as new layer** brings all its branches, unless the
+  "Download ZIP", which has only the latest files. It lands in the review queue. **Open as new layer** brings all its branches, unless the
   original objects are still loaded: their ids then have to change, so the copy
   starts a history of its own.
 - **A file that is too large leaves a plain-text note**, never a Git LFS pointer.
@@ -261,7 +269,7 @@ changes would conflict on every Git merge.
 | Commit | `spaces.api.commitLayer(layerId, { message })`, `layer commit`, the history window |
 | Checkpoint | Automatic; `spaces.api.listLayerCheckpoints/keepLayerCheckpoint/deleteLayerCheckpoint`, the window's Keep and Delete |
 | What can be opened | `spaces.api.inspectLayerCommitAccess(hash)` |
-| Git backup | `spaces.api.exportLayerHistoryRepository(layerId)` and `importLayerHistoryPackageFile(file)`, the window's Back up…/Import… |
+| Git backup | `spaces.api.exportLayerHistoryRepository(layerId)` and `importLayerHistoryFile(file)`, the window's Back up…/Import… |
 | History | `spaces.api.listLayerCommits(layerId)`, `layer history`, the history window |
 | Change summary | `spaces.api.summarizeLayerCommit(hash)` — added/removed/changed objects plus space-component and layer-metadata flags |
 | Semantic diff | `spaces.api.diffLayerCommit(hash, base?)` and `diffLayerAgainstCommit(layerId, hash)`, `layer diff`, the window's Show changes |
@@ -271,7 +279,6 @@ changes would conflict on every Git merge.
 | Branches | `spaces.api.listLayerBranches/createLayerBranch/deleteLayerBranch`, `layer branch`, the window's picker |
 | Checkout | `spaces.api.checkoutLayerHistory(layerId, branchOrCommit, { force })`, `layer checkout` |
 | Fork | `spaces.api.forkLayer(sourceLayerId, { commit, name })`, `layer fork`, the window's Fork |
-| Package | `spaces.api.exportLayerHistoryPackage/importLayerHistoryPackage(File)`, `layer package`, the window's Package…/Import… |
 | Merge | `spaces.api.prepareLayerMerge(layerId, hash)` then `mergeLayerCommit(layerId, hash, { resolutions })`, `layer merge`, the window's Merge |
 | Review queue | `spaces.api.listIncomingHistory/discardIncomingHistory`, `layer incoming`, the window's Imported history section |
 
@@ -320,7 +327,7 @@ the same reason checkout does: the forward commit a revert records captures the
 *reverted* state, so work that was never recorded has nothing to come back
 from.
 
-### Branches, forks, and packages (Phase 3)
+### Branches, forks, and sharing (Phase 3)
 
 **Branches** are named refs on the same DAG. Checkout *moves head* rather than
 recording a commit — checking out `main` and committing has to extend `main`,
@@ -339,64 +346,31 @@ Only IDs that actually collide with something already reserved are remapped
 IDs the moment they load). A remapped object is called `<original>~<copy>`, where
 `<copy>` is eight hex digits; a copy of a copy still names the first original. That
 is what a merge matches by, so it works in any backup, on any computer, without a
-table having to travel along. The fork's own ref entry also keeps its table.
+table having to travel along.
 When nothing had to change, the fork adopts the source commit itself as its
 head — the most exact lineage there is. Otherwise its first version says
-`forkedFrom: { ownerPublicKey, layerId, commit }`. A layer being visited is a read-only
+`forkedFrom: { ownerPublicKey, commit }`. There is no layer number in it: those are
+reused, and differ between computers. A layer being visited is a read-only
 fork source: what gets forked is the signed snapshot its owner already sent.
 
-**Packages** are portable `.grid-history` files carrying a commit range: the
-commit, tree, and entity objects, per-commit signatures, and optionally the
-asset bytes those objects reference. Two signatures do two different jobs, and
-conflating them is the mistake the format is shaped to avoid:
+**Sharing** history is handing over a Git backup; there is no second file format.
+What arrives is trusted only as far as it can be checked:
 
-- **Per-commit signatures prove authorship.** Each is the commit author's
-  signature over that commit's own content hash and a label saying it is a
-  history version, so it cannot pass for a signature on something else. It is kept beside the objects
-  because a signature over bytes cannot live inside those bytes. Import
-  verifies every one against the key the commit itself names and refuses the
-  whole package if any fails. A content hash alone proves only that bytes are
-  intact — anyone can assemble bytes claiming someone else's authorship. An
-  unsigned commit cannot be exported at all.
-- **The envelope signature proves delivery** — who assembled and sent this
-  file, over the exact commit set it carries. It says nothing about authorship.
+- **A version's signature proves its author.** It covers that version's own hash
+  and a label saying it is a history version, so it cannot pass for a signature on
+  something else. A hash alone proves only that bytes are intact: anyone can
+  assemble bytes claiming someone else's authorship. A version without a valid
+  signature still opens, and is marked.
+- **Every object is hashed on arrival,** and a version keeps its identity only when
+  the files rebuild exactly the version it names. Otherwise it is a new, unsigned
+  version made in Git.
+- **An import never replaces a signature already held here.** A forged one over your
+  own version would make every later backup of yours look unsigned.
+- **Attached files are stored under the hash of their bytes,** so they cannot lie
+  about what they are. Ones that did not come along are reported.
 
-Import verifies, in order and fail-closed: every object's bytes hash to the key
-it is filed under; every commit the manifest names is signed by the author that
-commit names; and **nothing else rides along** — an object outside the closure
-those commits reach is refused. That last check is what makes the authorship
-proof real. Only manifest commits are signature-checked, so an unlisted commit
-object stored alongside them would be believed without one, and because
-`_ancestorDistances` follows `parents`, it would also be eligible as a merge
-base — a base with chosen content makes your own edits look unchanged, so the
-attacker's values win with no conflict raised.
-
-A package also cannot replace a signature the importer already holds. Signatures
-are taken only for the commits just verified, and never over one already
-recorded: overwriting your own commit's signature with a forged one would make
-every later export of yours unimportable by anyone, permanently, with no path to
-re-sign.
-
-Nothing is written until every check passes, and importing never touches a world
-— it makes the commits *readable* so the owner can diff and apply what they
-want, with authority unchanged.
-
-A range stops at the ancestors it deliberately leaves out, and the manifest
-names them. Without that, a receiver's retention walk — which fails closed on a
-missing object, exactly as it should — cannot tell an incremental package from a
-corrupt one, and the two most natural sharing flows (`layer package <id> <base>`
-and a package whose head is a merge commit) both failed *after* their objects
-were written. Those boundaries are recorded with the import, so the walk stops
-there instead. A range also follows **every** parent, not just the first: a merge
-commit's second side is real history, and shipping only the first-parent spine
-would name trees whose entity blobs never travelled.
-
-Assets are embedded as bytes rather than as a capability: Grid's blob upload
-path already verifies bytes against the hash they claim, so an embedded asset
-cannot lie about what it is, and a source-space-bound share capability would
-not survive being stripped from canonical history anyway. Assets past the byte
-budget are named but not embedded, and import reports them as missing rather
-than pretending they arrived.
+Importing never touches a world. It makes the versions readable, so the owner can
+compare them and take what they want, with authority unchanged.
 
 ### Merge and review (Phase 4)
 
@@ -429,11 +403,17 @@ The **merge base** is the commit both sides descend from, chosen by smallest
 combined distance with the hash as a tie-break so a criss-cross history picks
 the same base every time. When the histories are disjoint — exactly what
 happens when colliding IDs forced a fork to write its own root commit — the
-`upstream.commit` the fork recorded stands in, provided it really is an
-ancestor of the incoming side. Failing that, the fork's first version does,
-whichever side is the fork: someone who forked your layer while visiting has no
-version of yours, but their first one is what your layer held at that moment. It
-counts only when its `forkedFrom` names this layer and the two share objects.
+version the fork says it was made from stands in, provided the other side really
+descends from it. Failing that, the fork's first version does, whichever side is
+the fork: someone who forked your layer while visiting has no version of yours, but
+their first one is what your layer held at that moment. It counts only when its
+`forkedFrom` names the other side's owner and the two share objects.
+
+Two things keep that stand-in honest. An object in it that the source never
+recorded is left out, because its absence there is not a deletion. And a version of
+the source from before the fork was made is not merged against it, because that
+would quietly take the fork back to an older state; the differences are asked about
+instead.
 
 Copies are then renamed to the names this layer uses, in the base and the incoming
 tree, including `id` fields and references between objects. When one side holds
@@ -455,7 +435,7 @@ would be the one mistake nobody can see in the result. Resolutions are per
 conflict (`ours` / `theirs`), and taking only part of a proposal through the
 phase 2 checkboxes is an equally valid answer.
 
-An imported package is recorded as an **incoming ref**. That does two things:
+Each imported branch is recorded as an **incoming ref**. That does two things:
 it keeps blob GC from collecting a proposal before anyone reviews it, and it is
 the list the review UI reads. Discarding a proposal drops the ref and lets its
 objects become collectible.
@@ -508,7 +488,7 @@ checkpoint badge. **Show changes** expands the semantic diff; recording a versio
 works with the button or Enter in the message field.
 
 **Branches & sharing** holds the branch picker, inline branch creation, fork,
-and package import/export controls. Older commits load in pages of 40, up to
+and backup and import controls. Older commits load in pages of 40, up to
 400 per window. Refreshes preserve the message draft and timeline scroll.
 Restore, selective apply, branch checkout and merge use Grid's managed
 confirmation dialog and recheck the layer state after approval. Merge conflicts
@@ -522,7 +502,7 @@ the registered window builder.
 ### Prefab history (Phase 5)
 
 A Prefab commit *is* a layer commit. The same object store, refs, retention,
-per-commit author signatures, packaging, and merge machinery, keyed by
+per-commit author signatures, backups, and merge machinery, keyed by
 definition id instead of layer id (`LayerHistoryStore`'s only difference is
 `keyKind`), with a tree that holds exactly one record:
 
@@ -560,19 +540,14 @@ for. Resolving `theirs` drops the override; `ours` keeps it.
 what reconciling would bring an instance pinned at an older revision, resolved
 through history so the answer survives past the ring.
 
-**Publish and pull are the package flow.** Publishing a Prefab exports the same
-signed envelope a layer does, so authorship is verifiable offline; importing
-puts it in the review queue. Adopting keeps upstream lineage and stays
-read-only against the author, and "editable copy" is a fork — a new id and this
-profile's key — that still records where it came from so later upstream
-revisions can be merged in. Publishing requires a version-2 definition: the
-version-1 legacy shape has no author field, so a receiver could not tell an
-imported Prefab from one of their own, and the authority check would treat it
-as theirs. Revising a Prefab promotes it.
-
-A Git backup may hold either shape, because it is mainly for getting your own
-Prefabs back. Yours return under their own id with their history. Someone else's
-arrives as an editable copy when it is unsigned or has the version-1 shape.
+**Sharing a Prefab is backing it up.** The zip carries the same signatures a
+layer's does. Adopting one keeps upstream lineage. Someone else's Prefab stays
+read-only against its author when a signature proves whose it is and the definition
+can say so. Otherwise, or on request, it becomes an editable copy: a fork with a new
+id and this profile's key, that still records where it came from. The version-1
+legacy shape has no author field, so it always arrives as a copy; taken as it is, the
+authority check would treat it as the receiver's own. Your own Prefabs return under
+their own id with their history.
 
 ## Not implemented yet
 
@@ -589,7 +564,6 @@ rest of the operations are on `core.inventory.api`.
 | `src/modules/core/spaces/LayerHistory.js` | Canonical form, hashing, object shapes, tree comparison |
 | `src/modules/core/spaces/LayerHistoryDiff.js` | Semantic object/component/property diffs (pure) |
 | `src/modules/core/spaces/LayerHistoryMerge.js` | Three-way merge and conflict resolution (pure) |
-| `src/modules/core/spaces/LayerHistoryPackage.js` | Portable package format, manifest, and structural validation |
 | `src/modules/core/spaces/LayerHistoryIndex.js` | The index and its segments on disk |
 | `src/modules/core/spaces/HistoryGit.js` | Grid history to a Git repository and back |
 | `src/modules/core/spaces/GitFormat.js` | Git objects, packs, and zips |

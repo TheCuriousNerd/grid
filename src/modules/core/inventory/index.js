@@ -93,10 +93,8 @@ export default {
             'diffPrefabInstancePull',
             'revertPrefabToCommit',
             'mergePrefabFromBase',
-            'publishPrefab',
             'exportPrefabRepository',
             'importPrefabBackupFile',
-            'importPrefabPackage',
             'listIncomingPrefabs',
             'adoptImportedPrefab',
             'discardIncomingPrefab',
@@ -353,10 +351,6 @@ export default {
                 || { ok: false, reason: 'unavailable' };
         },
 
-        async publishPrefab(prefabId, options = {}) {
-            return await this.prefabHistory?.exportPackage(prefabId, options);
-        },
-
         // A Prefab's history as a zipped Git repository, and back.
         async exportPrefabRepository(prefabId, options = {}) {
             return await this.prefabHistory?.exportRepository(prefabId, options);
@@ -364,10 +358,6 @@ export default {
 
         async importPrefabBackupFile(file) {
             return await this.prefabHistory?.importFile(file);
-        },
-
-        async importPrefabPackage(rawPackage) {
-            return await this.prefabHistory?.importPackage(rawPackage);
         },
 
         listIncomingPrefabs() {

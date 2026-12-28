@@ -879,7 +879,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Anyone can create and delete their own saves, including while visiting another user's space.
             Only the owner of the active personal layer can load one: loading replaces every object in that
             layer for everyone currently there, while people stay connected. The Load button asks for a second
-            confirmation because this replacement is destructive.</p>
+            confirmation. The objects it replaces stay in a checkpoint under
+            <strong>Layers → History</strong>. Saving over a save keeps the old one there too, or in
+            <strong>Trash</strong> if it did not come from a layer of yours.</p>
             <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
             as the starting point for the active layer. Preview images are embedded in exported save files and
             automatically cropped and compressed to a small fixed budget.</p>
@@ -888,8 +890,8 @@ const BUILT_IN_HELP_PAGES = [
             <p><em>Preview:</em> version history is new and may still change. Keep another copy, such as a world save,
             of anything important.</p>
             <p>Open <strong>Space Map → Layers → History</strong> to record versions of a layer, see what
-            changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save a world or
-            replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
+            changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save or load a
+            world, or replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
             <p><strong>Branches &amp; sharing → Back up…</strong> saves the layer as a zipped Git repository. Unzip it
             and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub, Gitea or another Git
             service.</p>
@@ -904,7 +906,7 @@ const BUILT_IN_HELP_PAGES = [
             A website's <em>Download ZIP</em> has only the latest version; for all of them, clone the repository
             with Git and zip the whole folder.</p>
             <p>To work on someone else's layer, visit it and choose <strong>Fork</strong> in its History. Change your
-            copy, record a version, and send them a backup or package of it. When they import it and choose
+            copy, record a version, and send them a backup of it. When they import it and choose
             <strong>Merge</strong>, your changes land on their objects and theirs stay.</p>
             <p>Prefabs have <strong>Back Up…</strong> in their right-click menu, and
             <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab. On a touch screen,

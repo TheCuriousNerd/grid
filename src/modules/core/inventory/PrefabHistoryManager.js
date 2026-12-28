@@ -1,5 +1,4 @@
 import { isZipFile } from '../spaces/HistoryGit.js';
-import { PACKAGE_MAX_BYTES } from '../spaces/LayerHistoryPackage.js';
 import { LayerHistoryStore } from '../spaces/LayerHistoryStore.js';
 import { normalizeAnyPrefab } from './ObjectTemplateManager.js';
 import { recordPrefabRevision } from './PrefabLinks.js';
@@ -15,7 +14,7 @@ import {
  * Commit history for Prefab definitions.
  *
  * Reuses the layer-history object store wholesale — same blobs, refs,
- * retention, per-commit author signatures, packaging, and three-way merge —
+ * retention, per-commit author signatures, backups, and three-way merge —
  * keyed by definition id instead of layer id. What is Prefab-specific lives in
  * PrefabHistory.js and in the operations below.
  *
@@ -265,26 +264,7 @@ export class PrefabHistoryManager {
             ?.find?.((entry) => entry?.revision === revision)?.snapshot || null;
     }
 
-    // --- publish and pull ---------------------------------------------------
-
-    async exportPackage(definitionId, { baseCommit = null } = {}) {
-        const refs = this.getRefs(definitionId);
-        if (!refs?.head) throw new Error('This Prefab has no recorded history to publish');
-        const definition = this.templates?.get?.(definitionId);
-        // The version-1 shape has no author field, so a receiver could not tell
-        // an imported Prefab from one of their own and the authority check
-        // would treat it as theirs. Revising a Prefab promotes it.
-        if (definition && definition.version !== 2) {
-            throw new Error('Revise this Prefab before publishing it, so it carries an author');
-        }
-        return await this.store.exportPackage({
-            layerId: definitionId,
-            head: refs.head,
-            baseCommit,
-            label: definition?.name || definitionId,
-            ownerPublicKey: definition?.authorPublicKey || this._currentPublicKey()
-        });
-    }
+    // --- share ---------------------------------------------------------------
 
     /** The Prefab's history as a zipped Git repository, with a summary. */
     async exportRepository(definitionId, { currentOnly = false } = {}) {
@@ -295,38 +275,10 @@ export class PrefabHistoryManager {
         });
     }
 
-    /** Read a `.grid-history` file or a zipped Git repository for review. */
+    /** Read a zipped Git backup for review. */
     async importFile(file) {
-        if (!await isZipFile(file)) {
-            if (!(file?.size <= PACKAGE_MAX_BYTES)) throw new Error('This file is too large to read');
-            let parsed;
-            try {
-                parsed = JSON.parse(await file.text());
-            } catch {
-                throw new Error('This file is not a Prefab backup');
-            }
-            return await this.importPackage(parsed);
-        }
+        if (!await isZipFile(file)) throw new Error('This is not a Prefab backup. Choose the .zip file');
         const result = await this.store.importRepository(new Uint8Array(await file.arrayBuffer()));
-        this.grid.modules.emit('prefabs:history-imported', {
-            head: result.head,
-            commits: result.commits.length,
-            missingAssets: result.missingAssets.length
-        });
-        return result;
-    }
-
-    async importPackage(rawPackage) {
-        const result = await this.store.importPackage(rawPackage);
-        await this.store.recordIncoming({
-            head: result.head,
-            label: result.manifest.label,
-            importedAt: Date.now(),
-            sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
-            sourceLayerId: null,
-            boundaries: result.boundaries,
-            commits: result.commits
-        });
         this.grid.modules.emit('prefabs:history-imported', {
             head: result.head,
             commits: result.commits.length,
@@ -383,7 +335,6 @@ export class PrefabHistoryManager {
         await this.templates._changed();
         const upstream = {
             ownerPublicKey: commit?.authorPublicKey || null,
-            layerId: null,
             commit: commitHash
         };
         if (editable) {

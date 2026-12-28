@@ -4,13 +4,8 @@ import {
 } from '../spaces/LayerHistoryDiff.js';
 import { describeConflict } from '../spaces/LayerHistoryMerge.js';
 import {
-    LAYER_HISTORY_PACKAGE_MIME,
-    packageFilename
-} from '../spaces/LayerHistoryPackage.js';
-import {
     chooseHistoryFile,
     describeImport,
-    downloadFile,
     HISTORY_PREVIEW_NOTE,
     saveHistoryBackup
 } from './HistoryBackup.js';
@@ -121,7 +116,7 @@ export class LayerHistoryWindow {
             'layer-history:branches-changed',
             'layer-history:checkpoints-changed',
             'layer-history:forked',
-            'layer-history:package-imported',
+            'layer-history:imported',
             'layer-history:incoming-changed',
             'layer-history:merged',
             'world:replaced',
@@ -313,7 +308,9 @@ export class LayerHistoryWindow {
         commits = commits.slice(0, limit);
         const heading = document.createElement('div');
         heading.className = 'glh-list-heading';
-        heading.textContent = `VERSION HISTORY · ${commits.length}${hasMore ? '+' : ''}`;
+        heading.textContent = commits.length
+            ? `VERSION HISTORY · ${commits.length}${hasMore ? '+' : ''}`
+            : `CHECKPOINTS · ${checkpoints.length}`;
         list.appendChild(heading);
         const now = Date.now();
         const oldest = hasMore ? commits.at(-1).committedAt : -Infinity;
@@ -362,7 +359,7 @@ export class LayerHistoryWindow {
         meta.className = 'glh-meta';
         meta.textContent = refs.head
             ? `${refs.detached ? 'detached head' : refs.branch || 'main'} · ${shortHash(refs.head)}`
-            : layerId < 0 ? 'kept by its owner' : 'no history yet';
+            : layerId < 0 ? 'kept by its owner' : refs.checkpoints?.length ? 'only checkpoints yet' : 'no history yet';
         const eyebrow = document.createElement('div');
         eyebrow.className = 'glh-eyebrow';
         eyebrow.textContent = 'LAYER SOURCE CONTROL ';
@@ -382,7 +379,6 @@ export class LayerHistoryWindow {
             const lineage = document.createElement('div');
             lineage.className = 'glh-note';
             lineage.textContent = `Forked from ${this._displayName(upstream.ownerPublicKey)}`
-                + `${Number.isSafeInteger(upstream.layerId) ? ` · layer ${upstream.layerId}` : ''}`
                 + `${upstream.commit ? ` · ${shortHash(upstream.commit)}` : ''}`;
             header.appendChild(lineage);
         }
@@ -473,7 +469,7 @@ export class LayerHistoryWindow {
      * Branch picker plus the lineage actions.
      *
      * Switching branches replaces the layer's objects, so a switch that would
-     * discard unrecorded work asks first rather than after. Fork and package
+     * discard unrecorded work asks first rather than after. Fork and Back up
      * are read-only against the source, so a visitor keeps them; only the
      * owner sees the controls that write.
      */
@@ -542,10 +538,9 @@ export class LayerHistoryWindow {
 
         if (refs.head) {
             bar.appendChild(this._smallButton('Back up…', () => this._backUp(root, layerId)));
-            bar.appendChild(this._smallButton('Package…', () => this._exportPackage(layerId)));
         }
         if (refs.canRevert) {
-            bar.appendChild(this._smallButton('Import…', () => this._importPackage()));
+            bar.appendChild(this._smallButton('Import…', () => this._importBackup()));
         }
         return section;
     }
@@ -617,28 +612,6 @@ export class LayerHistoryWindow {
         this._refreshAll();
     }
 
-    async _exportPackage(layerId) {
-        try {
-            const envelope = await this.spaces?.api?.exportLayerHistoryPackage?.(layerId);
-            if (this._destroyed) return;
-            if (!envelope) throw new Error('nothing to package');
-            const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `layer-${layerId}`;
-            const blob = new Blob([JSON.stringify(envelope)], { type: LAYER_HISTORY_PACKAGE_MIME });
-            downloadFile(blob, packageFilename(name));
-
-            const embedded = envelope.assets.filter((asset) => asset.bytes).length;
-            this._notify(
-                `Packaged ${envelope.manifest.commits.length} commit(s)`
-                + (envelope.assets.length
-                    ? `, ${embedded}/${envelope.assets.length} assets embedded`
-                    : '')
-            );
-        } catch (error) {
-            console.warn('[UI] Could not package layer history:', error);
-            this._notify(error?.message || 'Could not package this history');
-        }
-    }
-
     async _backUp(root, layerId) {
         const signal = root._glhAbort?.signal || this._lifecycle.signal;
         const saved = await saveHistoryBackup(
@@ -650,11 +623,11 @@ export class LayerHistoryWindow {
         if (saved && !this._destroyed) this._notify(`Saved ${saved}`);
     }
 
-    async _importPackage() {
+    async _importBackup() {
         const file = await chooseHistoryFile(this._lifecycle.signal);
         if (!file || this._destroyed) return;
         try {
-            const result = await this.spaces?.api?.importLayerHistoryPackageFile?.(file);
+            const result = await this.spaces?.api?.importLayerHistoryFile?.(file);
             if (result) this._notify(describeImport(result));
         } catch (error) {
             console.warn('[UI] Could not import layer history:', error);
@@ -675,7 +648,7 @@ export class LayerHistoryWindow {
     }
 
     /**
-     * Imported packages waiting for review.
+     * Imported history waiting for review.
      *
      * Merge is offered here rather than on the commit list because that is
      * what an incoming proposal is for: someone else's work, arriving from
@@ -702,8 +675,7 @@ export class LayerHistoryWindow {
             const from = document.createElement('div');
             from.className = 'glh-commit-sub';
             from.textContent = [
-                entry.importId ? 'Git backup' : this._displayName(entry.sourceOwnerPublicKey),
-                entry.branch, shortHash(entry.head)
+                'Git backup', entry.branch, shortHash(entry.head)
             ].filter(Boolean).join(' · ');
             row.append(label, from);
 
@@ -757,7 +729,9 @@ export class LayerHistoryWindow {
         const setStatus = (text) => {
             const target = [...root.querySelectorAll('.glh-status')]
                 .find((node) => node.dataset.mergeStatus === theirCommit) || status;
-            if (target) target.textContent = text;
+            if (!target) return;
+            target.textContent = text;
+            target.scrollIntoView?.({ block: 'nearest' });
         };
 
         if (!await this._confirmChange(layerId, theirCommit,

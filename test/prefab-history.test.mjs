@@ -536,19 +536,17 @@ test('merging from a base is refused for a definition that is not a variant', as
     });
 });
 
-// --- publish and pull -------------------------------------------------------
+// --- share -------------------------------------------------------
 
-test('a published Prefab arrives with verifiable authorship and can be adopted', async () => {
+test('a shared Prefab arrives with verifiable authorship and can be adopted', async () => {
     const author = await createManager();
     const created = await author.manager.createFromEntity(sourceEntity());
     await promoteToGraph(author.manager, created.id);
     await author.manager.rename(created.id, 'Published lamp');
-    const envelope = await author.history.exportPackage(created.id);
+    const { bytes } = await author.history.exportRepository(created.id);
 
     const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
-    const imported = await receiver.history.importPackage(
-        JSON.parse(JSON.stringify(envelope))
-    );
+    const imported = await receiver.history.importFile(new Blob([bytes]));
     assert.equal(imported.commits.length, 3);
     assert.deepEqual(
         receiver.history.listIncoming().map((entry) => entry.head),
@@ -568,12 +566,10 @@ test('an editable copy of a published Prefab is a fork that keeps its lineage', 
     const author = await createManager();
     const created = await author.manager.createFromEntity(sourceEntity());
     await promoteToGraph(author.manager, created.id);
-    const envelope = await author.history.exportPackage(created.id);
+    const { bytes } = await author.history.exportRepository(created.id);
 
     const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
-    const imported = await receiver.history.importPackage(
-        JSON.parse(JSON.stringify(envelope))
-    );
+    const imported = await receiver.history.importFile(new Blob([bytes]));
     const adopted = await receiver.history.adoptImported(imported.head, { editable: true });
 
     assert.equal(adopted.ok, true);
@@ -582,20 +578,6 @@ test('an editable copy of a published Prefab is a fork that keeps its lineage', 
     assert.equal(copy.authorPublicKey, OTHER_KEY, 'and this profile may edit it');
     assert.equal(receiver.history.getRefs(copy.id).upstream.commit, imported.head,
         'so a later upstream revision can still be merged in');
-});
-
-test('a package whose commit signature does not match its author is refused', async () => {
-    const author = await createManager();
-    const created = await author.manager.createFromEntity(sourceEntity());
-    await promoteToGraph(author.manager, created.id);
-    const envelope = await author.history.exportPackage(created.id);
-    envelope.signatures[envelope.manifest.head] = 'ab'.repeat(32);
-
-    const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
-    await assert.rejects(
-        () => receiver.history.importPackage(envelope),
-        /not signed by the author it names/
-    );
 });
 
 // --- retention --------------------------------------------------------------
@@ -648,12 +630,10 @@ test('an editable copy gets its own root, not the publisher\'s commit as its hea
     const author = await createManager();
     const created = await author.manager.createFromEntity(sourceEntity());
     await promoteToGraph(author.manager, created.id);
-    const envelope = await author.history.exportPackage(created.id);
+    const { bytes } = await author.history.exportRepository(created.id);
 
     const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
-    const imported = await receiver.history.importPackage(
-        JSON.parse(JSON.stringify(envelope))
-    );
+    const imported = await receiver.history.importFile(new Blob([bytes]));
     const adopted = await receiver.history.adoptImported(imported.head, { editable: true });
 
     const refs = receiver.history.getRefs(adopted.definitionId);

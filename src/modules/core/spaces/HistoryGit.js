@@ -82,11 +82,12 @@ function sorted(value) {
 
 const prettyJson = (value) => textBytes(`${JSON.stringify(sorted(value), null, 2)}\n`);
 
-// Ids are normally UUIDs. Anything a file system could trip over (case,
-// reserved names, length) gets a hashed name; the real id is inside the file.
+// Ids are normally UUIDs, and a copy adds `~` and eight digits. Anything a file
+// system could trip over (case, reserved names, length) gets a hashed name; the
+// real id is inside the file.
 async function objectPath(id) {
     const digest = await hashCanonicalText(id);
-    const name = /^[a-z0-9][a-z0-9-]{7,79}$/.test(id) ? id : `id-${digest.slice(0, 32)}`;
+    const name = /^[a-z0-9][a-z0-9-]{7,79}(?:~[0-9a-f]{8})?$/.test(id) ? id : `id-${digest.slice(0, 32)}`;
     return `objects/${digest.slice(0, 2)}/${name}.json`;
 }
 
@@ -116,28 +117,33 @@ function gitBranchName(name) {
 
 function commitMessage(hash, commit, signature) {
     const { message = '', ...meta } = commit;
-    const cleaned = message.replace(/\r\n?/g, '\n').replace(/\0/g, '').trim();
+    // Tidied the way Git itself does when a commit is amended or rebased. What
+    // that would still change is kept in full below.
+    const cleaned = message.replace(/\r\n?/g, '\n').replace(/\0/g, '')
+        .replace(/[^\S\n]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
     const shown = bytesText(textBytes(cleaned)) || NO_MESSAGE;
-    if (shown !== message) meta.message = message;
+    if (shown !== message || /^#/m.test(shown)) meta.message = message;
     return `${shown}\n\nGrid-Version: ${hash}\nGrid-Meta: ${canonicalize(meta)}\n`
         + (signature ? `Grid-Signature: ${signature}\n` : '');
 }
 
-function parseMessage(text) {
-    const match = text.match(
-        /^([\s\S]*?)\n\nGrid-Version: ([0-9a-f]{64})\nGrid-Meta: (.+)\n(?:Grid-Signature: ([0-9a-f]+)\n)?$/
-    );
-    if (!match) return { message: text.trim(), meta: null };
+// Git tools add lines of their own (a sign-off, a change id) before, between, or
+// after these. That is no reason to doubt a version: its hash decides that.
+function parseMessage(raw) {
+    const text = raw.replace(/\r\n/g, '\n');
+    const at = text.lastIndexOf('\nGrid-Version: ');
+    if (at < 0) return { message: text.trim(), meta: null };
+    const line = (name) => text.slice(at).match(new RegExp(`^${name}: (.+)$`, 'm'))?.[1] ?? null;
+    const message = text.slice(0, Math.max(0, text.lastIndexOf('\n\n', at)));
     try {
-        const meta = JSON.parse(match[3]);
         return {
-            message: match[1],
-            version: match[2],
-            meta: { message: match[1], ...meta },
-            signature: match[4] || null
+            message,
+            version: line('Grid-Version'),
+            meta: { message, ...JSON.parse(line('Grid-Meta')) },
+            signature: line('Grid-Signature')
         };
     } catch {
-        return { message: match[1], meta: null };
+        return { message, meta: null };
     }
 }
 
@@ -479,12 +485,13 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             if (blob?.type !== 'blob') throw new Error('a file is missing');
             return blob.body;
         };
+        let name = '';
         const convert = async (id, commit) => {
             const parents = [...new Set(commit.parents.flatMap((parent) => mapped.get(parent) || []))];
             const { message, meta, version: named, signature } = parseMessage(commit.message);
             const files = await git.listFiles(commit.tree);
             const version = await readVersion(files, readBlob);
-            label ||= version.info.layerInfo?.name || '';
+            name = version.info.layerInfo?.name || '';
 
             if (meta && isHistoryHash(meta.tree)) {
                 const tree = { version: 1, ...version.info, entities: version.entities };
@@ -548,6 +555,8 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
                 }
                 pending.pop();
             }
+            // The name the layer has now, not the one it started with.
+            label ||= name;
             const hash = skipped.some(({ id }) => id === tip) ? null : mapped.get(tip)[0];
             if (hash && !heads.some((entry) => entry.hash === hash)) heads.push({ hash, branch });
         }

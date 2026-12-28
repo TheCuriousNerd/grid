@@ -9,11 +9,15 @@ import test from 'node:test';
 import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
 
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
-import { PREFAB_HISTORY_FILE_PREFIX } from '../src/modules/core/inventory/PrefabHistory.js';
+import { normalizeAnyPrefab } from '../src/modules/core/inventory/ObjectTemplateManager.js';
+import { PREFAB_HISTORY_FILE_PREFIX, prefabFromHistoryRecord } from '../src/modules/core/inventory/PrefabHistory.js';
 import { describeBackup, saveHistoryBackup } from '../src/modules/core/ui/HistoryBackup.js';
 import { isZipFile } from '../src/modules/core/spaces/HistoryGit.js';
 import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/spaces/LayerHistory.js';
+import { originalEntityId } from '../src/modules/core/spaces/LayerHistoryMerge.js';
 import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
+import copiesV1 from './fixtures/history/copies-v1.mjs';
+import prefabV1 from './fixtures/history/prefab-v1.mjs';
 import worldV1 from './fixtures/history/world-v1.mjs';
 
 const hasGit = spawnSync('git', ['--version']).status === 0;
@@ -321,15 +325,12 @@ test('importing a shortened copy of a history that is already here keeps all of 
     }
 });
 
-test('a history without its beginning can itself be packaged and backed up', async () => {
+test('a history without its beginning can itself be backed up', async () => {
     const harness = await sampleHistory();
     const { head } = harness.store.getLayerRefs(0);
     const fresh = await createStore();
     await fresh.store.importRepository((await harness.store.exportRepository(0, { currentOnly: true })).bytes);
     await fresh.store.adoptHistory(3, { commit: head });
-    const envelope = await fresh.store.exportPackage({ layerId: 3, head });
-    assert.deepEqual(envelope.manifest.commits, [head]);
-    assert.equal(envelope.manifest.boundaries.length, 2);
     const { summary } = await fresh.store.exportRepository(3);
     assert.deepEqual([summary.versions, summary.incomplete], [1, true]);
 });
@@ -417,6 +418,64 @@ test('versions edited or merged in Git arrive as new, unsigned versions', { skip
     }
 });
 
+test('a version keeps its author when Git tools add to its message', { skip: !hasGit }, async () => {
+    const harness = await sampleHistory();
+    const { hash } = await commit(harness, 'Plan  \n\n\n# not a comment  \nend', [cube('lamp')]);
+    const { folder, repo } = unpack((await harness.store.exportRepository(0)).bytes);
+    const read = async () => {
+        const fresh = await createStore();
+        const result = await fresh.store.importRepository(zipFolder(repo));
+        return { ...result, signature: fresh.store.getCommitSignature(result.head) ?? null };
+    };
+    try {
+        const written = git(repo, 'log', '-1', '--format=%B');
+        const at = written.indexOf('Grid-Version');
+        const signature = harness.store.getCommitSignature(hash);
+        const messages = {
+            'a line after': `${written}\nSigned-off-by: Pat <pat@example.invalid>`,
+            'a paragraph after': `${written}\n\nChange-Id: I0123\n`,
+            'a line before': `${written.slice(0, at)}Signed-off-by: Pat <p@example.invalid>\n${written.slice(at)}`,
+            'a line from a later Grid': written.replace('\nGrid-Meta', '\nGrid-Later: 1\nGrid-Meta'),
+            'Windows line ends': `${written}\n`.replaceAll('\n', '\r\n'),
+            'no last line end': written.trimEnd()
+        };
+        for (const [name, message] of Object.entries(messages)) {
+            git(repo, 'commit', '-q', '--amend', '--cleanup=verbatim', '-m', message);
+            const result = await read();
+            assert.deepEqual([result.head, result.edited, result.signature], [hash, 0, signature], name);
+        }
+        // What rewriting history with a sign-off does, tidying included.
+        git(repo, 'commit', '-q', '--amend', '--cleanup=verbatim', '-m', written);
+        git(repo, 'commit', '-q', '--amend', '--no-edit', '--signoff', '--cleanup=strip');
+        assert.match(git(repo, 'log', '-1', '--format=%B'), /Signed-off-by: Pat Example/);
+        assert.equal((await read()).head, hash, 'tidied');
+
+        // Different words are a different version.
+        git(repo, 'checkout', '-q', 'idea~1');
+        git(repo, 'commit', '-q', '--amend', '--cleanup=verbatim', '-m',
+            git(repo, 'log', '-1', '--format=%B').replace('First version', 'Someone else\'s words'));
+        git(repo, 'branch', '-qf', 'main');
+        const edited = await read();
+        assert.deepEqual([edited.edited, edited.signature], [1, null]);
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+});
+
+test('a copied object keeps a file name that says what it is a copy of', async () => {
+    const harness = await createStore();
+    const lamp = cube('lamp');
+    const copy = { ...lamp, id: `${lamp.id}~0a1b2c3d` };
+    await commit(harness, 'Two lamps', [lamp, copy, { ...lamp, id: 'Shouted-Name-0a1b' }]);
+    const { bytes } = await harness.store.exportRepository(0, { label: 'x' });
+    const names = Object.keys(unzipSync(bytes)).filter((file) => file.startsWith('x/objects/'))
+        .map((file) => file.split('/').at(-1)).sort();
+    assert.deepEqual(names.slice(1), [`${lamp.id}.json`, `${copy.id}.json`]);
+    assert.match(names[0], /^id-[0-9a-f]{32}\.json$/);
+    const result = await (await createStore()).store.importRepository(bytes);
+    assert.deepEqual([result.edited, result.unsigned], [0, 0]);
+});
+
 test('a forged signature or a changed file is never presented as the original', { skip: !hasGit }, async () => {
     const harness = await sampleHistory();
     const { folder, repo } = unpack((await harness.store.exportRepository(0)).bytes);
@@ -432,6 +491,12 @@ test('a forged signature or a changed file is never presented as the original', 
         assert.ok(result.unsigned >= 1);
         assert.ok(result.missingAssets.includes(harness.picture));
         assert.ok(!fresh.blobs.has(harness.picture));
+
+        // Nor does it replace the good one its author holds.
+        const { head } = harness.store.getLayerRefs(0);
+        const ours = harness.store.getCommitSignature(head);
+        await harness.store.importRepository(zipFolder(repo));
+        assert.equal(harness.store.getCommitSignature(head), ours);
     } finally {
         fs.rmSync(folder, { recursive: true });
     }
@@ -592,20 +657,56 @@ test('checkpoints sit beside the versions, are thinned, and are kept on request'
 // Files as each released format wrote them. Never regenerate one: if it stops
 // opening, or its Git commit changes, people's existing backups break.
 
-test('the version 1 sample still opens, verifies, and gives the same Git commit', async () => {
-    const sample = structuredClone(worldV1);
+async function openSample(stored, options) {
+    const sample = structuredClone(stored);
     const harness = await createStore({
         documents: new Map(Object.entries(sample.documents)),
         identity: { crypto: new CryptoManager(), key: sample.author },
-        blobs: new Map(Object.entries(sample.blobs).map(([hash, text]) => [hash, Buffer.from(text, 'base64')]))
+        blobs: new Map(Object.entries(sample.blobs).map(([hash, text]) => [hash, Buffer.from(text, 'base64')])),
+        options
     });
     assert.equal(harness.store.unreadable, false);
-    const { head } = harness.store.getLayerRefs(0);
-    const signature = harness.store.getCommitSignature(head);
-    assert.ok(await harness.store.verifyCommitSignature(head, signature, sample.author));
-    const { snapshot } = await harness.store.materialize(head);
-    assert.equal(snapshot.entities.length, sample.objects);
     assert.deepEqual([...await harness.store._collectReachable()].sort(), [...harness.store.retainedHashes()].sort());
-    const files = unzipSync((await harness.store.exportRepository(0, { label: 'sample' })).bytes);
-    assert.equal(new TextDecoder().decode(files['sample/.git/refs/heads/main']).trim(), sample.gitCommit);
+    for (const [id, gitCommit] of Object.entries(sample.gitCommits || { 0: sample.gitCommit })) {
+        const { head } = harness.store.getLayerRefs(id);
+        const signature = harness.store.getCommitSignature(head);
+        assert.ok(await harness.store.verifyCommitSignature(head, signature, sample.author));
+        const { bytes } = await harness.store.exportRepository(id, { label: 'sample' });
+        assert.equal(new TextDecoder().decode(unzipSync(bytes)['sample/.git/refs/heads/main']).trim(), gitCommit);
+        const back = await (await createStore({ options })).store.importRepository(bytes);
+        assert.deepEqual([back.head, back.edited, back.unsigned], [head, 0, 0]);
+    }
+    return harness.store;
+}
+
+test('the version 1 world sample still opens, verifies, and gives the same Git commit', async () => {
+    const store = await openSample(worldV1);
+    const { snapshot } = await store.materialize(store.getLayerRefs(0).head);
+    assert.equal(snapshot.entities.length, worldV1.objects);
+});
+
+test('the version 1 sample of copied layers still opens and still names what it was copied from', async () => {
+    const store = await openSample(copiesV1);
+    const source = store.getLayerRefs(0).head;
+    const names = async (head) => Object.keys((await store.readTree((await store.readCommit(head)).tree)).entities);
+    const originals = await names(source);
+    for (const [id, commit] of [[1, source], [2, null]]) {
+        const { head, upstream } = store.getLayerRefs(id);
+        const first = await store.firstVersion(head);
+        assert.equal(first.commit.forkedFrom.commit, commit);
+        assert.deepEqual(upstream, first.commit.forkedFrom);
+        assert.deepEqual((await names(first.hash)).map(originalEntityId).sort(), originals.sort());
+    }
+    assert.match((await store.readCommit(store.getLayerRefs(1).head)).message, /^# A heading, and room {2}\n\n\nfor more$/);
+});
+
+test('the version 1 Prefab sample still opens as a Prefab', async () => {
+    const store = await openSample(prefabV1, { filePrefix: PREFAB_HISTORY_FILE_PREFIX, keyKind: 'id' });
+    const [id] = Object.keys(prefabV1.gitCommits);
+    const definitions = await Promise.all((await store.listCommits(id)).map(async ({ hash }) => (
+        prefabFromHistoryRecord((await store.materialize(hash)).snapshot.entities[0])
+    )));
+    assert.deepEqual(definitions.map(({ name, revision }) => [name, revision]),
+        [['Desk lamp 💡', 2], ['Lamp', 2], ['Lamp', undefined]], 'the first is the legacy shape');
+    for (const definition of definitions) assert.equal(normalizeAnyPrefab(definition)?.id, id);
 });

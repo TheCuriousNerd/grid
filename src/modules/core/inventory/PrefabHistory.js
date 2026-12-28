@@ -10,7 +10,7 @@ import { snapshotPrefabRevision } from './PrefabLinks.js';
  * ring. What it lacked was durability past twenty, deduplication, a diff, and
  * any way to hand a definition to another person with proof of who wrote it —
  * all of which layer history already has. So a Prefab commit *is* a layer
- * commit: the same object store, retention, signatures, packaging, and
+ * commit: the same object store, retention, signatures, backups, and
  * three-way merge, with a tree that happens to hold exactly one record.
  *
  *     record = { id: <definitionId>, type: 'prefab:definition', data: <snapshot> }
