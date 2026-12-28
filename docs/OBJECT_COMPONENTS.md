@@ -1109,7 +1109,10 @@ Light on Lamp." The first menu of each action offers what the components on this
 object can do, by name; optional JSON arguments are under More. A new action
 starts with something useful that is already on the object, or a wait when there
 is nothing. Dropping a component from another object's Properties window on an
-action points it at that object. New triggers start with a single click
+action points it at that object. The editor never picks the trigger itself as a
+target, because one click would then switch it off for good: with nothing else on
+the object to act on, it asks for another object. Choosing the trigger by hand
+still works, for a button that works once. New triggers start with a single click
 (`activation: 'single-click'`); saved triggers keep their own setting.
 
 A typical radio trigger is:

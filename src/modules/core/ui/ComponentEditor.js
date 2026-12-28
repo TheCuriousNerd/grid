@@ -34,6 +34,7 @@ import {
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { collectAnimationTargetFields } from './AnimationTargetFields.js';
 import { buildTargetPicker, TARGET_PICKER_STYLES } from './TargetPicker.js';
+import { getEntityDisplayName } from '../console/CommandUtils.js';
 import { listSceneObjects, sceneObjectLabel, listComponentHosts, referenceHostValue } from './SceneTargetOptions.js';
 import { describeSourceModelType, is3DModelType } from '../files/FileTypeSupport.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
@@ -320,6 +321,43 @@ function fieldType(schema = {}, value) {
     return 'string';
 }
 
+/**
+ * A whole-document JSON setting as Grid will store it: keys the document leaves
+ * out come from the default one. A save that omits them is compared with the
+ * filled-in record afterwards and refused as a conflicting edit, so send it full.
+ */
+function storedJSONProperty(component, definition, key, value) {
+    if (!definition?.propertyTreeSchema) return value;
+    return applyComponentSchemaDefaults(definition.propertyTreeSchema, cloneJSON({
+        ...(component?.properties || {}), [key]: value
+    }, {}))[key];
+}
+
+/** Why a whole-document JSON setting cannot be saved, or null when it can. */
+function jsonPropertyProblem(component, definition, key, value) {
+    if (isPlainRecord(definition?.defaultProperties?.[key]) && !isPlainRecord(value)) {
+        return 'Enter a JSON object, starting with { and ending with }.';
+    }
+    if (typeof definition?.validate !== 'function') return null;
+    const path = `properties.${key}`;
+    const problemIn = (properties) => {
+        try {
+            const found = asArray(definition.validate({ ...component, properties })).find((entry) =>
+                entry?.path === path || String(entry?.path || '').startsWith(`${path}.`));
+            return found ? found.message || 'This value is not valid.' : null;
+        } catch (error) {
+            return error?.message || 'This value is not valid.';
+        }
+    };
+    const withValue = (next) => ({ ...(component?.properties || {}), [key]: next });
+    const typed = problemIn(withValue(value));
+    if (typed) return typed;
+    // The defaults that fill the gaps can contradict what was typed. Say so
+    // here, while the text is still there.
+    const saved = problemIn(withValue(storedJSONProperty(component, definition, key, value)));
+    return saved ? `${saved}. Anything you leave out keeps its default; write it out to change it.` : null;
+}
+
 export function yawPitchFromDirection(x = 0, y = 0, z = 1) {
     const vector = [Number(x), Number(y), Number(z)];
     if (!vector.every(Number.isFinite) || Math.hypot(...vector) < 1e-8) {
@@ -579,6 +617,7 @@ export class ComponentEditor {
         this._detailsOpen = new Set();
         this._confirmationLifetime = new AbortController();
         this._externalActionTargets = new Set();
+        this._addedComponentId = null;
         this._actionDrafts = new Map();
         this._gradientSelections = new Map();
         this._curveSelections = new Map();
@@ -953,7 +992,25 @@ export class ComponentEditor {
         } finally {
             restoreFocus();
             restoreScroll();
+            this._revealAddedCard();
         }
+    }
+
+    /** Bring a card this person just added into view; it may land below the fold. */
+    _revealAddedCard() {
+        const id = this._addedComponentId;
+        this._addedComponentId = null;
+        if (!id) return;
+        [...(this.root?.querySelectorAll?.('.ce-card') || [])]
+            .find((card) => card.dataset.componentId === id)
+            ?.scrollIntoView?.({ block: 'nearest' });
+    }
+
+    /** Open a component this person just added, and show it once it is drawn. */
+    _showAdded(created) {
+        if (!created?.id) return;
+        this.expanded.add(created.id);
+        this._addedComponentId = created.id;
     }
 
     /**
@@ -1050,7 +1107,7 @@ export class ComponentEditor {
                     payload,
                     expectedRevision ? { expectedRevision } : {}
                 );
-                if (created?.id) this.expanded.add(created.id);
+                this._showAdded(created);
                 return created;
             }, 'Component pasted');
         });
@@ -1191,7 +1248,7 @@ export class ComponentEditor {
                         cloneJSON(definition.startProperties, {}) || {},
                         expectedRevision ? { expectedRevision } : {}
                     );
-                    if (created?.id) this.expanded.add(created.id);
+                    this._showAdded(created);
                     this.addQuery = '';
                     return created;
                 }, `Added ${label}`);
@@ -1387,7 +1444,7 @@ export class ComponentEditor {
                 payload,
                 options
             );
-            if (created?.id) this.expanded.add(created.id);
+            this._showAdded(created);
             return created;
         }, `${source?.target ? 'Copied' : 'Added'} ${definition?.displayName || humanize(payload.component.type)}`);
         return true;
@@ -2068,8 +2125,10 @@ export class ComponentEditor {
             control = this._buildVisualGraphControl(component, key, value);
         } else if (type === 'json') {
             control = this._buildJSONControl(value, (nextValue) => {
-                this._setProperty(component, key, nextValue);
-            }, schema.placeholder, schema.rows);
+                this._setProperty(component, key,
+                    storedJSONProperty(component, definition, key, nextValue));
+            }, schema.placeholder, schema.rows, (nextValue) =>
+                jsonPropertyProblem(component, definition, key, nextValue));
         } else if (type === 'boolean') {
             control = document.createElement('input');
             control.type = 'checkbox';
@@ -5660,7 +5719,7 @@ export class ComponentEditor {
 
     _entityName(objectId) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
-        return entity ? entity.data?.name || sceneObjectLabel(entity) : 'another object';
+        return entity ? getEntityDisplayName(entity) : 'another object';
     }
 
     /** The whole list in one line, such as "When clicked, turn on Light on Lamp". */
@@ -5752,9 +5811,18 @@ export class ComponentEditor {
             const candidates = candidatesForType(actionType);
             return candidates.find((candidate) => candidate.id === action.target?.componentId)
                 || candidates.find((candidate) => candidate.id !== ownerComponent.id)
-                || candidates[0]
                 || null;
         };
+        // Pointing a trigger at itself lets one click switch it off for good, so
+        // that is only ever chosen by hand. With nothing else here to act on,
+        // the action is meant for another object: ask which one.
+        const awaitingObject = !externalObjectId && this._externalActionTargets.has(actionKey);
+        const needsAnotherObject = (actionType) => awaitingObject
+            || (this.targetKind === 'object'
+                && !externalObjectId
+                && COMPONENT_ACTIONS.has(actionType)
+                && !preferredTarget(actionType)
+                && candidatesForType(actionType).length > 0);
         const patchForType = (actionType) => {
             if (actionType === 'wait') {
                 return {
@@ -5772,18 +5840,19 @@ export class ComponentEditor {
                     target: {
                         ...(action.target || {}),
                         kind: 'object',
-                        objectId: action.target?.objectId || 'self',
+                        objectId: awaitingObject ? '' : action.target?.objectId || 'self',
                         componentId: undefined
                     }
                 };
             }
             const targetComponent = preferredTarget(actionType);
+            const elsewhere = needsAnotherObject(actionType);
             const patch = {
                 type: actionType,
                 target: {
                     ...(action.target || {}),
                     kind: 'component',
-                    objectId: action.target?.objectId || 'self',
+                    objectId: elsewhere ? '' : action.target?.objectId || 'self',
                     componentId: targetComponent?.id || ''
                 }
             };
@@ -5844,6 +5913,9 @@ export class ComponentEditor {
         type.disabled = this.readOnly;
         type.addEventListener('change', () => {
             if (!type.value.startsWith(RUN_PREFIX)) {
+                // Waiting has no target, so it also forgets an unanswered one.
+                if (type.value === 'wait') this._externalActionTargets.delete(actionKey);
+                else if (needsAnotherObject(type.value)) this._externalActionTargets.add(actionKey);
                 replaceAction(patchForType(type.value));
                 return;
             }
@@ -6184,7 +6256,8 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildJSONControl(value, onChange, placeholder = '', rows = 4) {
+    /** `problemWith` can refuse a parsed value; the typed text then stays put. */
+    _buildJSONControl(value, onChange, placeholder = '', rows = 4, problemWith = null) {
         const control = document.createElement('textarea');
         control.className = 'ce-textarea';
         control.rows = Math.max(2, Math.round(Number(rows) || 4));
@@ -6198,14 +6271,17 @@ export class ComponentEditor {
         control.addEventListener('keydown', (event) => event.stopPropagation());
         control.addEventListener('input', () => control.setCustomValidity?.(''));
         control.addEventListener('change', () => {
+            let parsed;
+            let problem = null;
             try {
-                const parsed = JSON.parse(control.value);
-                control.setCustomValidity?.('');
-                onChange(parsed);
+                parsed = JSON.parse(control.value);
+                problem = problemWith?.(parsed) || null;
             } catch {
-                control.setCustomValidity?.('Enter valid JSON.');
-                control.reportValidity?.();
+                problem = 'Enter valid JSON.';
             }
+            control.setCustomValidity?.(problem || '');
+            if (problem) control.reportValidity?.();
+            else onChange(parsed);
         });
         return control;
     }

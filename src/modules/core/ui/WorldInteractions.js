@@ -4290,7 +4290,7 @@ export class WorldInteractions {
         }
 
         this._syncPropertiesWindowTitles(entity.id, entity);
-        this._refreshPropertiesWindows(entity.id, 'Properties');
+        this._syncPropertiesLabels(entity);
         return true;
     }
 
@@ -5966,6 +5966,28 @@ export class WorldInteractions {
             if (String(win.params?.entityId) !== String(entityId)) continue;
             if (tab && win.params?.tab !== tab) continue;
             win.refresh?.();
+        }
+    }
+
+    // Leaving the Label field commits it in the middle of the click that left
+    // it. Rebuilding the pane then would remove whatever was being clicked, so
+    // every open copy is updated in place instead.
+    _syncPropertiesLabels(entity) {
+        const label = this._normalizeDisplayLabel(entity.data?.displayLabel);
+        const name = this._propertiesWindowTitle(entity).replace('Properties — ', '');
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== 'entity-properties') continue;
+            if (String(win.params?.entityId) !== String(entity.id)) continue;
+            const find = (selector) => win.body?.querySelector?.(selector);
+            const input = find('.entity-properties-display-label');
+            // Leave a label someone is typing in another copy alone.
+            if (input && input !== document.activeElement && input.value !== label) input.value = label;
+            const visible = entity.data?.visible !== false;
+            find('.entity-properties-visibility-toggle')
+                ?.setAttribute('aria-label', `${visible ? 'Hide' : 'Show'} ${name}`);
+            const locked = entity.data?.movementLocked === true;
+            find('.entity-properties-movement-lock-toggle')
+                ?.setAttribute('aria-label', `${locked ? 'Unlock' : 'Lock'} movement for ${name}`);
         }
     }
 

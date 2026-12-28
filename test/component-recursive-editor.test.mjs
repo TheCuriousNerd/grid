@@ -1565,3 +1565,130 @@ test('actual Timeline fields expose camera, media, clip-binding and action targe
     assert.deepEqual(written.value.timelines, library.timelines, 'unrelated timeline data survives target edits');
     assert.equal(component.properties.sourceAssets.clips[0].tracks[0].binding.target.objectId, 'entity-2', 'input values are never mutated');
 });
+
+test('World UI and VFX Graph documents are edited as JSON and refuse a broken one', async (t) => {
+    installDOM(t);
+    const { createWorldUIComponentDefinition } =
+        await import('../src/modules/core/components/builtins/WorldUIComponent.js');
+    const { createVFXGraphComponentDefinition } =
+        await import('../src/modules/core/components/builtins/RenderingFamilyComponents.js');
+    const { ComponentRegistry } = await import('../src/modules/core/components/ComponentRegistry.js');
+    const registry = new ComponentRegistry();
+    for (let [definition, key] of [
+        [createWorldUIComponentDefinition(), 'document'],
+        [createVFXGraphComponentDefinition(), 'asset']
+    ]) {
+        const editor = createEditor();
+        const saved = [];
+        editor._setProperty = (_component, property, value) => saved.push([property, value]);
+        // The registered definition is what the editor receives.
+        registry.register(definition);
+        definition = registry.get(definition.type);
+        const component = { id: 'c', type: definition.type, properties: structuredClone(definition.defaultProperties) };
+        const box = editor._buildField(component, definition, key, definition.propertySchema[key], [component])
+            .querySelector('textarea');
+        assert.ok(box, `${definition.type} shows a JSON box`);
+        assert.deepEqual(JSON.parse(box.value), component.properties[key]);
+        let problem = '';
+        box.setCustomValidity = (message) => { problem = message; };
+        for (const broken of ['{"version":', '"text"', 'null', '[]',
+            // World UI's own validator refuses a version it does not know.
+            // Leaving out initialFocus brings back the default, which names a
+            // button this document no longer has.
+            ...(key === 'document' ? ['{"version":99}', '{"root":{"id":"root","type":"canvas","children":[]}}'] : [])]) {
+            box.value = broken;
+            box.dispatch('change');
+            assert.ok(problem, `${definition.type} explains ${broken}`);
+            assert.equal(box.value, broken, 'the typed text stays to be corrected');
+        }
+        assert.deepEqual(saved, []);
+        if (key === 'document') assert.match(problem, /unknown node 'action'.*keeps its default/);
+        const next = { ...component.properties[key], id: 'renamed' };
+        box.value = JSON.stringify(next);
+        box.dispatch('change');
+        assert.equal(problem, '');
+        assert.deepEqual(saved, [[key, next]], 'a valid document is saved as an object');
+        if (key !== 'document') continue;
+        // A document that leaves keys out is sent the way it will be stored.
+        // Otherwise the store fills the gaps, sees a different record, and
+        // refuses the save as a conflicting edit.
+        const short = { initialFocus: '', root: { id: 'root', type: 'canvas', children: [] } };
+        box.value = JSON.stringify(short);
+        box.dispatch('change');
+        const stored = registry.prepare({
+            ...component, version: definition.version, properties: { ...component.properties, [key]: short }
+        }).component.properties[key];
+        assert.deepEqual(saved.at(-1), [key, stored]);
+        assert.equal(stored.width, 640);
+        assert.deepEqual(stored.root.children, []);
+    }
+});
+
+test('a trigger never targets itself unless it is chosen by hand', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    editor.render = () => {};
+    editor.apiOverride = {
+        listDefinitions: () => [{ type: 'trigger', displayName: 'Trigger / Actions' }],
+        getComponents: () => []
+    };
+    const owner = { id: 'owner', type: 'trigger', properties: { event: 'interact' } };
+    let actions = [{ id: 'a', type: 'wait', seconds: 1 }];
+    const build = () => editor._buildActionsControl(owner, 'actions', actions, [owner], (next) => { actions = next; });
+    const choose = (index, value) => {
+        const select = build().querySelector('.ce-action').querySelectorAll('select')[index];
+        select.value = value;
+        select.dispatch('change');
+    };
+    const scope = () => build().querySelector('.ce-action').querySelectorAll('select')[1]?.value;
+
+    choose(0, 'toggle-component');
+    assert.equal(actions[0].type, 'wait', 'nothing is saved until a target is chosen');
+    assert.equal(scope(), 'object', 'it asks for another object');
+    choose(0, 'disable-component');
+    assert.equal(scope(), 'object', 'changing the action keeps asking');
+    choose(0, 'wait');
+    choose(0, 'emit-message');
+    assert.equal(actions[0].target.objectId, 'self', 'waiting forgets the unanswered object');
+    assert.equal(scope(), 'self');
+
+    choose(0, 'toggle-component');
+    choose(1, 'self');
+    const target = build().querySelector('.ce-component-target');
+    chooseTarget(target, 0, 'Trigger');
+    assert.equal(actions[0].type, 'toggle-component');
+    assert.equal(actions[0].target.componentId, 'owner', 'choosing itself on purpose still works');
+});
+
+test('action sentences use the label a person gave the object', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const data = { name: 'Red cube', displayLabel: 'Gallery lamp' };
+    editor.grid.modules.get('core.entities').api.get = () => ({ id: 'entity-2', type: 'core:cube', data });
+    assert.equal(editor._entityName('entity-2'), 'Gallery lamp');
+    delete data.displayLabel;
+    assert.equal(editor._entityName('entity-2'), 'Red cube');
+});
+
+test('a component added here scrolls into view once, and one added elsewhere does not', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const scrolled = [];
+    editor.root = document.createElement('div');
+    editor._renderContent = () => {
+        editor.root.replaceChildren(...['old', 'new', 'remote'].map((id) => {
+            const card = document.createElement('section');
+            card.className = 'ce-card';
+            card.dataset.componentId = id;
+            card.scrollIntoView = (options) => scrolled.push([id, options.block]);
+            return card;
+        }));
+    };
+    editor.render();
+    assert.deepEqual(scrolled, []);
+    editor._showAdded({ id: 'new' });
+    assert.ok(editor.expanded.has('new'));
+    editor.render();
+    editor.render();
+    assert.deepEqual(scrolled, [['new', 'nearest']]);
+});

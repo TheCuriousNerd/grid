@@ -364,6 +364,8 @@ export function createWorldUIComponentDefinition() {
         propertySchema: {
             document: {
                 type: 'any',
+                editor: 'json',
+                rows: 12,
                 label: 'UI document (JSON)',
                 description: 'Versioned canvas/panel/text/image/button/input/scroll data with bounded flow/grid/anchor layout, focus navigation, localization keys, and authored event names. Values render through native DOM constructors, never innerHTML.'
             },

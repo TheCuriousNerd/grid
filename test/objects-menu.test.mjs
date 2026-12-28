@@ -9142,6 +9142,44 @@ test('object Properties edits, clears, and undoes custom display labels', async 
         'the mutation path rechecks permissions even if a disabled input is dispatched');
 });
 
+test('committing a label updates every open Properties window without rebuilding it', async (t) => {
+    const object = {
+        id: 'labelled-cube', type: 'core:cube', data: { name: 'Cube 14', owner: 'local-user' },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    };
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => true;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const open = () => {
+        const params = { entityId: object.id, tab: 'Properties' };
+        const win = harness.windowManager.create({
+            ...interactions._buildPropertiesOptions(object.id, 'Properties', params),
+            kind: 'entity-properties', params
+        });
+        win.body = win.content;
+        return win;
+    };
+    const [first, second] = [open(), open()];
+    const find = (win, name) => win.content.querySelector(`.entity-properties-${name}`);
+    // The control being clicked when the label field loses focus must survive.
+    const clicked = find(first, 'transform-input');
+    const input = find(first, 'display-label');
+
+    input.value = ' Main Door ';
+    input.dispatch('change');
+    assert.equal(find(first, 'transform-input'), clicked, 'the pane is not rebuilt mid-click');
+    assert.equal(input.value, 'Main Door');
+    assert.equal(find(second, 'display-label').value, 'Main Door');
+    assert.equal(find(second, 'visibility-toggle').getAttribute('aria-label'), 'Hide Main Door');
+    assert.equal(find(second, 'movement-lock-toggle').getAttribute('aria-label'), 'Lock movement for Main Door');
+
+    await interactions.history.undo();
+    assert.equal(input.value, '');
+    assert.equal(find(second, 'display-label').value, '');
+});
+
 test('transient folder-child labels update durable metadata and undo cleanly', async (t) => {
     const childMeta = { cid: 'child-file', name: 'door.glb' };
     let rootCommits = 0;
