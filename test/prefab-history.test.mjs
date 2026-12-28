@@ -11,8 +11,10 @@ import {
     PREFAB_HISTORY_RECORD_TYPE,
     diffPrefabDefinitions,
     mergePrefabDefinitions,
+    mergeVariantOverrides,
     prefabHistoryRecord
 } from '../src/modules/core/inventory/PrefabHistory.js';
+import { recordPrefabRevision } from '../src/modules/core/inventory/PrefabLinks.js';
 import { TrashManager } from '../src/modules/core/storage/TrashManager.js';
 import inventoryModule from '../src/modules/core/inventory/index.js';
 import { PrefabHistoryManager } from '../src/modules/core/inventory/PrefabHistoryManager.js';
@@ -529,6 +531,126 @@ test('an override the base itself changed is a conflict, not a silent overwrite'
     assert.deepEqual(manager.get(variant.id).variant.overrides, []);
 });
 
+const named = (value, nodeId = 'node-1') => ({ nodeId, path: ['data', 'name'], value });
+
+// A post with a lamp on it, and a variant of the post that renames the lamp.
+async function nestedVariant() {
+    const { manager, history } = await createManager();
+    const make = async (name) => {
+        const { id } = await manager.createFromEntity(sourceEntity());
+        await promoteToGraph(manager, id, name);
+        return id;
+    };
+    const [lamp, other, post] = [await make('Lamp'), await make('Other lamp'), await make('Post')];
+    await manager.addNestedPrefab(post, lamp, 'node-1', { id: 'top' });
+    const { id } = await manager.createVariant(post, 'Red post');
+    manager.get(id).variant.nestedOverrides = [{ mountId: 'top', overrides: [named('Mine')] }];
+    await manager._changed(manager.get(id), 'Renamed the lamp');
+    // What revising the mount does, without going through an instance.
+    const revise = async (change) => {
+        const definition = manager.get(post);
+        recordPrefabRevision(definition);
+        change(definition);
+        await manager._changed(definition, 'Revised');
+    };
+    const shown = () => manager._expandDefinition(manager.get(id)).nodes.map((node) => node.data.name);
+    return { manager, history, id, lamp, other, post, revise, shown };
+}
+
+test('a base change to a nested Prefab the variant also changes is a conflict', async () => {
+    for (const [choice, name] of [['ours', 'Mine'], ['theirs', 'Theirs']]) {
+        const { manager, history, id, post, revise, shown } = await nestedVariant();
+        await revise(({ nestedPrefabs }) => { nestedPrefabs[0].overrides = [named('Theirs')]; });
+        const before = structuredClone(manager.get(id));
+        const stopped = await history.mergeFromBase(id);
+        assert.equal(stopped.reason, 'conflicts');
+        const [{ id: conflict, kind, mountId }] = stopped.conflicts;
+        assert.deepEqual([stopped.conflicts.length, kind, mountId], [1, 'base-changed', 'top']);
+        assert.match(stopped.names[conflict], /Lamp · .*data\.name/);
+        assert.deepEqual(manager.get(id), before, 'nothing changes before the choice');
+
+        const merged = await history.mergeFromBase(id, { resolutions: { [conflict]: choice } });
+        assert.deepEqual([merged.ok, merged.droppedOverrides], [true, choice === 'ours' ? 0 : 1]);
+        assert.ok(shown().includes(name));
+        assert.equal(manager.get(id).variant.baseRevision, manager.get(post).revision);
+    }
+
+    // The base changing something else there is no conflict.
+    const { history, id, revise } = await nestedVariant();
+    await revise(({ nestedPrefabs }) => {
+        nestedPrefabs[0].overrides = [{ nodeId: 'node-1', path: ['data', 'note'], value: 'new' }];
+    });
+    assert.equal((await history.mergeFromBase(id)).ok, true);
+});
+
+test('an override whose nested Prefab was removed or swapped is never kept by itself', async () => {
+    const gone = await nestedVariant();
+    await gone.revise((definition) => { definition.nestedPrefabs = []; });
+    const [conflict] = (await gone.history.mergeFromBase(gone.id)).conflicts;
+    assert.equal(conflict.kind, 'missing-mount');
+    // Keeping it would leave a variant that cannot be placed.
+    const kept = await gone.history.mergeFromBase(gone.id, { resolutions: { [conflict.id]: 'ours' } });
+    assert.equal(kept.reason, 'conflicts');
+    assert.equal((await gone.history.mergeFromBase(gone.id, { resolutions: { [conflict.id]: 'theirs' } })).ok, true);
+    assert.deepEqual(gone.manager.get(gone.id).variant.nestedOverrides, []);
+    assert.equal(gone.shown().length, 1);
+
+    const swapped = await nestedVariant();
+    await swapped.revise(({ nestedPrefabs }) => { nestedPrefabs[0].definitionId = swapped.other; });
+    assert.equal((await swapped.history.mergeFromBase(swapped.id)).conflicts[0].kind, 'base-changed');
+});
+
+test('a variant of a variant merges against what its base really holds', async () => {
+    const { manager, history } = await createManager();
+    const { id: root } = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, root, 'Lamp');
+    const { id: middle } = await manager.createVariant(root, 'Tall lamp', [named('Tall')]);
+    const { id: leaf } = await manager.createVariant(middle, 'Tall red lamp', [
+        named('Tall red'), { nodeId: 'node-1', path: ['data', 'tint'], value: 'red' }
+    ]);
+    await manager.reviseDefinition(middle, [{ nodeId: 'node-1', path: ['data', 'note'], value: 'new' }]);
+    assert.equal((await history.mergeFromBase(leaf)).ok, true, 'its own changes still have their target');
+    await manager.reviseDefinition(middle, [named('Taller')]);
+    const stopped = await history.mergeFromBase(leaf);
+    assert.deepEqual(stopped.conflicts.map(({ kind, override }) => [kind, override.value]), [['base-changed', 'Tall red']]);
+});
+
+test('history shows what a variant itself changed', async () => {
+    const { manager, history } = await createManager();
+    const { id: base } = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, base, 'Lamp');
+    const { id } = await manager.createVariant(base, 'Red lamp', [named('Before')]);
+    const { revision } = manager.get(id);
+    await manager.reviseDefinition(id, [named('After')]);
+
+    const [{ hash }] = await history.listCommits(id);
+    for (const diff of [await history.diffCommit(hash), await history.diffRevisions(id, revision)]) {
+        assert.deepEqual(diff.nodes.map(({ id: node, status, changes }) => [node, status, changes.map(
+            (change) => [change.path, change.before, change.after]
+        )]), [['node-1', 'changed', [['data.name', 'Before', 'After']]]]);
+        assert.deepEqual(diff.overrides, [{
+            mountId: null, nodeId: 'node-1', path: ['data', 'name'], status: 'changed', before: 'Before', after: 'After'
+        }]);
+    }
+
+    // Without the base there is nothing to apply them to, but they still show.
+    await manager.remove(id);
+    manager.templates = [];
+    await history.store.dropLayer(base);
+    const alone = await history.diffCommit(hash);
+    assert.deepEqual([alone.nodes, alone.overrides.length], [[], 1]);
+});
+
+test('history shows a change inside a nested Prefab', async () => {
+    const { manager, history, id } = await nestedVariant();
+    const [{ hash }] = await history.listCommits(id);
+    const diff = await history.diffCommit(hash);
+    assert.equal(diff.nestedChanged, true);
+    assert.deepEqual(diff.overrides, [{
+        mountId: 'top', nodeId: 'node-1', path: ['data', 'name'], status: 'added', before: null, after: 'Mine'
+    }]);
+});
+
 test('merging from a base is refused for a definition that is not a variant', async () => {
     const { manager, history } = await createManager();
     const created = await manager.createFromEntity(sourceEntity());
@@ -538,6 +660,22 @@ test('merging from a base is refused for a definition that is not a variant', as
 });
 
 // --- share -------------------------------------------------------
+
+test('keeping an override keeps its place among the others', () => {
+    const base = (revision, x) => ({
+        revision, nodes: [{ id: 'node-1', data: { properties: { x, y: 1 } } }]
+    });
+    const overrides = [
+        { nodeId: 'node-1', path: ['data', 'properties'], value: { x: 9, y: 9 } },
+        { nodeId: 'node-1', path: ['data', 'properties', 'y'], value: 5 }
+    ];
+    const variant = { variant: { baseDefinitionId: 'base', baseRevision: 1, overrides } };
+    const merge = (choice) => mergeVariantOverrides(base(1, 1), base(2, 2), variant, {
+        'node-1:data.properties': choice
+    }).definition.variant.overrides;
+    assert.deepEqual(merge('ours'), overrides, 'a later override still wins over an earlier one');
+    assert.deepEqual(merge('theirs'), [overrides[1]]);
+});
 
 test('a shared Prefab arrives with verifiable authorship and can be adopted', async () => {
     const author = await createManager();

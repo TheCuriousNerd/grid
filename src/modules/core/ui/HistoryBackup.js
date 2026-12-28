@@ -60,7 +60,22 @@ export function describeBackup(summary, size) {
         });
     }
 
+    if (summary.lostAssets?.length) {
+        blocks.push({
+            type: 'paragraph',
+            label: 'This cannot be added to your earlier backup',
+            text: `${plural(summary.lostAssets.length, 'file')} in it ${summary.lostAssets.length === 1 ? 'is' : 'are'} `
+                + 'no longer on this computer. To continue it, cancel, import the earlier backup to get '
+                + `${summary.lostAssets.length === 1 ? 'the file' : 'the files'} back, and try again. `
+                + 'Otherwise upload this one to a new, empty repository.'
+        });
+    }
+
     const absent = [];
+    if (summary.laterAssets?.length) {
+        absent.push(`${plural(summary.laterAssets.length, 'file')} that arrived after your last backup `
+            + `(${summary.laterAssets.length === 1 ? 'it' : 'they'} will be in the next version you record)`);
+    }
     if (summary.missingAssets.length) {
         absent.push(`${plural(summary.missingAssets.length, 'file')} whose contents are not on this computer`);
     }
@@ -109,6 +124,8 @@ export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparin
         signal
     });
     if (accepted !== true || signal?.aborted) return null;
+    await result.remember?.();
+    if (signal?.aborted) return null;
     downloadFile(new Blob([bytes], { type: 'application/zip' }), filename);
     return filename;
 }

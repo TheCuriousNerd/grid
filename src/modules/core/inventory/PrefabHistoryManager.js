@@ -1,7 +1,7 @@
 import { isZipFile } from '../spaces/HistoryGit.js';
 import { LayerHistoryStore } from '../spaces/LayerHistoryStore.js';
 import { normalizeAnyPrefab, trackOperations } from './ObjectTemplateManager.js';
-import { recordPrefabRevision } from './PrefabLinks.js';
+import { applyPrefabNodePatches, applyPrefabVariant, recordPrefabRevision } from './PrefabLinks.js';
 import {
     PREFAB_HISTORY_FILE_PREFIX,
     diffPrefabDefinitions,
@@ -145,7 +145,7 @@ export class PrefabHistoryManager {
             ? (Array.isArray(commit.parents) ? commit.parents[0] : null)
             : baseHash;
         const before = parentHash ? await this.definitionAt(parentHash) : null;
-        return { commit: commitHash, base: parentHash || null, ...diffPrefabDefinitions(before, after) };
+        return { commit: commitHash, base: parentHash || null, ...await this._diff(before, after) };
     }
 
     /**
@@ -167,8 +167,53 @@ export class PrefabHistoryManager {
         return {
             from: { revision: fromRevision, commit: from.hash },
             to: { revision: to.worldRevision, commit: to.hash },
-            ...diffPrefabDefinitions(before, after)
+            ...await this._diff(before, after)
         };
+    }
+
+    // A variant has no nodes of its own, so it is compared by what it amounts
+    // to. Without its base, only its own changes can be listed.
+    async _diff(before, after) {
+        const [old, now] = [before && await this._effective(before), await this._effective(after)];
+        return now && (old || !before)
+            ? diffPrefabDefinitions(old, now)
+            : diffPrefabDefinitions(before, after);
+    }
+
+    // What a definition holds, with every base it builds on at the revision
+    // that was recorded for it. Null when one of those is not here any more.
+    async _effective(definition, seen = new Set()) {
+        if (!definition?.variant) return definition || null;
+        if (seen.has(definition.id)) return null;
+        seen.add(definition.id);
+        const { baseDefinitionId, baseRevision } = definition.variant;
+        const base = await this._effective(
+            await this._definitionAtRevision(baseDefinitionId, baseRevision), seen
+        );
+        if (!base) return null;
+        try {
+            const { nodes, nestedPrefabs, ...rest } = applyPrefabVariant(structuredClone(base), definition);
+            const { nodes: ignored, nestedPrefabs: none, ...own } = definition;
+            return { ...rest, ...own, rootNodeId: rest.rootNodeId, nodes, nestedPrefabs };
+        } catch (error) {
+            console.warn(`[Prefabs] Could not work out variant ${definition.id}:`, error);
+            return null;
+        }
+    }
+
+    // The nested Prefabs a variant changes, as its base has them.
+    async _withMounted(base, variant) {
+        const mounted = {};
+        for (const { mountId } of variant.variant.nestedOverrides || []) {
+            const mount = base.nestedPrefabs?.find((candidate) => candidate.id === mountId);
+            if (!mount) continue;
+            const child = await this._effective(this.templates?.get?.(mount.definitionId));
+            const nodes = structuredClone(child?.nodes || []);
+            const present = new Set(nodes.map((node) => node.id));
+            applyPrefabNodePatches(nodes, (mount.overrides || []).filter(({ nodeId }) => present.has(nodeId)));
+            mounted[mountId] = { definitionId: mount.definitionId, name: child?.name, nodes, missing: !child };
+        }
+        return { ...base, mounted };
     }
 
     /**
@@ -228,14 +273,24 @@ export class PrefabHistoryManager {
             return { ok: false, reason: 'already-current' };
         }
 
-        const baseAtFork = await this._definitionAtRevision(
-            base.id, variant.variant.baseRevision
-        );
-        if (!baseAtFork) return { ok: false, reason: 'missing-base-revision' };
+        // As it is now: it may be edited while the rest is being read.
+        const now = structuredClone(base);
+        const [baseAtFork, baseNow] = [
+            await this._effective(await this._definitionAtRevision(base.id, variant.variant.baseRevision)),
+            await this._effective(now)
+        ];
+        if (!baseAtFork || !baseNow) return { ok: false, reason: 'missing-base-revision' };
+        const [before, after] = [
+            await this._withMounted(baseAtFork, variant), await this._withMounted(baseNow, variant)
+        ];
+        // It may only be in Trash, so its overrides are not dropped for that.
+        if (Object.values(after.mounted).some(({ missing }) => missing)) {
+            return { ok: false, reason: 'missing-nested' };
+        }
 
         // A variant's content is its overrides, not its own nodes, so the merge
         // is over those rather than over a node graph it does not have.
-        const merged = mergeVariantOverrides(baseAtFork, base, variant, resolutions);
+        const merged = mergeVariantOverrides(before, after, variant, resolutions);
         if (!merged.ok) {
             return {
                 ok: false,
@@ -248,14 +303,13 @@ export class PrefabHistoryManager {
         const applied = await this._replaceDefinition(
             variant,
             merged.definition,
-            `Merged base revision ${base.revision}`
+            `Merged base revision ${now.revision}`
         );
         return applied
             ? {
                 ok: true,
-                baseRevision: base.revision,
-                droppedOverrides: (variant.variant.overrides || []).length
-                    - merged.definition.variant.overrides.length
+                baseRevision: now.revision,
+                droppedOverrides: merged.dropped
             }
             : { ok: false, reason: 'invalid-merge' };
     }

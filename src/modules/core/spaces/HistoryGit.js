@@ -11,6 +11,7 @@ import {
     missingHistoryFeatures,
     treeObject
 } from './LayerHistory.js';
+import { BackupLog } from './HistoryBackups.js';
 import { GitReader, GitWriter, bytesText, readZip, textBytes, zipRepository } from './GitFormat.js';
 
 /**
@@ -29,6 +30,8 @@ import { GitReader, GitWriter, bytesText, readZip, textBytes, zipRepository } fr
  * so a later export continues an earlier one instead of rewriting it. Changing
  * anything written here (the constant files, the JSON layout, the trailers)
  * breaks that for every backup already made. Add a new layout version instead.
+ * The one thing that differs between computers is which attached files are here,
+ * so `HistoryBackups.js` remembers what earlier backups held.
  *
  * Reading back rebuilds each version and compares hashes. One that matches is
  * the original, signature included. One that does not was made or edited in
@@ -63,6 +66,7 @@ const NO_MESSAGE = '(no message)';
 // Left in place of a file that is too large. Not a Git LFS pointer, which would
 // promise a file no server was ever sent; some refuse an upload over that.
 const LEFT_OUT = 'This file was too large for a Grid backup, so it is not included.\n';
+const leftOutNote = (hash, size) => `${LEFT_OUT}sha256 ${hash}\nsize ${size}\n`;
 const CONSTANT_FILES = {
     '.gitattributes': '* text eol=lf\nassets/** -text\n',
     'README.md': '# Grid backup\n\n'
@@ -154,9 +158,11 @@ function folderName(label) {
 
 /**
  * Build the zip. `source` is `{ branches, head, readCommit, readTreeParts,
- * readObject, getSignature, loadAsset }`; `head` is a branch name or a version.
- * Returns `{ bytes, filename, summary }`, where the summary says what a person
- * should know before putting the file anywhere public. With `currentOnly`, the
+ * readObject, getSignature, loadAsset, backups }`; `head` is a branch name or a
+ * version, and `backups` what earlier ones held. Returns `{ bytes, filename,
+ * summary, log }`, where the summary says what a person should know before
+ * putting the file anywhere public, and the log is for `backups` once this one
+ * is saved. With `currentOnly`, the
  * folder and file get their own name, so unzipping one never lands in a full
  * backup's repository.
  */
@@ -165,17 +171,21 @@ export async function exportHistoryToGit(source, {
 } = {}) {
     const writer = new GitWriter();
     const objectBlobs = new Map();
+    const assetBlobs = new Map();
     const assetFiles = new Map();
+    const assetNotes = new Map();
+    const log = new BackupLog();
     const commits = new Map();
     const everObjects = new Set();
     const missingAssets = new Set();
-    const largeAssets = [];
+    const lostAssets = new Set();
     const messages = [];
     const authors = new Set();
     let assetBytes = 0;
     let boundaries = 0;
     let tipFiles = null;
     let tipObjects = 0;
+    let laterAssets = [];
 
     const addFile = async (bytes) => ({ id: await writer.add('blob', bytes), bytes });
     const constants = {
@@ -187,25 +197,50 @@ export async function exportHistoryToGit(source, {
         constantFiles.push([path, await addFile(bytes)]);
     }
 
-    const addAsset = async (hash) => {
-        if (!assetFiles.has(hash)) {
-            const bytes = await source.loadAsset(hash);
-            let entry = null;
-            if (!bytes) {
-                missingAssets.add(hash);
-            } else if (bytes.length > GIT_ASSET_MAX_BYTES
-                || assetBytes + bytes.length > GIT_ASSETS_MAX_BYTES) {
-                largeAssets.push({ hash, size: bytes.length });
-                entry = [`assets/${hash}`, await addFile(
-                    textBytes(`${LEFT_OUT}sha256 ${hash}\nsize ${bytes.length}\n`)
-                )];
-            } else {
-                assetBytes += bytes.length;
-                entry = [`assets/${hash}${assetExtension(bytes)}`, await addFile(bytes)];
+    // Only its place in the repository is kept, not the bytes.
+    const loadAsset = async (hash) => {
+        const bytes = await source.loadAsset(hash);
+        assetBlobs.set(hash, !!bytes);
+        return bytes;
+    };
+
+    // The file, the note in its place, or null, for one version. What an
+    // earlier backup did with that version comes first; see HistoryBackups.
+    const addAsset = async (hash, version, commit) => {
+        const decided = await source.backups?.decided(version, commit, hash);
+        const done = (state, entry, details) => {
+            log.add(version, commit, hash, state, details);
+            return entry;
+        };
+        const note = async (size) => {
+            if (!assetNotes.has(hash)) {
+                const text = textBytes(leftOutNote(hash, size));
+                assetNotes.set(hash, { size, entry: [`assets/${hash}`, await addFile(text)] });
             }
-            assetFiles.set(hash, entry);
+            return done('noted', assetNotes.get(hash).entry, { size });
+        };
+        if (decided?.state === 'missing') {
+            if (!assetBlobs.has(hash)) await loadAsset(hash);
+            if (!assetBlobs.get(hash)) missingAssets.add(hash);
+            return done('missing', null);
         }
-        return assetFiles.get(hash);
+        if (decided?.state === 'noted') return await note(decided.size);
+        if (assetFiles.has(hash)) return done('kept', assetFiles.get(hash));
+        if (!decided && assetNotes.has(hash)) return await note(assetNotes.get(hash).size);
+
+        const bytes = assetBlobs.get(hash) === false ? null : await loadAsset(hash);
+        if (!bytes) {
+            missingAssets.add(hash);
+            if (decided) lostAssets.add(hash);
+            return done('missing', null, { lost: !!decided });
+        }
+        if (!decided && (bytes.length > GIT_ASSET_MAX_BYTES
+            || assetBytes + bytes.length > GIT_ASSETS_MAX_BYTES)) {
+            return await note(bytes.length);
+        }
+        assetBytes += bytes.length;
+        assetFiles.set(hash, [`assets/${hash}${assetExtension(bytes)}`, await addFile(bytes)]);
+        return done('kept', assetFiles.get(hash));
     };
 
     const addObject = async (hash) => {
@@ -238,9 +273,11 @@ export async function exportHistoryToGit(source, {
             everObjects.add(id);
             for (const asset of object.assets) assets.add(asset);
         }
+        const later = [];
         for (const asset of assets) {
-            const file = await addAsset(asset);
+            const file = await addAsset(asset, hash, commit);
             if (file) files.set(...file);
+            else if (assetBlobs.get(asset)) later.push(asset);
         }
 
         const parents = [];
@@ -261,7 +298,7 @@ export async function exportHistoryToGit(source, {
             + `author ${who}\ncommitter ${who}\n\n`
             + commitMessage(hash, stored, source.getSignature(hash))
         )));
-        return { files, objects: Object.keys(entities).length };
+        return { files, objects: Object.keys(entities).length, later };
     };
 
     const branches = {};
@@ -301,6 +338,7 @@ export async function exportHistoryToGit(source, {
             if (hash === source.branches[headName] || hash === source.head) {
                 tipFiles = converted.files;
                 tipObjects = converted.objects;
+                laterAssets = converted.later;
             }
             pending.pop();
             if (performance.now() - lastPause > 30) {
@@ -332,12 +370,17 @@ export async function exportHistoryToGit(source, {
             deletedObjects: everObjects.size - tipObjects,
             messages: messages.length,
             authors: authors.size,
-            assets: [...assetFiles.values()].filter(Boolean).length - largeAssets.length,
+            assets: assetFiles.size,
             assetBytes,
             missingAssets: [...missingAssets],
-            largeAssets,
+            largeAssets: [...assetNotes].map(([hash, { size }]) => ({ hash, size })),
+            // Here now, but not when the latest version was first backed up.
+            laterAssets,
+            // In an earlier backup but gone since, so this one cannot continue it.
+            lostAssets: [...lostAssets],
             incomplete: boundaries > 0
-        }
+        },
+        log
     };
 }
 
@@ -347,7 +390,7 @@ export async function exportHistoryToGit(source, {
  *
  *   { kind, label, heads: [{ hash, branch }], commits: Map hash → info,
  *     objects: Map hash → text, signatures: Map, assets: Map hash → bytes,
- *     boundaries, skipped, missingAssets, historyIncluded }
+ *     boundaries, skipped, missingAssets, historyIncluded, log }
  *
  * `info` is `{ original, signed }`. `verifySignature(hash, signature, key)`
  * decides `signed`.
@@ -362,6 +405,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
     const signatures = new Map();
     const assetBlobs = new Map();
     const neededAssets = new Set();
+    const versionAssets = [];
     const boundaries = new Set();
     const skipped = [];
     const parsedObjects = new Map();
@@ -396,10 +440,15 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         const info = files.has(infoFile(kind)) ? await json(infoFile(kind)) : {};
         const entities = {};
         const values = [];
+        const assets = new Map();
         for (const [path, key] of files) {
             if (path.startsWith('assets/')) {
                 const hash = path.match(/^assets\/([0-9a-f]{64})(?:\.[a-z0-9]+)?$/)?.[1];
-                if (hash) assetBlobs.set(hash, () => read(key));
+                if (!hash) continue;
+                assets.set(hash, key);
+                // One version can hold a note where another has the file.
+                if (!assetBlobs.has(hash)) assetBlobs.set(hash, new Map());
+                assetBlobs.get(hash).set(key, () => read(key));
                 continue;
             }
             if (!path.startsWith('objects/') || !path.endsWith('.json')) continue;
@@ -417,7 +466,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             entities[parsed.id] = parsed.hash;
             values.push(parsed);
         }
-        return { info, entities, values, newerLayout: about.version !== GIT_LAYOUT_VERSION || !!about.needs };
+        return { info, entities, values, assets, newerLayout: about.version !== GIT_LAYOUT_VERSION || !!about.needs };
     };
 
     const keepTree = async (tree, values) => {
@@ -503,6 +552,9 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
                         && await verifySignature(named, signature, meta.authorPublicKey);
                     if (signed) signatures.set(named, signature);
                     commits.set(named, { original: true, signed });
+                    const needed = collectAssetHashes(tree.components ?? [], new Set());
+                    for (const { value } of version.values) collectAssetHashes(value, needed);
+                    versionAssets.push({ version: named, commit: meta, needed, files: version.assets });
                     for (const parent of meta.parents || []) boundaries.add(parent);
                     return [named];
                 }
@@ -564,14 +616,30 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
 
     const assets = new Map();
     const missingAssets = [];
+    const notes = new Map();
     for (const hash of neededAssets) {
-        const bytes = await assetBlobs.get(hash)?.();
-        const actual = bytes && [...new Uint8Array(
-            await globalThis.crypto.subtle.digest('SHA-256', bytes)
-        )].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-        // The note left in place of a large file, or an altered one.
-        if (actual === hash) assets.set(hash, bytes);
-        else missingAssets.push(hash);
+        for (const [key, read] of assetBlobs.get(hash) || []) {
+            const bytes = await read();
+            const actual = bytes && [...new Uint8Array(
+                await globalThis.crypto.subtle.digest('SHA-256', bytes)
+            )].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+            if (actual === hash) assets.set(hash, bytes);
+            else if (bytes?.length < 1000) {
+                // The note left in place of a large file, or an altered one.
+                const size = Number(bytesText(bytes).match(/\nsize (\d+)\n$/)?.[1]);
+                if (bytesText(bytes) === leftOutNote(hash, size)) notes.set(key, size);
+            }
+        }
+        if (!assets.has(hash)) missingAssets.push(hash);
+    }
+    const log = new BackupLog();
+    for (const { version, commit, needed, files } of versionAssets) {
+        for (const hash of needed) {
+            const key = files.get(hash);
+            if (key === undefined) log.add(version, commit, hash, 'missing');
+            else if (notes.has(key)) log.add(version, commit, hash, 'noted', { size: notes.get(key) });
+            else log.add(version, commit, hash, 'kept');
+        }
     }
     return {
         kind,
@@ -584,6 +652,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         missingAssets,
         skipped,
         historyIncluded: !!gitFolder,
+        log,
         boundaries: [...boundaries].filter((hash) => !commits.has(hash))
     };
 }

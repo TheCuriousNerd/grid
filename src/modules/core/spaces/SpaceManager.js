@@ -2491,7 +2491,7 @@ export class SpaceManager {
         }
 
         if (force) await this._recordCheckpointBeforeReplace(layerId);
-        if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, 'layer-history')) {
+        if (!await this._applyHistoryVersion(snapshot, materialized.layerInfo, layerId, 'layer-history')) {
             return false;
         }
 
@@ -3162,38 +3162,37 @@ export class SpaceManager {
     // One authored object change, applied exactly the way an owner's own edit
     // is: apply locally (live or cold), then broadcast it as a signed delta.
     // The broadcast helper also records the attribution.
-    async _applyAuthoredObjectDelta(layerId, action, payload) {
+    async _applyAuthoredObjectDelta(layerId, action, payload, { replaceExisting = false } = {}) {
         const ownerPublicKey = this.layerInfo.get(layerId)?.owner || null;
         if (!ownerPublicKey) return false;
 
+        const scope = { context: 'layer', ownerPublicKey, layerId };
         const applied = this.layerEntities.has(layerId)
-            ? await this._applyDeltaLive({ action, ...payload }, layerId)
+            ? await this._applyDeltaLive({ action, ...payload }, layerId, { replaceExisting })
             : this._applyDeltaCold({ action, ...payload }, layerId);
         if (!applied) return false;
 
-        this._broadcastEntityDelta(action, payload, {
-            context: 'layer',
-            ownerPublicKey,
-            layerId
-        });
+        // Visitors add an object only when they do not have one by that name.
+        if (replaceExisting) this._broadcastEntityDelta('remove', { entityId: payload.entity.id }, scope);
+        this._broadcastEntityDelta(action, payload, scope);
         return true;
     }
 
     // Restoring one object replaces it outright rather than patching it.
     // `_applyEntityPropertyPatch` is the replication allow-list; a historical
     // object must come back with the complete authored payload it was stored
-    // with, including fields replication never carries.
+    // with, including fields replication never carries. The live one goes only
+    // when the other is ready, so a module that refuses it costs nothing.
     async _replaceLayerObject(layerId, serialized) {
         if (!serialized?.id || !serialized.type) return false;
-        if (this.layerEntities.get(layerId)?.has(serialized.id)) {
-            const removed = await this._applyAuthoredObjectDelta(layerId, 'remove', {
-                entityId: serialized.id
-            });
-            if (!removed) return false;
+        try {
+            return await this._applyAuthoredObjectDelta(layerId, 'spawn', {
+                entity: this._cloneJSON(serialized)
+            }, { replaceExisting: this.layerEntities.get(layerId)?.has(serialized.id) === true });
+        } catch (error) {
+            console.warn(`[Spaces] Could not restore object '${serialized.id}':`, error);
+            return false;
         }
-        return await this._applyAuthoredObjectDelta(layerId, 'spawn', {
-            entity: this._cloneJSON(serialized)
-        });
     }
 
     _serializedLayerEntity(layerId, entityId) {
@@ -5655,7 +5654,7 @@ export class SpaceManager {
     }
 
     // Apply a spawn/remove/move delta to a layer that is loaded in memory.
-    async _applyDeltaLive(delta, layerId) {
+    async _applyDeltaLive(delta, layerId, { replaceExisting = false } = {}) {
         if (delta.action === 'preview') return this.transformPreview.receive(delta.preview,layerId);
         if (delta.action === 'space-components') {
             if (layerId === PLAZA_LAYER) return false;
@@ -5675,7 +5674,7 @@ export class SpaceManager {
         try {
             if (delta.action === 'spawn' && delta.entity?.id && delta.entity.type) {
                 const existing = entitiesModule.api.get(delta.entity.id);
-                if (existing) {
+                if (existing && !replaceExisting) {
                     // The visitor who originated an optimistic spawn already
                     // has it; the owner's signed echo is still authoritative.
                     applied = this.layerEntities.get(layerId)?.has(delta.entity.id) === true;
@@ -5686,7 +5685,8 @@ export class SpaceManager {
                     }, {
                         allowUnavailableType: true,
                         preserveSerializedData: true,
-                        requiredId: delta.entity.id
+                        requiredId: delta.entity.id,
+                        replaceExisting
                     });
                     if (entity?.id === delta.entity.id) {
                         if (!this.layerEntities.has(layerId)) {

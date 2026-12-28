@@ -109,16 +109,21 @@ function createHarness({
             get: (id) => entities.get(id) || null,
             getAll: () => [...entities.values()],
             getTypes: () => [...knownTypes],
-            async spawn(type, data = {}) {
+            async spawn(type, data = {}, { replaceExisting = false } = {}) {
                 if (!knownTypes.has(type)) return null;
+                data = await grid.hooks.filter('entity:spawn', data);
+                if (data === null) return null;
                 const id = data.id || `generated-${entities.size + 1}`;
-                if (entities.has(id)) return null;
+                if (entities.has(id)) {
+                    if (!replaceExisting) return null;
+                    entityModule.api.remove(id);
+                }
                 const entity = makeEntity(id, type, data);
                 entities.set(id, entity);
                 return entity;
             },
             remove(id) {
-                entities.delete(id);
+                if (entities.delete(id)) grid.modules.emit('entity:removed', { id });
             }
         }
     };
@@ -696,6 +701,25 @@ test('a revert moves history forward instead of rewriting it', async () => {
 
     // Same content as the commit it restored, so it must reuse that tree.
     assert.equal(commits[0].tree, commits[2].tree);
+});
+
+test('restoring a whole version brings back its layer name and space', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    const info = harness.manager.layerInfo.get(LAYER);
+    info.name = 'Greenhouse';
+    info.spaceId = 'forest';
+    harness.manager.layers.set(LAYER, 'forest');
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+
+    assert.equal(await harness.manager.revertLayerToCommit(LAYER, first.hash), true);
+    assert.deepEqual([info.name, info.spaceId, harness.manager.layers.get(LAYER)], ['Workshop', 'home', 'home']);
+    const [latest] = await harness.manager.listLayerCommits(LAYER);
+    assert.match(latest.message, /^Revert to /);
+    assert.equal(latest.tree, first.tree, 'the version recorded is the one restored');
+    assert.equal(await harness.manager.hasUncommittedLayerChanges(LAYER), false);
 });
 
 test('a revert is refused when a committed object is loaded in another layer', async () => {
@@ -1374,6 +1398,30 @@ test('a selective apply broadcasts ordinary signed deltas, not a whole-world rep
     assert.ok(types.includes('layer-entity'));
     assert.ok(!types.includes('world-snapshot-replaced'),
         'one object changing must not replace every visitor\'s world');
+});
+
+test('an object stays when a module stops its recorded version from being added', async () => {
+    for (const refuse of [() => null, () => { throw new Error('broken module'); }]) {
+        const harness = createHarness();
+        await harness.manager.layerHistory.load();
+        const lamp = (color) => ({ components: [{ id: 'c1', type: 'light', version: 1, properties: { color } }] });
+        const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', lamp('red')));
+        const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+        cube.position.x = 9;
+        cube.data = lamp('blue');
+        const second = await harness.manager.commitLayer(LAYER, { message: 'two' });
+        // Refuses every version of it, so putting the old one back would fail too.
+        harness.grid.hooks.register('entity:spawn', refuse);
+        harness.signedBroadcasts.length = 0;
+
+        const result = await harness.manager.applyLayerCommitObjects(LAYER, first.hash, ['cube-1']);
+        assert.deepEqual(result, { applied: [], removed: [], failed: ['cube-1'] });
+        assert.equal(await harness.manager.restoreLayerObjectComponent(LAYER, first.hash, 'cube-1', 'c1'), false);
+        assert.equal(harness.entities.get('cube-1'), cube, 'the live object was never taken away');
+        assert.ok(harness.manager.layerEntities.get(LAYER).has('cube-1'));
+        assert.deepEqual(harness.signedBroadcasts, [], 'visitors are told nothing');
+        assert.equal(harness.manager.layerHistory.getLayerRefs(LAYER).head, second.hash);
+    }
 });
 
 test('a selective apply records its own forward commit', async () => {

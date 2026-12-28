@@ -1028,6 +1028,8 @@ Invariants that must not be relaxed:
   signed `layer-entity` delta, never as a whole-world replacement, and is
   *replaced* (remove + spawn with the stored record) rather than
   property-patched, so the complete authored payload comes back.
+- Replace a live object with `spawn(..., { requiredId, replaceExisting: true })`,
+  never by removing it first: a module may refuse the new one, or both.
 - **The stored format is permanent.** The commit envelope never changes; anything
   an older build would misread is named in `needs`; unknown fields are written
   back; and an index from a newer build is view-only. A version that cannot be
@@ -1036,6 +1038,10 @@ Invariants that must not be relaxed:
 - The Git layout in `HistoryGit.js` is frozen: the same version must always give
   the same Git commit, or existing backups can no longer be continued. Never
   regenerate `test/fixtures/history/`.
+- Which attached files are on this computer is the one thing that can change a Git
+  commit. `HistoryBackups.js` keeps what each saved or opened backup held, and that
+  decides for versions already backed up. Record it only once a backup is saved, and
+  make none when the record cannot be read.
 - A version imported without a valid signature is always shown as unsigned.
 - `shallow` lists versions this computer never received. Never add one that is
   kept here, and drop it once it arrives: the retention walk stops there, so
@@ -1075,7 +1081,8 @@ Invariants that must not be relaxed:
   ring inside a commit would put every earlier revision in every commit. A
   variant merges its *overrides*, not nodes it does not have, and an override
   whose path the base itself changed is a conflict rather than a silent
-  overwrite. An imported version-1 definition always becomes a copy, because that
+  overwrite, inside nested Prefabs too. Compare a variant with its base applied:
+  its own `nodes` are empty. An imported version-1 definition always becomes a copy, because that
   shape carries no author and the authority check would treat it as the
   receiver's own.
 - Git backups are the only way to share history as a file. An import is untrusted:

@@ -204,6 +204,116 @@ test('a later export continues the earlier one', { skip: !hasGit }, async () => 
     }
 });
 
+const tipOf = (bytes) => {
+    const files = unzipSync(bytes);
+    const name = Object.keys(files).find((entry) => entry.endsWith('/.git/refs/heads/main'));
+    return new TextDecoder().decode(files[name]).trim();
+};
+const LOST = Buffer.from('a file that was not here the first time');
+
+// `keep` is what choosing Save does; without it the backup was declined.
+async function backUp(harness, { keep = true, layerId = 0, ...options } = {}) {
+    const result = await harness.store.exportRepository(layerId, options);
+    if (keep) await result.remember();
+    return { ...result, tip: tipOf(result.bytes) };
+}
+
+async function withMissingFile() {
+    const harness = await createStore();
+    const hash = sha256(LOST);
+    const photo = cube('photo', { hash });
+    await commit(harness, 'One', [photo]);
+    await commit(harness, 'Two', [photo, cube('lamp')]);
+    return { ...harness, hash, photo };
+}
+
+test('a file that turns up later does not rewrite versions already backed up', { skip: !hasGit }, async () => {
+    const harness = await withMissingFile();
+    const first = await backUp(harness);
+    assert.deepEqual(first.summary.missingAssets, [harness.hash]);
+
+    harness.blobs.set(harness.hash, LOST);
+    const same = await backUp(harness);
+    assert.equal(same.tip, first.tip);
+    assert.deepEqual([same.summary.missingAssets, same.summary.laterAssets], [[], [harness.hash]]);
+    assert.match(describeBackup(same.summary, 1).map(({ text }) => text).join(), /next version you record/);
+
+    await commit(harness, 'Three', [harness.photo]);
+    const next = await backUp(harness);
+    assert.deepEqual([next.summary.laterAssets, next.summary.lostAssets, next.summary.assets], [[], [], 1]);
+    const [old, fresh] = [unpack(first.bytes), unpack(next.bytes)];
+    try {
+        git(old.repo, 'pull', '-q', '--ff-only', fresh.repo, 'main');
+        assert.ok(fs.readFileSync(path.join(old.repo, `assets/${harness.hash}`)).equals(LOST));
+    } finally {
+        for (const { folder } of [old, fresh]) fs.rmSync(folder, { recursive: true });
+    }
+
+    // Another computer continues it too, once it has opened the backup.
+    const other = await createStore({ identity: harness.identity });
+    const { head } = await other.store.importRepository(next.bytes);
+    assert.ok(other.blobs.get(harness.hash).equals(LOST));
+    await other.store.adoptHistory(3, { commit: head });
+    assert.equal((await backUp(other, { layerId: 3 })).tip, next.tip);
+});
+
+test('a declined backup leaves nothing to match', async () => {
+    const harness = await withMissingFile();
+    const documents = [...harness.documents.keys()];
+    await backUp(harness, { keep: false });
+    await backUp(harness, { currentOnly: true });
+    assert.deepEqual([...harness.documents.keys()], documents);
+    harness.blobs.set(harness.hash, LOST);
+    const { summary } = await backUp(harness);
+    assert.deepEqual([summary.assets, summary.laterAssets], [1, []]);
+});
+
+test('a backup that cannot continue the last one says so, and importing that one repairs it', async () => {
+    const harness = await withMissingFile();
+    harness.blobs.set(harness.hash, LOST);
+    const first = await backUp(harness);
+    harness.blobs.delete(harness.hash);
+    const broken = await backUp(harness);
+    assert.notEqual(broken.tip, first.tip);
+    assert.deepEqual(broken.summary.lostAssets, [harness.hash]);
+    assert.match(describeBackup(broken.summary, 1).map(({ text }) => text).join(), /import .*earlier/i);
+
+    // The new one has its own line from here on.
+    const again = await backUp(harness);
+    assert.deepEqual([again.tip, again.summary.lostAssets], [broken.tip, []]);
+
+    await harness.store.importRepository(first.bytes);
+    assert.equal((await backUp(harness)).tip, first.tip);
+});
+
+test('a file left out for its size stays a note after it is gone', async () => {
+    const harness = await createStore();
+    const big = Buffer.alloc(51 * 1024 * 1024, 7);
+    const hash = sha256(big);
+    harness.blobs.set(hash, big);
+    await commit(harness, 'Big', [cube('film', { hash })]);
+    const first = await backUp(harness);
+    harness.blobs.delete(hash);
+    const second = await backUp(harness);
+    assert.equal(second.tip, first.tip);
+    assert.deepEqual(second.summary.largeAssets, [{ hash, size: big.length }]);
+    const other = await createStore();
+    const { head } = await other.store.importRepository(first.bytes);
+    await other.store.adoptHistory(0, { commit: head });
+    assert.equal((await backUp(other)).tip, first.tip);
+});
+
+test('a backup is not made when what earlier ones held cannot be read', async () => {
+    const harness = await withMissingFile();
+    await backUp(harness);
+    const [name] = [...harness.documents.keys()].filter((entry) => entry.endsWith('_backups.json'));
+    const text = JSON.stringify(harness.documents.get(name));
+    assert.ok(!text.includes('"hash"'), 'the record must not keep files from being cleaned up');
+    harness.documents.set(name, { ...harness.documents.get(name), version: 2 });
+    await assert.rejects(harness.store.exportRepository(0), /newer version of Grid/);
+    await harness.store.exportRepository(0, { currentOnly: true });
+});
+
 test('a backup of the current version stands alone, and is still that version', { skip: !hasGit }, async () => {
     const harness = await sampleHistory();
     const { head } = harness.store.getLayerRefs(0);
@@ -489,8 +599,14 @@ test('a forged signature or a changed file is never presented as the original', 
         const result = await fresh.store.importRepository(zipFolder(repo));
         assert.equal(fresh.store.getCommitSignature(harness.store.getLayerRefs(0).head) ?? null, null);
         assert.ok(result.unsigned >= 1);
-        assert.ok(result.missingAssets.includes(harness.picture));
-        assert.ok(!fresh.blobs.has(harness.picture));
+        assert.ok(!result.missingAssets.includes(harness.picture));
+        assert.ok(fresh.blobs.get(harness.picture).equals(PNG), 'an earlier version still has the real one');
+
+        // Without earlier versions there is only the changed one.
+        const files = await createStore();
+        const without = await files.store.importRepository(zipFolder(repo, { withGit: false }));
+        assert.ok(without.missingAssets.includes(harness.picture));
+        assert.ok(!files.blobs.has(harness.picture));
 
         // Nor does it replace the good one its author holds.
         const { head } = harness.store.getLayerRefs(0);

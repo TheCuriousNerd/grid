@@ -197,8 +197,9 @@ made from, unless it is already the latest state there. A save without such a la
 
 `spaces.api.exportLayerHistoryRepository(layerId)` (window: **Back up…**) and
 `inventory.api.exportPrefabRepository(prefabId)` (Prefab menu: **Back Up…**)
-return `{ bytes, filename, summary }`: a zip holding an ordinary Git repository
-with every branch, ready to commit to or push. `HistoryGit.js` does the
+return `{ bytes, filename, summary, remember }`: a zip holding an ordinary Git
+repository with every branch, ready to commit to or push. Call `remember()` once
+the file is really saved, as the windows do, so that the next one continues it. `HistoryGit.js` does the
 conversion and `GitFormat.js` reads and writes Git's files; neither needs Git
 installed.
 
@@ -222,8 +223,17 @@ An object's file is named after its id, including the `~` of a copy
 - **Exports are deterministic**, so a later one continues an earlier one. The
   layout, the constant files, and the trailers are therefore frozen;
   `test/fixtures/history/` pins the resulting Git ids for a world, copied layers,
-  and a Prefab. The exception is an
-  attached file that was missing during one export and present in the next.
+  and a Prefab.
+- **A file that turns up later does not rewrite earlier versions.** A Git id covers
+  the files stored with a version, and which of those are on this computer can
+  change. `HistoryBackups.js` therefore remembers, per file, which versions a saved
+  backup held it in, left it out of, or replaced with a note. Those are repeated,
+  and only versions no backup has held are decided afresh, so a file that arrives
+  is in the next version recorded. If one that was backed up is gone, the versions
+  cannot be made again: the dialog says this backup cannot continue the earlier
+  one, and importing that one brings the file back. Opening a backup teaches the
+  same to another computer. The record is `layer_versions_<key16>_backups.json`;
+  a declined backup leaves nothing in it, and it keeps no file from cleanup.
 - **Reading back rebuilds and compares hashes.** A match is the original
   version, and keeps its author only if the signature verifies. Anything edited
   or merged in Git becomes a new, unsigned version that continues from the one it
@@ -316,7 +326,8 @@ takes — visitors do not receive a whole-world replacement because one object
 changed. A restored object is *replaced* (remove + spawn with the stored
 record) rather than property-patched, because `_applyEntityPropertyPatch` is
 the replication allow-list and a historical object must come back with the
-complete authored payload it was stored with. Reverting one component merges
+complete authored payload it was stored with. The live object goes only once the
+recorded one is ready, so when a module refuses it, nothing changes for anyone. Reverting one component merges
 that single record into the live object and replaces it the same way,
 reinserting at the position it held in the commit when it is missing locally.
 
@@ -461,7 +472,7 @@ objects become collectible.
   world.
 - **History moves forward.** A revert records the reverted state as a new commit
   whose parent is the head it replaced (git-revert semantics). Nothing recorded
-  is rewritten or dropped.
+  is rewritten or dropped. The layer's recorded name and space come back too.
 - **ID collisions are refused, not remapped.** Entity IDs are global across
   loaded layers. If an object in the target commit is currently live in a
   different layer, the revert is refused rather than silently rewriting IDs —
@@ -539,6 +550,16 @@ the base changing that exact path, because keeping the override would silently
 discard the base's new value — the very thing "update from base" was pressed
 for. Resolving `theirs` drops the override; `ours` keeps it.
 
+The same is asked of what a variant changes inside a nested Prefab
+(`nestedOverrides`), where the base's side is its own overrides for that mount, or
+another Prefab put there. An override whose target is gone can only be dropped,
+because a variant that keeps it cannot be placed. A base may itself be a variant, so
+both sides are worked out in full first, each from the revision recorded for it.
+
+**A variant's history shows what it amounts to.** The diff compares it with its base
+applied, and `overrides` lists its own changes, nested ones by `mountId`. When the
+base is not here, only that list can be shown.
+
 Restoring or merging a Prefab changes its definition, so like any other edit it is
 refused for someone else's read-only one. Make an editable copy first.
 
@@ -572,6 +593,7 @@ rest of the operations are on `core.inventory.api`.
 | `src/modules/core/spaces/LayerHistoryMerge.js` | Three-way merge and conflict resolution (pure) |
 | `src/modules/core/spaces/LayerHistoryIndex.js` | The index and its segments on disk |
 | `src/modules/core/spaces/HistoryGit.js` | Grid history to a Git repository and back |
+| `src/modules/core/spaces/HistoryBackups.js` | Which attached files earlier backups held |
 | `src/modules/core/spaces/GitFormat.js` | Git objects, packs, and zips |
 | `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |

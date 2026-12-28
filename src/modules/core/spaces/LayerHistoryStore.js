@@ -14,6 +14,7 @@ import {
     versionSignaturePayload
 } from './LayerHistory.js';
 import { originalEntityId } from './LayerHistoryMerge.js';
+import { HistoryBackups } from './HistoryBackups.js';
 import { exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
 import {
     HISTORY_INDEX_FORMAT,
@@ -737,8 +738,12 @@ export class LayerHistoryStore {
 
     // Writing would replace what could not be read, or could not be fully
     // understood, with less than was there.
-    _assertWritable() {
+    _assertOpen() {
         if (this._closed) throw new Error('This history was reloaded, so it is no longer changed from here');
+    }
+
+    _assertWritable() {
+        this._assertOpen();
         if (this.unreadable) {
             throw new Error('Layer history could not be read; refusing to overwrite it');
         }
@@ -1385,7 +1390,9 @@ export class LayerHistoryStore {
     }
 
     /**
-     * All branches as a zipped Git repository: `{ bytes, filename, summary }`.
+     * All branches as a zipped Git repository: `{ bytes, filename, summary,
+     * remember }`. Call `remember()` when it is actually saved, so the next one
+     * continues it.
      *
      * `currentOnly` leaves out everything but the latest recorded version. It
      * is still that version, with its id and signature, so Grid recognizes it
@@ -1397,7 +1404,9 @@ export class LayerHistoryStore {
         if (!refs?.head) throw new Error('There is no recorded history to back up');
         const storage = this._storage();
         const current = currentOnly ? await this.readCommit(refs.head) : null;
-        const result = await exportHistoryToGit({
+        const { log, ...result } = await exportHistoryToGit({
+            // A copy that stands alone has nothing to continue.
+            backups: currentOnly ? null : await this._readBackups(),
             branches: currentOnly ? { [refs.branch || DEFAULT_BRANCH]: refs.head } : refs.branches,
             head: refs.branch || refs.head,
             shallow: new Set([...(this.refs.shallow || []), ...(current?.parents || [])]),
@@ -1416,12 +1425,32 @@ export class LayerHistoryStore {
         }, { label, kind: this.kind, currentOnly });
         return {
             ...result,
+            remember: () => (currentOnly ? Promise.resolve() : this._enqueueWrite(() => this._rememberBackup(log))),
             summary: {
                 ...result.summary,
                 checkpoints: refs.checkpoints.length,
                 ...(currentOnly ? { currentOnly: true, message: current?.message || '' } : {})
             }
         };
+    }
+
+    _backupsFilename() {
+        return this.filename().replace(/\.json$/, '_backups.json');
+    }
+
+    async _readBackups() {
+        const { ok, content } = await this._storage().readFileResult(this._backupsFilename());
+        if (!ok) throw new Error('Could not read what earlier backups held. Try again');
+        return new HistoryBackups(content, (hash) => this.readCommit(hash));
+    }
+
+    async _rememberBackup(log, options) {
+        if (!log.assets.size) return;
+        this._assertOpen();
+        const backups = await this._readBackups();
+        await backups.merge(log, options);
+        const result = await this._storage().saveFile(this._backupsFilename(), backups.document());
+        if (result?.error) throw new Error(result.error);
     }
 
     /**
@@ -1465,6 +1494,14 @@ export class LayerHistoryStore {
             } catch (error) {
                 for (const hash of added) this._signatures.delete(hash);
                 throw error;
+            }
+            // A shortened copy is not what a full backup here continues.
+            if (!read.boundaries.some((hash) => this._retain.has(hash))) {
+                try {
+                    await this._rememberBackup(read.log, { opened: true });
+                } catch (error) {
+                    console.warn('[Spaces] A later backup may not continue the one opened:', error);
+                }
             }
             const versions = [...read.commits.values()];
             return {

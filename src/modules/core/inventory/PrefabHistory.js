@@ -155,60 +155,110 @@ function valueAtPath(root, path) {
  * that revision, the base now, and the overrides, and the question per
  * override is whether it still means what it meant:
  *
- *   - Its node is gone from the base → conflict; the override has no target.
- *   - The base itself changed that exact path → conflict; keeping the override
- *     silently discards the base's new value, which is the whole reason
- *     someone pressed "update from base".
+ *   - Its node, or the nested Prefab it is in, is gone from the base →
+ *     conflict; the override has no target, so it can only be dropped.
+ *   - The base itself changed that exact path, or put another Prefab there →
+ *     conflict; keeping the override silently discards the base's new value,
+ *     which is the whole reason someone pressed "update from base".
  *   - Otherwise the override still applies and is kept.
  *
  * Resolving `theirs` drops the override and accepts the base's value;
  * resolving `ours` keeps the override.
+ *
+ * Both bases are what they really hold: a base can be a variant too. `mounted`
+ * gives, per mount id, `{ definitionId, name, nodes }` with the base's own
+ * overrides for that nested Prefab applied.
  */
 export function mergeVariantOverrides(baseAtFork, baseNow, variant, resolutions = {}) {
-    const forkNodes = new Map((baseAtFork?.nodes || []).map((node) => [node.id, node]));
-    const nowNodes = new Map((baseNow?.nodes || []).map((node) => [node.id, node]));
+    const byId = (nodes) => new Map((nodes || []).map((node) => [node.id, node]));
+    const own = variant?.variant || {};
+    const layers = [{ mountId: null, overrides: own.overrides, before: baseAtFork, after: baseNow }];
+    for (const { mountId, overrides } of own.nestedOverrides || []) {
+        layers.push({
+            mountId, overrides, before: baseAtFork?.mounted?.[mountId], after: baseNow?.mounted?.[mountId]
+        });
+    }
 
-    const kept = [];
     const conflicts = [];
     const names = {};
-    for (const override of variant?.variant?.overrides || []) {
-        const key = `${override.nodeId}:${(override.path || []).join('.')}`;
-        names[key] = `${nodeName(nowNodes.get(override.nodeId)
-            || forkNodes.get(override.nodeId))} · ${(override.path || []).join('.')}`;
+    for (const { mountId, overrides, before, after } of layers) {
+        const [forkNodes, nowNodes] = [byId(before?.nodes), byId(after?.nodes)];
+        const swapped = !!mountId && before?.definitionId !== after?.definitionId;
+        for (const override of overrides || []) {
+            const path = (override.path || []).join('.');
+            const id = `${mountId ? `${mountId}/` : ''}${override.nodeId}:${path}`;
+            const node = nodeName(nowNodes.get(override.nodeId) || forkNodes.get(override.nodeId));
+            names[id] = `${mountId ? `${(after || before)?.name || mountId} · ` : ''}${node} · ${path}`;
 
-        if (!nowNodes.has(override.nodeId)) {
-            conflicts.push({ id: key, kind: 'missing-node', override, ours: override, theirs: null });
-            continue;
+            const was = valueAtPath(forkNodes.get(override.nodeId), override.path);
+            const is = valueAtPath(nowNodes.get(override.nodeId), override.path);
+            const kind = (mountId && !after && 'missing-mount')
+                || (!swapped && !nowNodes.has(override.nodeId) && 'missing-node')
+                || ((swapped || canonicalize(was ?? null) !== canonicalize(is ?? null)) && 'base-changed');
+            if (kind) {
+                conflicts.push({
+                    id, kind, ...(mountId ? { mountId } : {}), override, ours: override, theirs: null,
+                    canKeep: nowNodes.has(override.nodeId)
+                });
+            }
         }
-        const before = valueAtPath(forkNodes.get(override.nodeId), override.path);
-        const after = valueAtPath(nowNodes.get(override.nodeId), override.path);
-        if (canonicalize(before ?? null) !== canonicalize(after ?? null)) {
-            conflicts.push({ id: key, kind: 'base-changed', override, ours: override, theirs: null });
-            continue;
-        }
-        kept.push(override);
     }
 
-    const unresolved = [];
-    for (const conflict of conflicts) {
-        const choice = resolutions[conflict.id];
-        if (choice === 'ours') kept.push(conflict.override);
-        else if (choice !== 'theirs') unresolved.push(conflict);
-    }
+    const unresolved = conflicts.filter(({ id, canKeep }) => (
+        resolutions[id] !== 'theirs' && !(canKeep && resolutions[id] === 'ours')
+    ));
     if (unresolved.length) return { ok: false, conflicts: unresolved, names };
 
+    const dropped = new Set(conflicts.filter(({ id }) => resolutions[id] === 'theirs')
+        .map(({ override }) => override));
+    // In their own order: where two overlap, the later one wins.
+    const kept = (overrides) => (overrides || []).filter((override) => !dropped.has(override));
     return {
         ok: true,
         conflicts: [],
+        dropped: dropped.size,
         definition: {
             ...variant,
             variant: {
-                ...variant.variant,
-                baseRevision: baseNow?.revision ?? variant.variant.baseRevision,
-                overrides: kept
+                ...own,
+                baseRevision: baseNow?.revision ?? own.baseRevision,
+                overrides: kept(own.overrides),
+                nestedOverrides: (own.nestedOverrides || [])
+                    .map((layer) => ({ ...layer, overrides: kept(layer.overrides) }))
+                    .filter(({ overrides }) => overrides.length)
             }
         }
     };
+}
+
+// What a variant itself changes, per place it changes. Where it changes one
+// place more than once, the last counts.
+function variantOverrides(definition) {
+    const { overrides = [], nestedOverrides = [] } = definition?.variant || {};
+    const found = new Map();
+    for (const layer of [{ mountId: null, overrides }, ...nestedOverrides]) {
+        for (const { nodeId, path, value } of layer.overrides || []) {
+            found.set(JSON.stringify([layer.mountId, nodeId, path]), {
+                mountId: layer.mountId, nodeId, path, value: value ?? null
+            });
+        }
+    }
+    return found;
+}
+
+function diffVariantOverrides(before, after) {
+    const [old, now] = [variantOverrides(before), variantOverrides(after)];
+    return [...new Set([...old.keys(), ...now.keys()])].flatMap((key) => {
+        const [was, is] = [old.get(key), now.get(key)];
+        if (was && is && canonicalize(was) === canonicalize(is)) return [];
+        const { mountId, nodeId, path } = is || was;
+        return [{
+            mountId, nodeId, path,
+            status: !was ? 'added' : !is ? 'removed' : 'changed',
+            before: was?.value ?? null,
+            after: is?.value ?? null
+        }];
+    });
 }
 
 export function prefabNodeNames(...definitions) {
@@ -227,6 +277,8 @@ export function prefabNodeNames(...definitions) {
  * The same reasoning as the layer diff: a reviewer needs "Lamp · moved,
  * intensity" rather than a JSON dump, and matching by node id is what makes a
  * reordered graph read as a reorder instead of as everything changing.
+ *
+ * `overrides` lists what a variant itself changed, nested Prefabs included.
  */
 export function diffPrefabDefinitions(before, after) {
     const beforeNodes = new Map((before?.nodes || []).map((node) => [node.id, node]));
@@ -272,7 +324,7 @@ export function diffPrefabDefinitions(before, after) {
         canonicalize(before?.nestedPrefabs ?? []) !== canonicalize(after?.nestedPrefabs ?? []);
 
     nodes.sort((a, b) => (a.name || '').localeCompare(b.name || '') || a.id.localeCompare(b.id));
-    return { nodes, meta, nestedChanged };
+    return { nodes, meta, nestedChanged, overrides: diffVariantOverrides(before, after) };
 }
 
 // A normalized Prefab node keeps only id/type/parentNodeId/transform/data, so

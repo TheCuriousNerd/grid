@@ -126,6 +126,36 @@ test('a policy enabled during awaited construction disposes the rejected object 
     assert.equal(events.some(e => e.event === 'entity:spawned'), false);
 });
 
+test('replacing an object swaps it only once the new one is ready', async () => {
+    const { runtime, grid, scene, events, attached, detached } = createHarness();
+    runtime.api.registerType('ext.provider:swap', ProviderEntityA, { ownerId: 'ext.provider' });
+    const old = await runtime.api.spawn('ext.provider:swap', { id: 'lamp', name: 'Old' });
+    const replace = (options = {}) => runtime.api.spawn('ext.provider:swap', { id: 'lamp', name: 'New' }, {
+        preserveSerializedData: true, requiredId: 'lamp', replaceExisting: true, ...options
+    });
+    const { filter } = grid.hooks;
+    events.length = 0;
+
+    grid.hooks.filter = async () => null;
+    assert.equal(await replace(), null);
+    grid.hooks.filter = async () => { throw new Error('broken module'); };
+    await assert.rejects(replace(), /broken module/);
+    grid.hooks.filter = async (_name, data) => ({ ...data, id: 'another' });
+    assert.equal(await replace(), null);
+    grid.hooks.filter = filter;
+    assert.equal(await replace({ replaceExisting: false }), null);
+    assert.equal(await replace({ requiredId: undefined }), null, 'only the object it names');
+    assert.equal(runtime.entities.get('lamp'), old);
+    assert.deepEqual([scene.children.length, detached.length, events.length], [1, 0, 0]);
+
+    const swapped = await replace();
+    assert.equal(runtime.entities.get('lamp'), swapped);
+    assert.equal(swapped.data.name, 'New');
+    assert.deepEqual(scene.children, [swapped.mesh]);
+    assert.deepEqual([attached, detached], [['lamp', 'lamp'], ['lamp']]);
+    assert.deepEqual(events.map(({ event }) => event), ['entity:removed', 'entity:spawned']);
+});
+
 test('an invalidated caller cannot publish after an asynchronous spawn hook', async () => {
     const { runtime, grid, scene, events } = createHarness();
     runtime.api.registerType('ext.provider:guarded', ProviderEntityA, { ownerId: 'ext.provider' });
