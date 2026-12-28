@@ -500,8 +500,39 @@ function boundedText(value, limit = 128 * 1024) {
     return value.length > limit ? `${value.slice(0, limit)}\n… output truncated by Grid …` : value;
 }
 
-function codexBinaryCandidates(configuredBin, { platform = process.platform, homeDir = os.homedir() } = {}) {
+// npm's Windows shims need a shell. Follow the package layout instead so
+// --version and app-server both run the same native executable, shell-free.
+function windowsNpmBinaries(prefix, arch) {
+    const scope = path.join(prefix, 'node_modules', '@openai');
+    const cli = path.join(scope, 'codex');
+    const binaries = [];
+    // Grid and npm can have different architectures under Windows emulation.
+    for (const cpu of arch === 'arm64' ? ['arm64', 'x64'] : ['x64', 'arm64']) {
+        const pkg = 'codex-win32-' + cpu;
+        const target = (cpu === 'arm64' ? 'aarch64' : 'x86_64') + '-pc-windows-msvc';
+        for (const root of [path.join(cli, 'node_modules', '@openai', pkg), path.join(scope, pkg), cli]) {
+            // Older packages used codex/ instead of bin/.
+            for (const dir of ['bin', 'codex']) {
+                const file = path.join(root, 'vendor', target, dir, 'codex.exe');
+                if (fs.existsSync(file)) binaries.push(file);
+            }
+        }
+    }
+    return binaries;
+}
+
+function codexBinaryCandidates(configuredBin, {
+    platform = process.platform, homeDir = os.homedir(), arch = process.arch, env = process.env
+} = {}) {
     const candidates = [configuredBin, 'codex'];
+    if (platform === 'win32') {
+        const prefixes = (env.PATH || '').split(path.delimiter).map(dir => dir.replace(/^"|"$/g, ''));
+        if (env.APPDATA) prefixes.push(path.join(env.APPDATA, 'npm'));
+        for (const prefix of new Set(prefixes)) {
+            if (!path.isAbsolute(prefix) || !fs.existsSync(path.join(prefix, 'codex.cmd'))) continue;
+            candidates.push(...windowsNpmBinaries(prefix, arch));
+        }
+    }
     if (platform === 'darwin') {
         // Finder-launched apps often lack the shell PATH. Codex's current app
         // bundle uses a launcher under codex-cli/bin; retain the older layout.
@@ -684,13 +715,12 @@ export class CodexAppServerAdapter extends EventEmitter {
         return { binary, version };
     }
 
-    async _resolveBinary() {
-        const candidates = codexBinaryCandidates(this.configuredBin);
+    async _resolveBinary(candidates = codexBinaryCandidates(this.configuredBin)) {
         // Probe every candidate: an npm wrapper can exist while its platform
         // package is absent. A broken PATH install must not hide the app CLI.
         const failures = [];
         for (const candidate of candidates) {
-            if (candidate.includes('/') && !fs.existsSync(candidate)) {
+            if (path.isAbsolute(candidate) && !fs.existsSync(candidate)) {
                 failures.push(`${candidate}: not found`);
                 continue;
             }
@@ -708,6 +738,7 @@ export class CodexAppServerAdapter extends EventEmitter {
             'If it is not installed, run npm install -g @openai/codex in a terminal on the computer running Grid, ' +
             'then restart Grid and reopen AI Dev. ' +
             'If Codex is already installed, make sure codex --version works or set GRID_CODEX_BIN to its executable path. ' +
+            (process.platform === 'win32' ? 'On Windows, point GRID_CODEX_BIN at codex.exe, not a .cmd or .ps1 shim. ' : '') +
             failures.join('; ')
         );
     }
