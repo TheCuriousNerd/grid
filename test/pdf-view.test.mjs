@@ -4,8 +4,9 @@ import test from 'node:test';
 
 import {
     buildPageText, canvasRatio, findMatches, layoutPages, matchSegments, nextZoom,
-    normalizeQuery, pageIndexAt, pagesToDraw, pagesToRelease
+    MAX_DRAWN_PIXELS, normalizeQuery, pageIndexAt, pagesToDraw, pagesToRelease
 } from '../src/modules/core/ui/PdfViewModel.js';
+import { mountPdfView } from '../src/modules/core/ui/PdfView.js';
 
 const letter = { width: 612, height: 792 };
 
@@ -38,6 +39,14 @@ test('the visible pages are drawn first, then one neighbour on each side', () =>
     assert.deepEqual(pagesToDraw(pages, pages[4].top + pages[4].height - 50, 200), [4, 5, 6, 3]);
     assert.deepEqual(pagesToDraw(pages, 0, 100), [0, 1]);
     assert.deepEqual(pagesToDraw([], 0, 100), []);
+});
+
+test('a neighbour that would break the pixel budget waits until it is visible', () => {
+    const { pages } = layoutPages(Array(10).fill(letter), { zoom: 4, width: 560 });
+    const boundary = pages[4].top + pages[4].height - 50;
+    assert.deepEqual(pagesToDraw(pages, boundary, 200), [4, 5, 6]);
+    assert.deepEqual(pagesToDraw(pages, pages[4].top, 200), [4, 5, 3]);
+    assert.deepEqual(pagesToDraw(pages, boundary, 200, { budget: 1 }), [4, 5], 'visible pages always count');
 });
 
 test('drawn pages are released farthest first, and never one still wanted', () => {
@@ -91,4 +100,90 @@ test('several matches in one item stay separate, and odd characters keep their p
     assert.deepEqual(findMatches('aaaa', 'aa'), [0, 2]);
     assert.deepEqual(findMatches('anything', ''), []);
     assert.equal(normalizeQuery('   '), '');
+});
+
+// Just enough of a page for the reader to mount, scroll and draw in.
+function installFakeDom(t, canvases) {
+    class Element extends EventTarget {
+        constructor(tag) {
+            super();
+            Object.assign(this, { tag, children: [], parent: null, dataset: {}, attributes: new Map(),
+                scrollTop: 0, scrollLeft: 0, clientWidth: 560, clientHeight: 700, width: 0, height: 0 });
+            this.style = { setProperty() {} };
+            this.classList = { add() {}, remove() {} };
+        }
+        get scrollHeight() { return Number.parseFloat(this.children[0]?.style.height) || 0; }
+        setAttribute(name, value) { this.attributes.set(name, value); }
+        getContext() { return {}; }
+        remove() {
+            if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
+            this.parent = null;
+        }
+        insertBefore(node, before) {
+            node.remove();
+            const at = before ? this.children.indexOf(before) : this.children.length;
+            this.children.splice(at, 0, node);
+            node.parent = this;
+        }
+        append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+        appendChild(node) { this.append(node); }
+        prepend(node) { this.insertBefore(node, this.children[0]); }
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    }
+    class Observer { observe() {} disconnect() {} }
+    const createElement = (tag) => {
+        const element = new Element(tag);
+        if (tag === 'canvas') canvases.push(element);
+        return element;
+    };
+    const globals = {
+        document: { body: new Element('body'), createElement, createElementNS: (_, tag) => createElement(tag) },
+        window: Object.assign(new EventTarget(), { devicePixelRatio: 1 }),
+        ResizeObserver: Observer, MutationObserver: Observer,
+        requestAnimationFrame: (run) => setTimeout(run, 0), cancelAnimationFrame: clearTimeout
+    };
+    for (const [name, value] of Object.entries(globals)) {
+        const before = Object.getOwnPropertyDescriptor(globalThis, name);
+        Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+        t.after(() => (before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name]));
+    }
+    return new Element('div');
+}
+
+test('jumping around at high zoom never holds more canvas than the budget', async (t) => {
+    const canvases = [];
+    const container = installFakeDom(t, canvases);
+    const held = () => canvases.reduce((sum, canvas) => sum + canvas.width * canvas.height, 0);
+    let most = 0;
+    const page = {
+        getViewport: ({ scale }) => ({ width: letter.width * scale, height: letter.height * scale }),
+        render() { most = Math.max(most, held()); return { promise: Promise.resolve(), cancel() {} }; },
+        getTextContent: async () => ({ items: [] }),
+        cleanup() {}
+    };
+    class TextLayer { async render() {} update() {} cancel() {} }
+    const view = await mountPdfView(container, null, {
+        state: { zoom: 4, anchor: { page: 0, fraction: 0 } },
+        loadDocument: async () => ({
+            pdfjs: { TextLayer }, destroy: async () => {},
+            doc: { numPages: 100, getPage: async () => page }
+        })
+    });
+    const settled = async () => {
+        for (let turn = 0; turn < 50 && (turn < 2 || view.drawing); turn++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    await settled();
+    // Rounding to whole canvas pixels may add a sliver per page.
+    const limit = MAX_DRAWN_PIXELS * 1.001;
+    for (const target of [40, 80, 10, 60]) {
+        view.goToPage(target);
+        await settled();
+        assert.ok(view.views.get(target).canvas, `page ${target + 1} is drawn`);
+        assert.ok(held() <= limit, `${held()} pixels held after the jump`);
+    }
+    assert.ok(most > 0 && most <= limit, `${most} pixels held at the worst moment`);
+    view.destroy();
+    assert.equal(held(), 0, 'closing the reader frees every canvas');
 });

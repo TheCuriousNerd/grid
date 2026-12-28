@@ -174,6 +174,7 @@ class PdfView {
         this.scroller.tabIndex = 0;
         this.scroller.setAttribute('role', 'document');
         this.scroller.setAttribute('aria-label', 'PDF pages');
+        this.scroller.setAttribute('data-grid-window-wheel-zoom', 'true');
         this.status = document.createElement('div');
         this.status.className = 'grid-pdf-status';
         this.status.textContent = 'Opening PDF…';
@@ -334,7 +335,8 @@ class PdfView {
         const height = this.scroller.clientHeight;
         this.scrollTop = this.scroller.scrollTop;
         this.scrollLeft = this.scroller.scrollLeft;
-        this.wanted = pagesToDraw(this.layout.pages, this.scroller.scrollTop, height);
+        this.wanted = pagesToDraw(this.layout.pages, this.scroller.scrollTop, height,
+            { devicePixelRatio: window.devicePixelRatio });
         for (const index of this.wanted) {
             if (!this.views.has(index)) this._mount(index);
         }
@@ -342,10 +344,15 @@ class PdfView {
         for (const [index, view] of [...this.views]) {
             if (!keep.has(index) && !view.canvas) this._unmount(index);
         }
-        const drawn = [...this.views].map(([index, view]) => ({ index, pixels: view.pixels }));
-        for (const index of pagesToRelease(drawn, this.wanted, MAX_DRAWN_PIXELS)) this._unmount(index);
+        this._release();
         this._syncBar();
         this._pump();
+    }
+
+    // Let go of pages out of view until `incoming` more pixels fit the budget.
+    _release(incoming = 0) {
+        const drawn = [...this.views].map(([index, view]) => ({ index, pixels: view.pixels }));
+        for (const index of pagesToRelease(drawn, this.wanted, MAX_DRAWN_PIXELS - incoming)) this._unmount(index);
     }
 
     get page() {
@@ -488,9 +495,14 @@ class PdfView {
         const { scale } = box;
         const ratio = canvasRatio(box.width, box.height, window.devicePixelRatio);
         const viewport = view.proxy.getViewport({ scale: scale * ratio });
+        const width = Math.max(1, Math.floor(viewport.width));
+        const height = Math.max(1, Math.floor(viewport.height));
+        // A mounted page costs nothing until now, so make room here.
+        this._release(width * height);
+        if (!current()) return;
         const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
+        canvas.width = width;
+        canvas.height = height;
         view.task = view.proxy.render({ canvasContext: canvas.getContext('2d'), viewport });
         try {
             await view.task.promise;

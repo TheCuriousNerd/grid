@@ -1062,7 +1062,7 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 
 - The window's flex layout belongs in the `.grid-window` stylesheet class. Three's CSS3DRenderer writes `element.style.display`; an inline `display:flex` will be erased during placement and content will clip.
 - The frame keeps `overflow:hidden`; the body uses `flex:1`, `min-height:0`, and `overflow:auto` so resized content scrolls.
-- Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content.
+- Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content. Content that zooms on Ctrl + wheel or a trackpad pinch sets `data-grid-window-wheel-zoom="true"` on the element that listens, or a placed window scrolls it instead; `data-grid-window-wheel-control="true"` is for content that owns every wheel gesture.
 - A tab strip inside a window goes through `ui/TabStripScroll.js`: give the strip `overflow-x:auto`, keep its tabs from shrinking below their labels (`flex:1 0 0; min-width:max-content` where the row divides evenly, `flex:0 0 auto` otherwise), and call `enableTabStripWheelScroll(strip)` so the wheel reaches tabs a resize pushed past the edge — Chromium, unlike Firefox, does not turn a vertical wheel into horizontal scrolling on its own. The marker attribute it sets is also how `WindowManager` recognises the strip on the placed-window wheel path, where the strip's own listener never runs. A panel that rebuilds its strip should read `captureTabStripOffset(oldStrip)` before the rebuild and pass the result to `restoreTabStripOffset(newStrip, offset)`; where the user scrolled to outranks revealing the selected tab, and a strip scrolled to its left edge is a position to restore, not a missing one. Pass `null` for the renders where the selection should win instead — a first render, or one that switched tabs, since a tab chosen from outside the strip can sit past its right edge.
 - Keep the native resize handle usable for placed windows and verify both desktop and 3D forms.
 - `contentPadding:false` creates a clipped inner `win.frame` inside an
@@ -1612,7 +1612,8 @@ PDF/Electron constraints are deliberate:
   async iteration (Chrome 124) and throws below it. A page without a text layer
   must still be drawn.
 - Only pages near the visible part are in the DOM, drawn one at a time and
-  released by a pixel budget. Never cap the page count.
+  released by a pixel budget. A page only costs pixels once it is drawn, so room
+  is made just before each canvas is allocated. Never cap the page count.
 - Position pages from `scrollTop` and the computed layout, never
   `getBoundingClientRect()`, which is projected in a placed window. Moving a
   window between 2D and 3D resets its scroll without a scroll event; the reader

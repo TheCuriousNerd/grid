@@ -53,15 +53,21 @@ export function pageIndexAt(pages, y) {
 }
 
 // Pages to draw, most useful first: the visible ones, then a neighbour on
-// each side so ordinary scrolling does not meet a blank page.
-export function pagesToDraw(pages, top, height) {
+// each side so ordinary scrolling does not meet a blank page. A neighbour that
+// would not fit the pixel budget waits until it is visible.
+export function pagesToDraw(pages, top, height, { devicePixelRatio = 1, budget = MAX_DRAWN_PIXELS } = {}) {
     if (!pages.length) return [];
     const first = pageIndexAt(pages, top);
     const last = pageIndexAt(pages, top + Math.max(0, height));
     const wanted = [];
     for (let index = first; index <= last; index++) wanted.push(index);
-    if (last + 1 < pages.length) wanted.push(last + 1);
-    if (first > 0) wanted.push(first - 1);
+    const cost = (index) => canvasPixels(pages[index], devicePixelRatio);
+    let total = wanted.reduce((sum, index) => sum + cost(index), 0);
+    for (const index of [last + 1, first - 1]) {
+        if (!pages[index] || total + cost(index) > budget) continue;
+        total += cost(index);
+        wanted.push(index);
+    }
     return wanted;
 }
 
@@ -93,6 +99,11 @@ export function canvasRatio(width, height, devicePixelRatio = 1) {
     );
     if (!Number.isFinite(ratio) || ratio <= 0) throw new Error('PDF page dimensions are invalid');
     return ratio;
+}
+
+function canvasPixels({ width, height }, devicePixelRatio) {
+    const ratio = canvasRatio(width, height, devicePixelRatio);
+    return Math.floor(width * ratio) * Math.floor(height * ratio);
 }
 
 export function nextZoom(current, direction) {

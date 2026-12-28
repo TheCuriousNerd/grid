@@ -997,6 +997,44 @@ test('placed-window wheel controls receive their own wheel gesture', (t) => {
     assert.equal(stopped, 0);
 });
 
+test('a placed window hands Ctrl + wheel to content that zooms, and still scrolls it otherwise', (t) => {
+    const { document, manager } = createHarness(t);
+    const before = { WheelEvent: globalThis.WheelEvent, getComputedStyle: globalThis.getComputedStyle };
+    t.after(() => Object.assign(globalThis, before));
+    globalThis.WheelEvent = class { constructor(type, init) { Object.assign(this, init, { type }); } };
+    globalThis.getComputedStyle = () => ({ overflowY: 'auto' });
+    const scroller = document.createElement('div');
+    scroller.setAttribute('data-grid-window-wheel-zoom', 'true');
+    Object.assign(scroller, { scrollHeight: 900, clientHeight: 300, scrollTop: 0 });
+    const received = [];
+    scroller.dispatchEvent = (event) => received.push(event);
+    const page = document.createElement('div');
+    scroller.appendChild(page);
+    const win = manager.create({ title: 'Reader', content: scroller });
+    win.entityId = 'placed-reader';
+    document.elementFromPoint = () => page;
+    let prevented = 0;
+    let stopped = 0;
+    const wheel = (ctrlKey) => manager._onGlobalWheel({
+        clientX: 20, clientY: 20, deltaY: 40, ctrlKey,
+        preventDefault: () => { prevented += 1; },
+        stopPropagation: () => { stopped += 1; }
+    });
+
+    wheel(true);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].ctrlKey, true);
+    assert.equal(received[0].deltaY, 40);
+    assert.equal(scroller.scrollTop, 0);
+
+    wheel(false);
+    assert.equal(received.length, 1);
+    assert.equal(scroller.scrollTop, 40);
+    // The original event never also reaches the reader, the page or the world.
+    assert.equal(prevented, 2);
+    assert.equal(stopped, 2);
+});
+
 test('a tab strip turns the wheel into horizontal scrolling while it overflows', (t) => {
     const { document } = createHarness(t);
     const strip = document.createElement('div');
