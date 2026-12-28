@@ -27,6 +27,7 @@ const BUILT_IN = [
     [general, 'Controls', 'Look speed', 'mouse sensitivity camera turn slow fast touch'],
     [general, 'Controls', 'Invert vertical look', 'mouse y axis inverted flip up down'],
     [general, 'Controls', 'Directional movement', 'wasd strafe mmo walk'],
+    [general, 'Controls', 'Third-person camera collision', 'walls clipping colliders orbit'],
     [general, 'Controls', 'Camera-directed Fly Mode', 'flying dive climb'],
     [general, 'Controls', 'Toggle crouch', 'hold sneak'],
     [general, 'Controls', 'Disable VRM turning on right-drag', 'avatar rotate mouse'],

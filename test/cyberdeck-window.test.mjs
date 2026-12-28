@@ -7288,6 +7288,23 @@ test('General settings default to directional movement and persist opting out', 
     pane._dispose(); reopened._dispose();
 });
 
+test('General settings keep third-person camera collision on by default and persist opting out', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="thirdPersonCameraCollision"]');
+    assert.ok(toggle, 'the Controls section offers the setting');
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'thirdPersonCameraCollision', value: false }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="thirdPersonCameraCollision"]').checked, false);
+    pane._dispose(); reopened._dispose();
+});
+
 test('General settings keep camera-directed Fly Mode off by default and persist opting in', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);

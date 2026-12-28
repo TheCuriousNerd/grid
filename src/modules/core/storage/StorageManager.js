@@ -1080,6 +1080,7 @@ export class StorageManager {
             thirdPersonPositionOffset: { x: 0, y: 0, z: 4 },
             thirdPersonRotationOffset: { x: 0, y: 0, z: 0 },
             walkMode: false,
+            thirdPersonCameraCollision: true,
             cameraDirectedFlight: false,
             renderQuality: 'auto',
             shadowQuality: 'auto',
