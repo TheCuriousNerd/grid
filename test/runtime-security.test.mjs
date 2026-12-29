@@ -85,7 +85,7 @@ test('lockfile keeps runtime, bundled renderer and packaging fixes across nested
     const packages = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8')).packages;
     const ranges = {
         ws: '>=8.23.0',
-        'node-forge': '>=1.4.4',
+        'node-forge': '>=1.5.0',
         semver: '^5.7.3 || ^6.3.2 || >=7.8.6',
         dompurify: '>=3.5.0',
         'cross-spawn': '>=7.1.1',
