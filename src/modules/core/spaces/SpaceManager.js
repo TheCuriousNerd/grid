@@ -2282,6 +2282,10 @@ export class SpaceManager {
         return this.layerHistory.listCommits(layerId, options);
     }
 
+    findLayerCommits(layerId, prefix) {
+        return this.layerHistory.findCommits(layerId, prefix);
+    }
+
     inspectLayerCommitAccess(commitHash) {
         return this.layerHistory.inspectAccess(commitHash);
     }
@@ -2749,7 +2753,8 @@ export class SpaceManager {
                     commit: source.commit,
                     branch: source.branch,
                     branches: source.branches,
-                    upstream: source.imported ? null : upstream
+                    upstream: source.imported ? null : upstream,
+                    restored: source.imported === true
                 });
             } else {
                 const result = await this._commitLayerNow(layerId, {
@@ -2948,8 +2953,11 @@ export class SpaceManager {
         }
 
         // A layer's name and space are its own: a copy called "Home (fork)" is
-        // not asking to rename the original.
-        const own = (tree) => (tree && theirs.history !== refs.id
+        // not asking to rename the original. Its own branches are, even those
+        // it had before it was copied and got another history id.
+        const sameLayer = await this.layerHistory.historyIdOf(theirCommitHash) === refs.id
+            || await this.layerHistory.holdsVersion(layerId, theirCommitHash);
+        const own = (tree) => (tree && !sameLayer
             ? { ...tree, layerInfo: ourTree.layerInfo }
             : tree);
         const merged = threeWayMergeTrees(

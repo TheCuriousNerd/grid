@@ -52,8 +52,7 @@ async function resolveCommit(api, layerId, value) {
     if (!/^[0-9a-f]{4,64}$/.test(prefix)) {
         throw new Error(`'${value}' is not a commit hash.`);
     }
-    const commits = await api.listLayerCommits?.(layerId, { limit: 200 }) || [];
-    const matches = commits.filter((entry) => entry.hash.startsWith(prefix));
+    const matches = await api.findLayerCommits?.(layerId, prefix) || [];
     if (matches.length === 0) {
         throw new Error(`No commit starting with '${prefix}' in layer ${layerId}.`);
     }
@@ -458,17 +457,14 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     if (!/^[0-9a-f]{4,64}$/.test(target)) {
                         throw new Error('Usage: layer merge <id> <commit> [--ours|--theirs] [--unrelated]');
                     }
-                    // The interesting merge sources are imported proposals and
-                    // other branches, so both are searched, not just this
-                    // layer's own first-parent chain.
-                    const candidates = [
-                        ...(api.listIncomingHistory?.() || []).map((entry) => entry.head),
-                        ...Object.values(api.getLayerHistory?.(layerId)?.branches || {}),
-                        ...((await api.listLayerCommits?.(layerId, { limit: 200 })) || [])
+                    // An imported proposal is not part of this layer yet, so it is
+                    // looked for beside the layer's own versions.
+                    const matches = [...new Set([
+                        ...(api.listIncomingHistory?.() || []).map((entry) => entry.head)
+                            .filter((hash) => hash.startsWith(target)),
+                        ...((await api.findLayerCommits?.(layerId, target)) || [])
                             .map((entry) => entry.hash)
-                    ];
-                    const matches = [...new Set(candidates)]
-                        .filter((hash) => hash.startsWith(target));
+                    ])];
                     if (matches.length === 0) throw new Error(`No commit starting with '${target}'.`);
                     if (matches.length > 1) {
                         throw new Error(`'${target}' matches ${matches.length} commits.`);
@@ -654,6 +650,7 @@ export default {
         this.api.canRevertLayerToCommit = this.api.canRevertLayerToCommit.bind(this);
         this.api.commitLayer = this.api.commitLayer.bind(this);
         this.api.listLayerCommits = this.api.listLayerCommits.bind(this);
+        this.api.findLayerCommits = this.api.findLayerCommits.bind(this);
         this.api.readLayerCommit = this.api.readLayerCommit.bind(this);
         this.api.inspectLayerCommitAccess = this.api.inspectLayerCommitAccess.bind(this);
         this.api.listLayerCheckpoints = this.api.listLayerCheckpoints.bind(this);
@@ -979,6 +976,11 @@ export default {
 
         async listLayerCommits(layerId, options = {}) {
             return await this.manager.listLayerCommits(layerId, options);
+        },
+
+        // Versions whose hash starts with `prefix`, on any branch or checkpoint.
+        async findLayerCommits(layerId, prefix) {
+            return await this.manager.findLayerCommits(layerId, prefix);
         },
 
         async readLayerCommit(commitHash) {

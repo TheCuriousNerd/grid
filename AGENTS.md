@@ -1033,7 +1033,10 @@ Invariants that must not be relaxed:
 - **The stored format is permanent.** The commit envelope never changes; anything
   an older build would misread is named in `needs`; unknown fields are written
   back; and an index from a newer build is view-only. A version that cannot be
-  fully read says so, and is never treated as an empty world. Read trees with
+  fully read says so, and is never treated as an empty world. One object can have
+  `needs` too, and must when it refers to stored bytes other than in a `hash`
+  field. Files of any type have to fit without a new format: see "Room for files
+  of any type" in `docs/LAYER_SOURCE_CONTROL.md`. Read trees with
   `readTree()`, because long ones are stored in groups.
 - The Git layout in `HistoryGit.js` is frozen: the same version must always give
   the same Git commit, or existing backups can no longer be continued. Never

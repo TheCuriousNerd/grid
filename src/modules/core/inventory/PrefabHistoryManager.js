@@ -411,7 +411,9 @@ export class PrefabHistoryManager {
             await this.record(normalized, `Copied from ${commitHash.slice(0, 8)}`);
             await this.store.setLineage(normalized.id, { upstream });
         } else {
-            await this.store.adoptHistory(normalized.id, { commit: commitHash, upstream });
+            await this.store.adoptHistory(normalized.id, {
+                commit: commitHash, upstream, restored: true
+            });
         }
 
         this.grid.modules.emit('prefabs:changed', {});

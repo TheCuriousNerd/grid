@@ -61,8 +61,10 @@ function unstoredObjects(pendingWrites) {
     return new Map((pendingWrites || []).map((entry) => [entry.hash, entry.value]));
 }
 
+// False too for one a newer Grid wrote in a way this build would misread.
 function isStoredEntity(object, id) {
-    return object?.id === id && typeof object.type === 'string';
+    return object?.id === id && typeof object.type === 'string'
+        && !missingHistoryFeatures(object).length;
 }
 
 // Deep exact-id substitution, the same rule the world-snapshot remap uses:
@@ -435,6 +437,7 @@ export class LayerHistoryStore {
         for (const [id, object] of stored) {
             if (!isStoredEntity(object, id)) {
                 unreadable.push(id);
+                for (const name of object ? missingHistoryFeatures(object) : []) names.add(name);
                 continue;
             }
             // Prefab records nest their nodes; world objects carry components
@@ -445,7 +448,8 @@ export class LayerHistoryStore {
             for (const record of found) names.add(record.type);
         }
         // `objects` are the ones that must not go into a live world as they are;
-        // `unreadable` are those of them whose stored bytes are lost or damaged.
+        // `unreadable` are those of them whose stored bytes are lost or damaged, or
+        // need a newer Grid; `missing` then names what for.
         return names.size || unreadable.length
             ? {
                 level: 'view',
@@ -462,14 +466,16 @@ export class LayerHistoryStore {
     // this session wrote, so a hash the refs document already retains is
     // checked against the store instead: without that, the first commit after
     // every restart re-uploads the entire layer. Retention alone is not proof
-    // the bytes survived, so the store — not the list — answers.
+    // the bytes survived, so the store — not the list — answers. And nothing no
+    // longer retained counts as stored: cleanup may have deleted it since.
     async _storeEncoded({ hash, text, value }) {
         if (value !== undefined) this._cacheText(hash, text);
-        if (this._storedObjects.has(hash)) return { hash, written: false };
+        const retained = this._retain.has(hash);
+        if (retained && this._storedObjects.has(hash)) return { hash, written: false };
 
         const storage = this._storage();
         if (!storage?.saveBlob) throw new Error('Blob storage is unavailable');
-        if (this._retain.has(hash) && await storage.hasBlob?.(hash)) {
+        if (retained && await storage.hasBlob?.(hash)) {
             this._storedObjects.add(hash);
             return { hash, written: false };
         }
@@ -506,7 +512,8 @@ export class LayerHistoryStore {
             // reads objects out of the tree it just built, and those bytes are
             // only in the blob store if some commit already contained them.
             this._cacheText(hash, text);
-            if (!this._storedObjects.has(hash)) pendingWrites.push({ text, hash, value: object });
+            // Which of them are stored already is decided when they are written.
+            pendingWrites.push({ text, hash, value: object });
         }
         collectAssetHashes(snapshot?.components ?? [], assetHashes);
 
@@ -817,6 +824,29 @@ export class LayerHistoryStore {
         return commits;
     }
 
+    // Every version whose hash starts with this, on any branch or checkpoint and
+    // however far back.
+    async findCommits(layerId, prefix) {
+        const entry = this.getLayerRefs(layerId);
+        const pending = entry ? [
+            entry.head,
+            ...Object.values(entry.branches || {}),
+            ...(entry.checkpoints || []).map(({ commit }) => commit)
+        ] : [];
+        const found = [];
+        const seen = new Set();
+        while (pending.length) {
+            const hash = pending.pop();
+            if (!isHistoryHash(hash) || seen.has(hash)) continue;
+            seen.add(hash);
+            const commit = await this.readCommit(hash);
+            if (!commit) continue;
+            if (hash.startsWith(prefix)) found.push(commit);
+            if (Array.isArray(commit.parents)) pending.push(...commit.parents);
+        }
+        return found;
+    }
+
     // The newest version in the same line that recorded this revision, however
     // far back. A list is cut to what is shown; a lookup must not be.
     async findRevision(layerId, revision) {
@@ -1102,16 +1132,23 @@ export class LayerHistoryStore {
         )));
     }
 
-    // Start a layer's history at an existing commit — the fork case.
+    // Start a layer's history at an existing commit: a fork, which is a new
+    // history, or a backup being opened (`restored`), which is the same one. That
+    // keeps its id, so versions recorded on either computer still belong
+    // together, unless another layer here is using it: then this is a second copy.
     adoptHistory(layerId, {
-        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null
+        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null, restored = false
     }) {
         return this._queueRefMutation(async () => {
             if (!await this.readCommit(commit)) {
                 throw new Error(`Commit ${commit} is missing or unreadable`);
             }
+            const recordedId = restored ? await this.historyIdOf(commit) : null;
+            const taken = Object.entries(this.refs.layers).some(([key, { id }]) => (
+                key !== String(layerId) && id === recordedId
+            ));
             return await this._mutateRefs(layerId, (current) => ({
-                id: newHistoryId(),
+                id: recordedId && !taken ? recordedId : newHistoryId(),
                 head: commit,
                 branch,
                 detached: false,
@@ -1201,9 +1238,7 @@ export class LayerHistoryStore {
             }
             this._cacheText(encoded.hash, encoded.text);
             entities[localId] = encoded.hash;
-            if (!this._storedObjects.has(encoded.hash)) {
-                pendingWrites.push({ ...encoded, value: translated });
-            }
+            pendingWrites.push({ ...encoded, value: translated });
         }
 
         return {
@@ -1229,6 +1264,24 @@ export class LayerHistoryStore {
             if (!wanted.size) break;
         }
         return held;
+    }
+
+    // The history a version belongs to. One made in Git names none, so it
+    // belongs to the one it continues.
+    async historyIdOf(commitHash) {
+        const seen = new Set();
+        for (let hash = commitHash; isHistoryHash(hash) && !seen.has(hash);) {
+            seen.add(hash);
+            const commit = await this.readObject(hash);
+            if (typeof commit?.history === 'string' && commit.history) return commit.history;
+            hash = commit?.parents?.[0];
+        }
+        return null;
+    }
+
+    // Whether one of this layer's own branches or checkpoints holds a version.
+    async holdsVersion(layerId, commitHash) {
+        return (await this.findCommits(layerId, commitHash)).length > 0;
     }
 
     // The version a history started from, following its own side of any merge.
@@ -1481,6 +1534,9 @@ export class LayerHistoryStore {
                 this._signatures.set(hash, signature);
                 added.push(hash);
             }
+            // What a newer version uses cannot be worked out here, so all of its
+            // files are kept.
+            if (read.newer) this._retain = new Set([...this._retain, ...read.assets.keys()]);
             try {
                 await this._recordIncomingNow(read.heads.map(({ hash, branch }) => ({
                     head: hash,
@@ -1696,11 +1752,12 @@ export class LayerHistoryStore {
             retain.add(commit.tree);
 
             const { tree, groups, missing } = await this._readTreeParts(commit.tree);
-            if (missing.length || missingHistoryFeatures(commit).length) {
-                // A newer build wrote this one, so what it reaches is unknown
-                // here. Everything already kept stays kept.
+            // A newer build wrote this one, so what it reaches is unknown here.
+            // Everything already kept stays kept.
+            const keepAll = () => {
                 for (const hash of this._retain) retain.add(hash);
-            }
+            };
+            if (missing.length || missingHistoryFeatures(commit).length) keepAll();
             if (!tree) {
                 if (missing.length) {
                     for (const parent of commit.parents || []) pending.push(parent);
@@ -1717,6 +1774,7 @@ export class LayerHistoryStore {
                 if (!object) {
                     throw new Error(`Layer history object ${entityHash} is missing or unreadable`);
                 }
+                if (missingHistoryFeatures(object).length) keepAll();
                 collectAssetHashes(object, retain);
             }
 

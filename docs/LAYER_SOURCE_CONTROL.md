@@ -89,12 +89,18 @@ History has to outlive the build that wrote it, in both directions.
   `committedAt`, `message`, `kind`, and `history` may never move or change type,
   so any build can list versions it cannot open. `kind` is `world` or `prefab`;
   `history` is the id of the history a version was recorded in, because layer
-  numbers are reused.
+  numbers are reused. A version made in Git names none and belongs to the one it
+  continues. A backup opened on another computer keeps the id, so both go on as one
+  history; a fork gets a new one, and so does a backup opened beside a layer that
+  still uses it.
 - **Optional additions need nothing.** Unknown fields are kept wherever they
   appear, in objects and in the index, and written back unchanged.
 - **Additions an older build would misread are named** in that object's
   `needs: ["feature"]`. A build that adds one lists the name in
-  `SUPPORTED_HISTORY_FEATURES` and never removes it.
+  `SUPPORTED_HISTORY_FEATURES` and never removes it. This holds for a commit, a
+  tree, a group, and a single object. An object must name anything that refers to
+  stored bytes in another way than a `hash` field, because cleanup finds files by
+  those fields; an older build then keeps everything rather than guess.
 
 `spaces.api.inspectLayerCommitAccess(hash)` says what this build can do with a
 version:
@@ -103,7 +109,7 @@ version:
 |---|---|---|
 | `full` | Everything is understood | Everything |
 | `view` | Some components are newer than the installed ones | Compare, open as a new layer (newer parts are kept as they are), bring back objects that have none. Not replacing the world |
-| `view` with `unreadable` | The stored bytes of the listed objects are absent or damaged | Compare and bring back the other objects. Not replacing the world or opening as a new layer |
+| `view` with `unreadable` | The listed objects are absent, damaged, or need a newer Grid (`missing` says what for) | Compare and bring back the other objects. Not replacing the world or opening as a new layer |
 | `timeline` | The version's layout is newer | Listing: message, author, time |
 | `missing` | Bytes are absent or damaged | Nothing |
 
@@ -112,6 +118,29 @@ object is never taken for a deleted one: `readEntityAt()` returns null only when
 the version did not contain the object, and throws otherwise. An index written by
 a newer build makes the whole store view-only here: nothing is written over it,
 and blob GC is vetoed.
+
+### Room for files of any type
+
+Editing a file, by hand or by an agent, is meant to fit in this format. A history
+of files on their own is **not built yet**; these are the rules that keep it from
+needing a new format:
+
+- **Content is opaque.** A version refers to a file by the SHA-256 of its bytes and
+  never looks inside, so every type works the same. An edited file on a layer is
+  the same object with another `hash`, and both contents stay in history.
+- **How bytes are stored is not part of the format.** Storing large files in
+  shared pieces can happen inside `core.storage` under the same hash.
+- **Files on their own are another `kind`,** with their own index document and Git
+  layout, so real names and folders can appear in Git without touching the layouts
+  here. In a tree, a file is an ordinary object: an id that stays the same when it
+  is renamed, and `data` with its path and `hash`. Older builds refuse to import a
+  kind they do not know, and cleanup keeps what its index lists.
+- **What made a version goes in `source`,** as `{ type, ... }`. `git` is the only
+  type today; an `agent` type needs nothing from older builds, which keep it and
+  show the signing person. The signature is always that person's: an agent
+  has no authority of its own.
+- **Showing and merging a type is code, not format.** A better comparison for a
+  type can be added at any time and works on versions already recorded.
 
 ### Long object lists
 
@@ -210,6 +239,10 @@ objects/<xx>/<id>.json                   one readable file per object
 assets/<sha256>.<ext>                    attached files
 ```
 
+A file has the ending its object's `name` has, whatever the type. The short list
+of types recognized from their bytes, for names without one, is part of the frozen
+layout and must not grow.
+
 What Git has no place for travels in commit-message trailers (`Grid-Version`,
 `Grid-Meta`, `Grid-Signature`), not in a file, because a file that every version
 changes would conflict on every Git merge. Other tools add lines there too, such as
@@ -283,6 +316,7 @@ An object's file is named after its id, including the `~` of a copy
 | What can be opened | `spaces.api.inspectLayerCommitAccess(hash)` |
 | Git backup | `spaces.api.exportLayerHistoryRepository(layerId)` and `importLayerHistoryFile(file)`, the window's Back up…/Import… |
 | History | `spaces.api.listLayerCommits(layerId)`, `layer history`, the history window |
+| Find a version | `spaces.api.findLayerCommits(layerId, hashPrefix)`, on any branch or checkpoint and however far back; every `layer` command that takes a commit |
 | Change summary | `spaces.api.summarizeLayerCommit(hash)` — added/removed/changed objects plus space-component and layer-metadata flags |
 | Semantic diff | `spaces.api.diffLayerCommit(hash, base?)` and `diffLayerAgainstCommit(layerId, hash)`, `layer diff`, the window's Show changes |
 | Apply selected | `spaces.api.applyLayerCommitObjects(layerId, hash, ids)`, `layer apply`, the window's checkboxes |
@@ -402,7 +436,8 @@ ones that go wrong quietly:
 Space-level components and layer metadata get the same treatment as their own
 conflicts. Merging only entity hashes would quietly drop a lighting change or a
 rename. Between two different layers the name and space are left out: a copy called
-"Home (fork)" is not asking to rename the original.
+"Home (fork)" is not asking to rename the original. A version is the layer's own when
+it has the same history id or is on one of the layer's branches.
 
 Merge and checkout put the resulting name and space on the live layer along with
 its objects, so the layer equals its new head. A restore keeps the current name

@@ -1071,6 +1071,39 @@ test('two long histories still find the version they share', async () => {
     assert.equal(await store.findMergeBase(ours, theirs), shared);
 });
 
+// What blob cleanup does: anything no stored history names is deleted.
+function cleanUpBlobs(harness) {
+    const retained = harness.manager.layerHistory._retain;
+    for (const hash of [...harness.blobs.keys()]) if (!retained.has(hash)) harness.blobs.delete(hash);
+}
+
+test('history recreated after a cleanup is written again, not assumed to be there', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await manager.layerHistory.load();
+    harness.addEntity(makeEntity('lamp'));
+    const first = await manager.commitLayer(LAYER, { message: 'one' });
+    const { bytes } = await manager.exportLayerHistoryRepository(LAYER);
+
+    await manager.layerHistory.dropLayer(LAYER);
+    cleanUpBlobs(harness);
+    assert.equal(harness.blobs.size, 0);
+    const again = await manager.commitLayer(LAYER, { message: 'two' });
+    assert.equal(again.tree, first.tree, 'the same content');
+    const afterRestart = async (head) => {
+        const reopened = new LayerHistoryStore(harness.grid);
+        assert.equal(await reopened.load(), true);
+        return await reopened.materialize(head);
+    };
+    assert.deepEqual((await afterRestart(again.hash)).snapshot.entities.map(({ id }) => id), ['lamp']);
+
+    await manager.importLayerHistoryFile(new Blob([bytes]));
+    await manager.discardIncomingHistory(first.hash);
+    cleanUpBlobs(harness);
+    await manager.importLayerHistoryFile(new Blob([bytes]));
+    assert.ok(await afterRestart(first.hash), 'and so is a backup opened a second time');
+});
+
 test('a new layer never takes a number that still has someone else’s history', async () => {
     const harness = createHarness();
     await withTrash(harness);
@@ -2279,6 +2312,58 @@ test('a layer opened from a backup matches it, latest name and space included', 
 
     const copy = await owner.manager.forkLayer(LAYER);
     assert.equal(owner.manager.getLayerInfo(copy).spaceId, 'home');
+});
+
+// Opens every branch of `from` in `to`, and makes the result the active layer.
+async function openBackup(from, to, head) {
+    await sendHistory(from, to);
+    const opened = await to.manager.forkLayer(null, { commit: head });
+    to.manager.activeLayer = opened;
+    to.manager.context = { type: 'personal', owner: OWNER_KEY, targetLayer: opened };
+    return opened;
+}
+
+test('a backup restored on another computer goes on as the same history', async () => {
+    const here = createHarness();
+    const { theirs } = await renamedOnABranch(here);
+    await here.manager.checkoutLayerHistory(LAYER, 'main');
+    here.addEntity(makeEntity('ours-1', 'core:sphere'));
+    const { hash } = await here.manager.commitLayer(LAYER, { message: 'ours' });
+
+    const there = createHarness();
+    await there.manager.layerHistory.load();
+    const opened = await openBackup(here, there, hash);
+    assert.equal(there.manager.layerHistory.getLayerRefs(opened).id, here.manager.layerHistory.getLayerRefs(LAYER).id);
+    const merged = await there.manager.mergeLayerCommit(opened, theirs.hash);
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    const { name, spaceId } = there.manager.getLayerInfo(opened);
+    assert.deepEqual([name, spaceId], ['Gallery', 'showroom'], 'its other branch may rename it');
+
+    // And back: what was recorded there is still this layer's own.
+    await sendHistory(there, here, opened);
+    assert.equal((await here.manager.mergeLayerCommit(LAYER, merged.commit)).ok, true);
+    assert.equal(here.manager.getLayerInfo(LAYER).name, 'Gallery');
+});
+
+test('a backup opened beside its original is a second layer with its own branches', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    const { theirs } = await renamedOnABranch(harness);
+    await manager.checkoutLayerHistory(LAYER, 'main');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    const { hash } = await manager.commitLayer(LAYER, { message: 'ours' });
+    // Not loaded, so its objects are not in the way and the versions are shared.
+    manager._reservedEntityIds = () => new Set();
+    const originalId = manager.layerHistory.getLayerRefs(LAYER).id;
+    harness.entities.clear();
+    const opened = await openBackup(harness, harness, hash);
+    assert.notEqual(manager.layerHistory.getLayerRefs(opened).id, originalId, 'two layers never share an id');
+
+    const own = await manager.prepareLayerMerge(opened, theirs.hash);
+    assert.equal(own.merged.layerInfo.name, 'Gallery', 'a branch that came with it is its own');
+    await manager.deleteLayerBranch(opened, 'side');
+    const other = await manager.prepareLayerMerge(opened, theirs.hash);
+    assert.equal(other.merged.layerInfo.name, 'Workshop', 'the original\'s branch is not');
 });
 
 test('a backup opened beside its original can still take the original\'s later versions', async () => {

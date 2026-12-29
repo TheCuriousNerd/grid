@@ -95,9 +95,21 @@ async function objectPath(id) {
     return `objects/${digest.slice(0, 2)}/${name}.json`;
 }
 
-// From the bytes rather than from what an object calls the file, so one file
-// always has one name.
-function assetExtension(bytes) {
+// A file keeps the ending the version's own records give it, whatever its type, so
+// it opens in the right app. Where two of them disagree, the first in order counts.
+function collectEndings(value, into = new Map()) {
+    if (!value || typeof value !== 'object') return into;
+    const hash = String(value.hash || '').toLowerCase();
+    const ending = typeof value.name === 'string'
+        && value.name.match(/\.[a-z0-9]{1,16}$/i)?.[0].toLowerCase();
+    if (ending && isHistoryHash(hash) && !(into.get(hash) <= ending)) into.set(hash, ending);
+    for (const child of Object.values(value)) collectEndings(child, into);
+    return into;
+}
+
+// For a file whose name has no ending. Part of the layout: adding a type here
+// would change the Git ids of backups that already hold one.
+function sniffedEnding(bytes) {
     const ascii = (from, to) => String.fromCharCode(...bytes.subarray(from, to));
     if (ascii(1, 4) === 'PNG') return '.png';
     if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return '.jpg';
@@ -206,7 +218,11 @@ export async function exportHistoryToGit(source, {
 
     // The file, the note in its place, or null, for one version. What an
     // earlier backup did with that version comes first; see HistoryBackups.
-    const addAsset = async (hash, version, commit) => {
+    const addAsset = async (hash, version, commit, ending) => {
+        const keptFile = () => {
+            const { sniffed, file } = assetFiles.get(hash);
+            return [`assets/${hash}${ending ?? sniffed}`, file];
+        };
         const decided = await source.backups?.decided(version, commit, hash);
         const done = (state, entry, details) => {
             log.add(version, commit, hash, state, details);
@@ -225,7 +241,7 @@ export async function exportHistoryToGit(source, {
             return done('missing', null);
         }
         if (decided?.state === 'noted') return await note(decided.size);
-        if (assetFiles.has(hash)) return done('kept', assetFiles.get(hash));
+        if (assetFiles.has(hash)) return done('kept', keptFile());
         if (!decided && assetNotes.has(hash)) return await note(assetNotes.get(hash).size);
 
         const bytes = assetBlobs.get(hash) === false ? null : await loadAsset(hash);
@@ -239,17 +255,21 @@ export async function exportHistoryToGit(source, {
             return await note(bytes.length);
         }
         assetBytes += bytes.length;
-        assetFiles.set(hash, [`assets/${hash}${assetExtension(bytes)}`, await addFile(bytes)]);
-        return done('kept', assetFiles.get(hash));
+        assetFiles.set(hash, { sniffed: sniffedEnding(bytes), file: await addFile(bytes) });
+        return done('kept', keptFile());
     };
 
     const addObject = async (hash) => {
         if (!objectBlobs.has(hash)) {
             const object = await source.readObject(hash);
             if (!object) throw new Error(`Object ${hash.slice(0, 8)} is missing or unreadable`);
+            if (missingHistoryFeatures(object).length) {
+                throw new Error(`Object ${hash.slice(0, 8)} needs a newer Grid, so it cannot be backed up here`);
+            }
             objectBlobs.set(hash, {
                 file: [await objectPath(object.id), await addFile(prettyJson(object))],
-                assets: collectAssetHashes(object, new Set())
+                assets: collectAssetHashes(object, new Set()),
+                endings: collectEndings(object)
             });
         }
         return objectBlobs.get(hash);
@@ -267,15 +287,19 @@ export async function exportHistoryToGit(source, {
         const files = new Map(constantFiles);
         files.set(infoFile(kind), await addFile(prettyJson(info)));
         const assets = collectAssetHashes(tree.components ?? [], new Set());
+        const endings = collectEndings(tree.components ?? []);
         for (const [id, objectHash] of Object.entries(entities)) {
             const object = await addObject(objectHash);
             files.set(...object.file);
             everObjects.add(id);
             for (const asset of object.assets) assets.add(asset);
+            for (const [asset, ending] of object.endings) {
+                if (!(endings.get(asset) <= ending)) endings.set(asset, ending);
+            }
         }
         const later = [];
         for (const asset of assets) {
-            const file = await addAsset(asset, hash, commit);
+            const file = await addAsset(asset, hash, commit, endings.get(asset));
             if (file) files.set(...file);
             else if (assetBlobs.get(asset)) later.push(asset);
         }
@@ -390,7 +414,7 @@ export async function exportHistoryToGit(source, {
  *
  *   { kind, label, heads: [{ hash, branch }], commits: Map hash → info,
  *     objects: Map hash → text, signatures: Map, assets: Map hash → bytes,
- *     boundaries, skipped, missingAssets, historyIncluded, log }
+ *     boundaries, skipped, missingAssets, historyIncluded, newer, log }
  *
  * `info` is `{ original, signed }`. `verifySignature(hash, signature, key)`
  * decides `signed`.
@@ -410,6 +434,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
     const skipped = [];
     const parsedObjects = new Map();
     let kind = null;
+    let newer = false;
 
     const keep = async (value) => {
         const encoded = await encodeHistoryObject(value);
@@ -466,7 +491,12 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             entities[parsed.id] = parsed.hash;
             values.push(parsed);
         }
-        return { info, entities, values, assets, newerLayout: about.version !== GIT_LAYOUT_VERSION || !!about.needs };
+        return {
+            info, entities, values, assets,
+            newerLayout: about.version !== GIT_LAYOUT_VERSION || !!about.needs,
+            newer: missingHistoryFeatures(info).length > 0
+                || values.some(({ value }) => missingHistoryFeatures(value).length > 0)
+        };
     };
 
     const keepTree = async (tree, values) => {
@@ -508,7 +538,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         const files = new Map([...archive.keys()].filter((path) => path.startsWith(prefix))
             .map((path) => [path.slice(prefix.length), path]));
         const version = await readVersion(files, async (path) => archive.get(path));
-        if (version.newerLayout || missingHistoryFeatures(version.info).length) {
+        if (version.newerLayout || version.newer) {
             throw new Error('This backup was made by a newer version of Grid');
         }
         label = version.info.layerInfo?.name || '';
@@ -542,7 +572,8 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             const version = await readVersion(files, readBlob);
             name = version.info.layerInfo?.name || '';
 
-            if (meta && isHistoryHash(meta.tree)) {
+            // A newer layout may keep files in places this build would drop.
+            if (!version.newerLayout && meta && isHistoryHash(meta.tree)) {
                 const tree = { version: 1, ...version.info, entities: version.entities };
                 const [{ root }, encoded] = [await encodeTree(tree), await encodeHistoryObject(meta)];
                 if (root.hash === meta.tree && encoded.hash === named) {
@@ -554,12 +585,17 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
                     commits.set(named, { original: true, signed });
                     const needed = collectAssetHashes(tree.components ?? [], new Set());
                     for (const { value } of version.values) collectAssetHashes(value, needed);
+                    if (version.newer || missingHistoryFeatures(meta).length) {
+                        // Which of its files it uses is not known here: keep all.
+                        newer = true;
+                        for (const asset of version.assets.keys()) neededAssets.add(asset);
+                    }
                     versionAssets.push({ version: named, commit: meta, needed, files: version.assets });
                     for (const parent of meta.parents || []) boundaries.add(parent);
                     return [named];
                 }
             }
-            if (version.newerLayout || missingHistoryFeatures(version.info).length
+            if (version.newerLayout || version.newer
                 || (meta && missingHistoryFeatures(meta).length)) {
                 throw new Error('it was made by a newer version of Grid');
             }
@@ -652,6 +688,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         missingAssets,
         skipped,
         historyIncluded: !!gitFolder,
+        newer,
         log,
         boundaries: [...boundaries].filter((hash) => !commits.has(hash))
     };

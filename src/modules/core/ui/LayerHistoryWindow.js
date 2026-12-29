@@ -65,10 +65,9 @@ export function formatCommitTime(value, now = Date.now()) {
     return new Date(value).toLocaleDateString();
 }
 
-function unreadableObjects({ unreadable }) {
-    return unreadable.length === 1
-        ? '1 object in this version could not be read.'
-        : `${unreadable.length} objects in this version could not be read.`;
+function unreadableObjects({ unreadable, missing }) {
+    return `${unreadable.length === 1 ? '1 object' : `${unreadable.length} objects`} in this version could not be read.`
+        + (missing.length ? ` A newer Grid may be needed (${missing.join(', ')}).` : '');
 }
 
 // "3 added, 1 changed" — the counts a tree comparison already produced, with

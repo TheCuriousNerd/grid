@@ -60,6 +60,41 @@ function createSpacesApi(overrides = {}) {
     };
 }
 
+test('layer commands reach every version, however old and on any branch', async () => {
+    const hashes = Array.from({ length: 260 }, (_, i) => i.toString(16).padStart(8, '0').padEnd(64, 'a'));
+    const calls = [];
+    const spacesApi = createSpacesApi({
+        // The list is what is shown; it is cut to its limit.
+        listLayerCommits: async (id, { limit }) => hashes.slice(0, limit).map((hash) => ({ hash })),
+        findLayerCommits: async (id, prefix) => hashes.filter((hash) => hash.startsWith(prefix))
+            .map((hash) => ({ hash })),
+        getLayerHistory: () => ({ branches: {} }),
+        listLayerBranches: () => [],
+        listIncomingHistory: () => [{ head: 'b'.repeat(64) }, { head: hashes[255] }],
+        checkoutLayerHistory: async (id, commit) => {
+            calls.push(['checkout', commit]);
+            return { ok: true, commit };
+        },
+        prepareLayerMerge: async (id, commit) => ({ ok: true, commit, conflicts: [] }),
+        mergeLayerCommit: async (id, commit) => {
+            calls.push(['merge', commit]);
+            return { ok: true, commit };
+        }
+    });
+    const harness = createConsoleHarness('core.spaces', { 'core.spaces': { api: spacesApi } });
+    registerSpaceConsoleCommands({ grid: harness.grid, api: spacesApi }, harness.ctx);
+    const run = (...args) => harness.commands.get('layer').callback(args);
+    await run('checkout', '0', hashes[255]);
+    await run('checkout', '0', hashes[254].slice(0, 8));
+    await run('merge', '0', hashes[255]);
+    await run('merge', '0', 'bbbb');
+    assert.deepEqual(calls, [
+        ['checkout', hashes[255]], ['checkout', hashes[254]], ['merge', hashes[255]], ['merge', 'b'.repeat(64)]
+    ]);
+    await run('checkout', '0', '0000');
+    assert.match(harness.logs.at(-1).message, /matches 260 commits/);
+});
+
 test('space and layer commands register as module-owned commands with help metadata', () => {
     const spacesApi = createSpacesApi();
     const harness = createConsoleHarness('core.spaces', {
