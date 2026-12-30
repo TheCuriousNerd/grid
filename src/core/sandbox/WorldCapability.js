@@ -3,6 +3,7 @@
 // boundaries. Never return an Entity, module facade, registry, or authored data.
 const PRIMITIVES = new Set(['core:cube', 'core:sphere', 'core:pyramid', 'core:cylinder', 'core:plane', 'core:capsule', 'core:torus']);
 const PRESENTATION = {
+    flatlandPresentation: ['ground', 'default'],
     color: 'color', opacity: [0, 1], wireframe: 'boolean', rotate: 'boolean',
     rotateX: 'boolean', rotateZ: 'boolean', bob: 'boolean', rotationSpeed: [0, 360]
 };

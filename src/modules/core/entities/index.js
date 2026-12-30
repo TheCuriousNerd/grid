@@ -767,6 +767,7 @@ export default {
         },
 
         getFlatlandPresentationPolicy(entityOrType) {
+            if (entityOrType?.data?.flatlandPresentation === 'ground') return 'ground';
             const typeId = typeof entityOrType === 'string'
                 ? entityOrType
                 : entityOrType?.type;
