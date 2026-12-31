@@ -88,7 +88,7 @@ const shapes = drawingTools.filter(([id])=>id === 'rectangle' || id === 'ellipse
 
 // Both controls keep their normal primary action. Right-click, the corner
 // indicator and ArrowDown open the alternatives without hiding the toolbar.
-function groupedButton(tools, name, options, current, choose, cycle = false) {
+function groupedButton(tools, name, options, current, choose, cycle = false, extraActions = () => []) {
     const button = node('button','','palette-tool palette-group');
     button.type = 'button';
     button.dataset.group = name;
@@ -114,7 +114,7 @@ function groupedButton(tools, name, options, current, choose, cycle = false) {
             options.map(([id,label,icon])=>({
                 label, icon: id === current() ? 'grid:check' : 'grid:'+icon,
                 role:'menuitemradio', checked:id === current(), action:()=>choose(id)
-            })));
+            })).concat(extraActions()));
     };
     button.addEventListener('contextmenu',open);
     button.addEventListener('keydown',event=>{ if (event.key === 'ArrowDown') open(event); });
@@ -133,7 +133,11 @@ function modelViewButton(tools) {
     const scene = () => tools.grid.modules.get('core.scene')?.api;
     const current = () => scene()?.getFlatlandModelView?.() || DEFAULT_FLATLAND_MODEL_VIEW;
     const choose = id => scene()?.setFlatlandModelView?.(id);
-    return groupedButton(tools,'Model view',modelViews,current,choose,true);
+    return groupedButton(tools,'Model view',modelViews,current,choose,true, () =>
+        current() === 'isometric' ? [
+            { label:'Turn view left 90°', icon:'grid:rotate', action:()=>scene()?.rotateFlatlandIsometric?.(1) },
+            { label:'Turn view right 90°', icon:'grid:rotate', action:()=>scene()?.rotateFlatlandIsometric?.(-1) }
+        ] : []);
 }
 
 function floorButton(tools) {

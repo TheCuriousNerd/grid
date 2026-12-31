@@ -4974,3 +4974,17 @@ test('the starter cubes can be told apart by name', () => {
     const names = HomeSpace.entities.map((entity) => entity.data.name);
     assert.deepEqual(names, ['Green cube', 'Red cube', 'Blue cube']);
 });
+
+test('Ground presentation replicates independently from order and has an explicit reset', () => {
+    const manager = Object.create(SpaceManager.prototype);
+    const target = {data:{flatlandOrder:1}};
+    const patch = manager._entityPropertyPatch({data:{flatlandPresentation:'ground'}});
+    assert.equal(manager._applyEntityPropertyPatch(target,patch),true);
+    for (const flatlandPresentation of [true,null,'canonical','upright',{}]) {
+        assert.equal(manager._applyEntityPropertyPatch(target,{flatlandPresentation}),false);
+    }
+    assert.equal(target.data.flatlandPresentation,'ground');
+    const reset = manager._entityPropertyPatch({data:{}},{propertyOverrides:{flatlandPresentation:'default'}});
+    assert.equal(manager._applyEntityPropertyPatch(target,reset),true);
+    assert.deepEqual(target.data,{flatlandOrder:1});
+});

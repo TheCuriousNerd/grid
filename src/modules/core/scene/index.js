@@ -2193,10 +2193,13 @@ export default {
         this._flatlandViewPersistTimer = null;
         this._flatlandForward = new THREE.Vector3(0, 0, -1);
         this._flatlandRight = new THREE.Vector3(1, 0, 0);
+        const turn = previousState?.flatlandIsometricTurn ?? grid.storage?.get?.('flatlandIsometricTurn');
+        this.flatlandIsometricTurn = [0, 1, 2, 3].includes(turn) ? turn : 0;
         const modelView = previousState?.flatlandModelView ?? grid.storage?.get?.('flatlandModelView');
         this.flatlandModelView = FLATLAND_MODEL_VIEWS.includes(modelView) ? modelView : DEFAULT_FLATLAND_MODEL_VIEW;
         this.flatlandPresentationManager = new FlatlandPresentationManager({
             getModelView: () => this.flatlandModelView,
+            getIsometricTurn: () => this.flatlandIsometricTurn,
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
             getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
                 ?.getFlatlandPresentationPolicy?.(entity),
@@ -2552,6 +2555,7 @@ export default {
                 viewMode: this.viewMode,
                 flatlandViewHeight: this.flatlandViewHeight,
                 flatlandModelView: this.flatlandModelView,
+                flatlandIsometricTurn: this.flatlandIsometricTurn,
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
                 spatialPlayerYaw: this.spatialPlayerYaw,
@@ -2755,6 +2759,15 @@ export default {
 
         getFlatlandModelView() {
             return this.flatlandModelView;
+        },
+
+        rotateFlatlandIsometric(direction) {
+            if (this.flatlandModelView !== 'isometric' || ![1, -1].includes(direction)) return false;
+            const turn = (this.flatlandIsometricTurn + direction + 4) % 4;
+            this.flatlandIsometricTurn = turn;
+            this.grid.storage?.set?.('flatlandIsometricTurn', turn);
+            this.grid.modules.emit('camera:flatland-model-view-changed', { view: 'isometric', turn });
+            return true;
         },
 
         setFlatlandModelView(view) {

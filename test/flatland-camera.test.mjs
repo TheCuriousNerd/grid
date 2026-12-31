@@ -9,7 +9,7 @@ import {
     FlatlandTransformAdapter,
     normalizeFlatlandPresentationPolicy
 } from '../src/core/FlatlandPresentation.js';
-import { getSpawnFacingRotation } from '../src/modules/core/entities/index.js';
+import EntitiesModule, { getSpawnFacingRotation } from '../src/modules/core/entities/index.js';
 import { applyMediaSpawnOrientation } from '../src/modules/core/files/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import SceneModule, {
@@ -1055,4 +1055,77 @@ test('model view selection persists locally and emits only on a valid change', (
     assert.equal(SceneModule.api.getFlatlandModelView.call(scene),'top');
     assert.deepEqual(writes,[['flatlandModelView','top']]);
     assert.deepEqual(events,[['camera:flatland-model-view-changed',{view:'top'}]]);
+});
+
+test('Ground assembly picks visible tiles across model views and respects explicit order (#505)', () => {
+    const registry = {types:new Map([['core:group',{flatlandPresentation:'canonical'}]])};
+    const policy = e => EntitiesModule.api.getFlatlandPresentationPolicy.call(registry,e);
+    const part = (id,x,y,z,width,depth,component) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial());
+        mesh.position.set(x,y,z);
+        mesh.scale.set(width,0.5,depth);
+        mesh.userData.entityId = id;
+        mesh.updateMatrixWorld();
+        return {id,mesh,type:component ? 'core:group' : 'core:cube',data:{
+            flatlandPresentation:'ground',components:component ? [{type:component}] : []
+        }};
+    };
+    const base = part('base',18,0.25,0.25,6,4);
+    const left = part('orange',17,0.75,0,2,3,'model');
+    const right = part('green',19,0.75,0,2,3,'mesh-renderer');
+    const parts = [base,left,right];
+    const original = parts.map(e=>e.mesh.matrix.clone());
+    assert.equal(policy('core:group'),'canonical');
+    assert.equal(policy({type:'core:cube',data:{flatlandPresentation:'canonical'}}),'upright');
+    let view;
+    const manager = new FlatlandPresentationManager({
+        getEntities:()=>parts,getModelView:()=>view,isActive:()=>true,getPolicy:policy
+    });
+    const pick = x => {
+        const ray = new THREE.Raycaster(new THREE.Vector3(x,250,0),new THREE.Vector3(0,-1,0));
+        return manager.depth.sortIntersections(ray.intersectObjects(parts.map(e=>e.mesh)))[0].object;
+    };
+    for (view of ['front','top','isometric']) {
+        manager.applyAll();
+        assert.equal(manager.depth.ranks.size,0);
+        assert.equal(pick(17),left.mesh);
+        assert.equal(pick(19),right.mesh);
+        assert.equal(pick(20.5),base.mesh);
+    }
+    base.data.flatlandOrder = 1;
+    manager.applyAll();
+    assert.equal(pick(17),base.mesh);
+    delete base.data.flatlandOrder;
+    left.data.flatlandOrder = -1;
+    manager.applyAll();
+    assert.equal(pick(17),base.mesh);
+    assert.equal(pick(19),right.mesh);
+    delete left.data.flatlandOrder;
+    manager.applyAll();
+    assert.equal(pick(17),left.mesh);
+    manager.destroy();
+    parts.forEach((e,i)=>assertMatrixClose(e.mesh.matrix,original[i]));
+});
+
+test('isometric quarter turns wrap, preserve authored yaw and anchor, and stay viewer-local', () => {
+    const writes = [];
+    const scene = {flatlandModelView:'isometric',flatlandIsometricTurn:0,grid:{
+        storage:{set:(...args)=>writes.push(args)},modules:{emit(){}}
+    }};
+    const turn = n => SceneModule.api.rotateFlatlandIsometric.call(scene,n);
+    const manager = new FlatlandPresentationManager({
+        isActive:()=>true,getIsometricTurn:()=>scene.flatlandIsometricTurn
+    });
+    const base = new THREE.Matrix4().makeRotationY(0.37).setPosition(11,2,3);
+    const compose = () => manager.compose({type:'core:cube'},base);
+    const first = compose();
+    assert.equal(turn(0.5),false);
+    for (let i=1;i<=4;i++) {
+        assert.equal(turn(1),true);
+        assertMatrixClose(compose(),first.clone().multiply(new THREE.Matrix4().makeRotationY(i*Math.PI/2)));
+    }
+    assert.equal(turn(-1),true);
+    assert.deepEqual(writes.at(-1),['flatlandIsometricTurn',3]);
+    scene.flatlandModelView = 'top';
+    assert.equal(turn(1),false);
 });

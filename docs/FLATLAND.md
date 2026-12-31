@@ -109,7 +109,10 @@ choose a view. **Isometric** is the default. Grid remembers your choice for the 
 - **Front** uses the original Flatland presentation described below.
 - **Top Down** shows the model from directly overhead in its spatial orientation.
 - **Isometric** shows the model from above and to the side, with equal
-  foreshortening on all three axes.
+  foreshortening on all three axes. Open the Model view menu while Isometric
+  is selected to turn the view left or right by 90°. The four directions
+  use world axes and preserve each model's own rotation. Grid remembers
+  the direction for your local profile.
 
 The angle applies to visible imported models, solid primitives and groups
 with enabled Model or Mesh Renderer components. The camera, grid, image
@@ -127,13 +130,22 @@ grid, without face-user yaw. Images placed in the normal 3D view keep their
 auto-facing rotation when entering Flatland. Explicit rotations from saves,
 copies, and later edits are preserved in both views.
 
+For connected structures, select the pieces in Flatland and right-click
+**Flatland presentation → Ground**. Each piece keeps its overhead footprint
+in every model view. The highest visible surface wins when drawing and
+picking, so a roof can cover a floor regardless of their Z positions.
+This setting is saved and shared per object. **Type default** removes it.
+
 Right-click an object or selection in Flatland and open **Flatland order**.
 **Keep on Top** draws it above **Automatic** objects. **Keep Below** draws
 it underneath them. Use the Objects list to reach a covered object. Choosing
 **Automatic** removes the override. This choice travels with the object in
 saves and shared spaces. It leaves the 3D transform and material opacity intact.
 
-Within each level, greater world-anchor Z renders on top of smaller Z, regardless of avatar position,
+Explicit order also applies to Ground objects without changing their orientation.
+**Automatic** restores the saved depth behavior.
+
+Within each canvas level, greater world-anchor Z renders on top of smaller Z, regardless of avatar position,
 object height, rotation, or media/model type. Exact-Z ties use ascending entity
 ID, with the later ID on top. Hierarchy roots use their actual world anchors.
 Ground-policy surfaces retain ordinary floor depth behind presented objects.
@@ -144,7 +156,7 @@ its band, and geometry, lighting and shadow transforms remain unchanged.
 Transparent content follows the same order for correct blending. Picking
 uses the same entity ordering. Leaving Flatland restores the original materials,
 render order and matrices; scene unload also disposes cached temporary materials.
-Only the order override is stored. The renderer computes depth bands locally.
+The presentation and order overrides are stored independently. The renderer computes depth bands locally.
 
 Flatland Rotate mode and middle-drag rotation turn around world Y using
 horizontal movement. Vertical movement and Alt do not introduce hidden pitch

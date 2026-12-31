@@ -128,6 +128,7 @@ const AUTHORED_PROPERTY_DEFAULTS = Object.freeze({
     loopAnimation: false,
     movementLocked: false,
     flatlandOrder: 0,
+    flatlandPresentation: 'default',
     opacity: 1,
     playbackRate: 1,
     rotate: false,
@@ -1060,7 +1061,8 @@ export class WorldInteractions {
         const inFlatland = () => this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.();
         if (!inFlatland() || !targets.length) return [];
         const api = this.grid.modules.get('core.entities')?.api;
-        if (targets.some(entity => api?.getFlatlandPresentationPolicy?.(entity) === 'ground')) return [];
+        if (targets.some(entity => api?.getFlatlandPresentationPolicy?.(entity.type) === 'ground'
+            && entity.data.flatlandPresentation !== 'ground')) return [];
         const editable = () => {
             const active = this._activeEntityIds();
             const entities = this.grid.modules.get('core.entities')?.api;
@@ -1070,25 +1072,32 @@ export class WorldInteractions {
                     this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess);
             });
         };
-        const setOrder = order => {
+        const setProperty = (key, value, read, label) => {
             if (!inFlatland() || this.history.busy || this.history.mutating || !editable()) return;
-            const changed = targets.filter(entity => flatlandOrder(entity.data.flatlandOrder) !== order);
+            const changed = targets.filter(entity => read(entity) !== value);
             if (!changed.length) return;
-            const before = this._captureAuthoredProperties(changed, ['flatlandOrder']);
+            const before = this._captureAuthoredProperties(changed, [key]);
             for (const entity of changed) {
-                this._writeAuthoredProperties(entity, [{key:'flatlandOrder', hasValue:order !== 0, value:order}]);
+                this._writeAuthoredProperties(entity, [{key, hasValue:value !== AUTHORED_PROPERTY_DEFAULTS[key], value}]);
             }
-            this._pushAuthoredPropertyUndo('change Flatland order', before);
+            this._pushAuthoredPropertyUndo(label, before);
         };
         const disabled = !editable();
-        return [{
-            label:'Flatland order', icon:'grid:layers',
-            submenu: [[1,'Keep on Top','arrowUp'], [0,'Automatic','sort'], [-1,'Keep Below','arrowDown']].map(([order,label,icon]) => {
-                const checked = targets.every(entity => flatlandOrder(entity.data.flatlandOrder) === order);
-                return {label, role:'menuitemradio', checked, icon:checked ? 'grid:check' : 'grid:'+icon,
-                    disabled, action:()=>setOrder(order)};
+        const menu = (label, key, read, choices) => ({
+            label, icon:'grid:layers',
+            submenu: choices.map(([value, title, icon]) => {
+                const checked = targets.every(entity => read(entity) === value);
+                return {label:title, role:'menuitemradio', checked, icon:checked ? 'grid:check' : 'grid:'+icon,
+                    disabled, action:()=>setProperty(key, value, read, 'change ' + label)};
             })
-        }];
+        });
+        return [
+            menu('Flatland order', 'flatlandOrder', e => flatlandOrder(e.data.flatlandOrder),
+                [[1,'Keep on Top','arrowUp'], [0,'Automatic','sort'], [-1,'Keep Below','arrowDown']]),
+            menu('Flatland presentation', 'flatlandPresentation',
+                e => e.data.flatlandPresentation === 'ground' ? 'ground' : 'default',
+                [['default','Type default','cube'], ['ground','Ground','viewTop']])
+        ];
     }
 
     _layerMoveMenuItem(entities) {
@@ -1335,14 +1344,17 @@ export class WorldInteractions {
         if (!keys.length) throw new Error('Choose a presentation property');
         for (const key of keys) {
             const value = patch[key];
-            const valid = key === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+            const valid = key === 'flatlandPresentation' ? ['ground', 'default'].includes(value)
+                : key === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
                 : key === 'opacity' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
                 : key === 'rotationSpeed' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 360
                 : ['rotate', 'rotateX', 'rotateZ', 'bob', 'wireframe'].includes(key) && typeof value === 'boolean';
             if (!valid) throw new Error(`Invalid presentation property: ${key}`);
         }
         const before = this._captureAuthoredProperties([entity], keys);
-        this._writeAuthoredProperties(entity, keys.map(key => ({ key, hasValue: true, value: patch[key] })));
+        this._writeAuthoredProperties(entity, keys.map(key => ({
+            key, hasValue: key !== 'flatlandPresentation' || patch[key] !== 'default', value: patch[key]
+        })));
         this._pushAuthoredPropertyUndo('edit presentation', before);
         this._refreshAuthoredPropertyInspectors([entity.id]);
         return this._activeEntitySummary(entity);
@@ -1464,6 +1476,7 @@ export class WorldInteractions {
                             typeof value === 'string' && value.length <= 20)))
                 })),
             appearance: {
+                ...(entity.data?.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 color: typeof entity.data?.color === 'string' ? entity.data.color.slice(0, 9)
                     : Number.isInteger(entity.data?.color) ? `#${(entity.data.color >>> 0).toString(16).padStart(6, '0').slice(-6)}` : null,
                 opacity: typeof entity.data?.opacity === 'number' ? entity.data.opacity : 1,
@@ -9324,6 +9337,7 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (data.flatlandPresentation === 'ground') meta.flatlandPresentation = 'ground';
         if (flatlandOrder(data.flatlandOrder)) meta.flatlandOrder = data.flatlandOrder;
         // Ambient motion is an authored object property, so dropping a spinning
         // object into a folder must not quietly stop it.

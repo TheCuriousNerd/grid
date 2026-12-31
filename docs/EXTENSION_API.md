@@ -385,7 +385,15 @@ profile/layer/modify guards to an object/space command. Use ordinary
 changes as world edits. Native spawn/delete paths use direction-specific guards.
 
 `setEntityPresentation()` validates color, opacity, rotation/bob flags and
-speed, and wireframe through the existing permission-aware property/undo path.
+speed, wireframe and Flatland presentation through the permission-aware property/undo path.
+Use `ui.setEntityPresentation(entityId, { flatlandPresentation: 'ground' })`
+to preserve a structure's footprint and geometric depth for every viewer.
+Use `'default'` to remove the override. Isolated modules can pass the same
+property to `world.presentation`. New entity data can include
+`flatlandPresentation: 'ground'`. The instance lookup
+`entities.getFlatlandPresentationPolicy(entity)` honors the saved override.
+Passing the type ID returns the registered default. Explicit Flatland order
+takes precedence for stacking until reset to Automatic.
 `frameEntities()` accepts 1–64 distinct visible active objects and refuses XR,
 orthographic, and cinematic cameras. Object visibility does not prove that it
 is inside the current camera frame.
