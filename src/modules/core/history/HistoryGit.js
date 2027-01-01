@@ -10,7 +10,7 @@ import {
     isHistoryHash,
     missingHistoryFeatures,
     treeObject
-} from './LayerHistory.js';
+} from './History.js';
 import { BackupLog } from './HistoryBackups.js';
 import { GitReader, GitWriter, bytesText, readZip, textBytes, zipRepository } from './GitFormat.js';
 
@@ -66,6 +66,11 @@ const NO_MESSAGE = '(no message)';
 // Left in place of a file that is too large. Not a Git LFS pointer, which would
 // promise a file no server was ever sent; some refuse an upload over that.
 const LEFT_OUT = 'This file was too large for a Grid backup, so it is not included.\n';
+async function assetHash(bytes) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 const leftOutNote = (hash, size) => `${LEFT_OUT}sha256 ${hash}\nsize ${size}\n`;
 const CONSTANT_FILES = {
     '.gitattributes': '* text eol=lf\nassets/** -text\n',
@@ -190,6 +195,10 @@ export async function exportHistoryToGit(source, {
     const commits = new Map();
     const everObjects = new Set();
     const missingAssets = new Set();
+    const external = new Set();
+    let assisted = false;
+    let coordinated = false;
+    let omittedBytes = false;
     const lostAssets = new Set();
     const messages = [];
     const authors = new Set();
@@ -211,7 +220,8 @@ export async function exportHistoryToGit(source, {
 
     // Only its place in the repository is kept, not the bytes.
     const loadAsset = async (hash) => {
-        const bytes = await source.loadAsset(hash);
+        let bytes = await source.loadAsset(hash);
+        if (bytes && await assetHash(bytes) !== hash) bytes = null;
         assetBlobs.set(hash, !!bytes);
         return bytes;
     };
@@ -225,6 +235,7 @@ export async function exportHistoryToGit(source, {
         };
         const decided = await source.backups?.decided(version, commit, hash);
         const done = (state, entry, details) => {
+            if (state !== 'kept') omittedBytes = true;
             log.add(version, commit, hash, state, details);
             return entry;
         };
@@ -266,6 +277,11 @@ export async function exportHistoryToGit(source, {
             if (missingHistoryFeatures(object).length) {
                 throw new Error(`Object ${hash.slice(0, 8)} needs a newer Grid, so it cannot be backed up here`);
             }
+            // Derive dependencies from the payload too, so v1 and unsigned
+            // Git edits get the same warning as newly recorded versions.
+            for (const { kind, id } of source.dependencies?.(object) || []) {
+                external.add(JSON.stringify([kind, id]));
+            }
             objectBlobs.set(hash, {
                 file: [await objectPath(object.id), await addFile(prettyJson(object))],
                 assets: collectAssetHashes(object, new Set()),
@@ -278,11 +294,14 @@ export async function exportHistoryToGit(source, {
     const convert = async (hash, commit) => {
         const { tree, missing = [] } = await source.readTreeParts(commit.tree);
         missing.push(...missingHistoryFeatures(commit));
+        if (commit.kind !== kind) missing.push('kind');
         if (!tree || missing.length) {
             throw new Error(missing.length
                 ? `Version ${hash.slice(0, 8)} needs a newer Grid, so it cannot be backed up here`
                 : `Version ${hash.slice(0, 8)} is missing or unreadable`);
         }
+        assisted ||= commit.source?.type === 'agent';
+        coordinated ||= !!commit.changeSet;
         const { entities, version, ...info } = tree;
         const files = new Map(constantFiles);
         files.set(infoFile(kind), await addFile(prettyJson(info)));
@@ -389,6 +408,10 @@ export async function exportHistoryToGit(source, {
         filename: `${folder}-git${GIT_EXPORT_EXTENSION}`,
         summary: {
             versions: commits.size,
+            externalDependencies: external.size,
+            assisted,
+            coordinated,
+            allAssetBytesIncluded: !omittedBytes,
             branches: Object.keys(branches),
             objects: tipObjects,
             deletedObjects: everObjects.size - tipObjects,
@@ -551,9 +574,10 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         });
     } else {
         const git = new GitReader(archive, gitFolder, { maxObjectBytes: GIT_OBJECT_MAX_BYTES });
-        const { head, branches, shallow } = git.refs();
+        const { head, branch: currentBranch, branches, shallow } = git.refs();
         const tips = Object.entries(branches)
-            .sort(([a, idA], [b, idB]) => (idB === head) - (idA === head) || (a < b ? -1 : 1));
+            .sort(([a, idA], [b, idB]) => (idB === head) - (idA === head)
+                || (b === currentBranch) - (a === currentBranch) || (a < b ? -1 : 1));
         if (head && !tips.some(([, id]) => id === head)) tips.unshift([null, head]);
         if (!tips.length) throw new Error('This Git repository has no commits');
 
@@ -573,6 +597,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             name = version.info.layerInfo?.name || '';
 
             // A newer layout may keep files in places this build would drop.
+            if (meta && meta.kind !== kind) throw new Error('The commit belongs to another kind of history');
             if (!version.newerLayout && meta && isHistoryHash(meta.tree)) {
                 const tree = { version: 1, ...version.info, entities: version.entities };
                 const [{ root }, encoded] = [await encodeTree(tree), await encodeHistoryObject(meta)];
@@ -646,7 +671,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             // The name the layer has now, not the one it started with.
             label ||= name;
             const hash = skipped.some(({ id }) => id === tip) ? null : mapped.get(tip)[0];
-            if (hash && !heads.some((entry) => entry.hash === hash)) heads.push({ hash, branch });
+            if (hash) heads.push({ hash, branch });
         }
     }
 
@@ -656,9 +681,7 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
     for (const hash of neededAssets) {
         for (const [key, read] of assetBlobs.get(hash) || []) {
             const bytes = await read();
-            const actual = bytes && [...new Uint8Array(
-                await globalThis.crypto.subtle.digest('SHA-256', bytes)
-            )].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+            const actual = bytes && await assetHash(bytes);
             if (actual === hash) assets.set(hash, bytes);
             else if (bytes?.length < 1000) {
                 // The note left in place of a large file, or an altered one.

@@ -1,4 +1,4 @@
-import { canonicalize } from './LayerHistory.js';
+import { canonicalize } from './History.js';
 
 /**
  * Semantic diffs between two committed states of a layer.
@@ -9,7 +9,7 @@ import { canonicalize } from './LayerHistory.js';
  * unreadable and cannot drive a review checkbox.
  *
  * Everything here is pure and unit tested. Loading the entity blobs behind a
- * changed hash belongs to LayerHistoryStore; rendering belongs to the window.
+ * changed hash belongs to HistoryStore; rendering belongs to the window.
  */
 
 // Authored transform fields are diffed as one change each rather than as nine

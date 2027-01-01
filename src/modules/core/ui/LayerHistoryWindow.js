@@ -1,8 +1,8 @@
 import {
     formatDiffValue,
     summarizeObjectDiff
-} from '../spaces/LayerHistoryDiff.js';
-import { describeConflict } from '../spaces/LayerHistoryMerge.js';
+} from '../history/HistoryDiff.js';
+import { describeConflict } from '../history/HistoryMerge.js';
 import {
     chooseHistoryFile,
     describeImport,
@@ -871,7 +871,8 @@ export class LayerHistoryWindow {
         const author = commit.source?.type === 'git'
             ? `${commit.source.author || 'Someone'}, in Git`
             : this._displayName(commit.authorPublicKey);
-        sub.textContent = `${author} · ${formatCommitTime(commit.committedAt, now)}`;
+        const assistance = commit.source?.type === 'agent' ? ' · Agent-assisted' : '';
+        sub.textContent = `${author}${assistance} · ${formatCommitTime(commit.committedAt, now)}`;
         sub.title = Number.isFinite(commit.committedAt)
             ? new Date(commit.committedAt).toLocaleString() : 'Unknown time';
         if (commit.checkpoint) {

@@ -885,7 +885,6 @@ const BUILT_IN_HELP_PAGES = [
             <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
             as the starting point for the active layer. Preview images are embedded in exported save files and
             automatically cropped and compressed to a small fixed budget.</p>
-            <h3>Visiting</h3>
             <h3>Version history and backups</h3>
             <p><em>Preview:</em> version history is new and may still change. Keep another copy, such as a world save,
             of anything important.</p>
@@ -896,7 +895,7 @@ const BUILT_IN_HELP_PAGES = [
             and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub, Gitea or another Git
             service.</p>
             <ul>
-                <li><strong>All versions</strong> is the full backup, and later ones can be added to it. It includes
+                <li><strong>All recorded versions and branches</strong> leaves out automatic checkpoints. It includes
                 objects you have since deleted, so use a private repository unless you mean to share them.</li>
                 <li><strong>Current version only</strong> is a copy to share, without the past. It cannot be added to
                 another backup, so give it a new, empty repository.</li>
@@ -913,6 +912,10 @@ const BUILT_IN_HELP_PAGES = [
             tap the Prefab, then the <strong>⋮</strong> button beside the search box.</p>
             <p>Versions made with a newer Grid are listed with a warning. If only some parts are newer, you can
             still open the version as a new layer.</p>
+            <p>Keep separate backups of linked Prefabs. Import bases and nested Prefabs before the
+            definitions that use them. The backup dialog lists missing or oversized files. Keep their
+            originals too, especially for files that Grid references on your computer.</p>
+            <h3>Visiting</h3>
             <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,
             revokes your rule, removes you as a friend, or blocks you while you are visiting, you return to
             the Plaza immediately.</p>

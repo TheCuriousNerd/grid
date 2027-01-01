@@ -1,6 +1,4 @@
 import {
-    HISTORY_KIND_PREFAB,
-    HISTORY_KIND_WORLD,
     collectAssetHashes,
     commitObject,
     compareTrees,
@@ -12,26 +10,24 @@ import {
     missingHistoryFeatures,
     treeObject,
     versionSignaturePayload
-} from './LayerHistory.js';
-import { originalEntityId } from './LayerHistoryMerge.js';
+} from './History.js';
+import { captureContext, dependenciesOf } from './HistoryMetadata.js';
+import { originalEntityId } from './HistoryMerge.js';
 import { HistoryBackups } from './HistoryBackups.js';
 import { exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
 import {
     HISTORY_INDEX_FORMAT,
     HISTORY_INDEX_VERSION,
-    LayerHistoryIndex,
+    HistoryIndex,
     unknownFields
-} from './LayerHistoryIndex.js';
+} from './HistoryIndex.js';
 import {
     describeSerializedEntity,
     diffEntityObjects,
     diffLayerInfo,
     diffSpaceComponents
-} from './LayerHistoryDiff.js';
+} from './HistoryDiff.js';
 
-// Per-identity refs document. Blob bytes are shared by every profile on this
-// origin; refs are not.
-const REFS_FILE_PREFIX = 'layer_versions_';
 const DEFAULT_BRANCH = 'main';
 const BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 const MESSAGE_MAX_LENGTH = 512;
@@ -81,8 +77,7 @@ function remapObjectIds(value, idMap) {
 }
 
 /**
- * Content-addressed commit DAG for personal layers, stored in the existing blob
- * store.
+ * Content-addressed commit DAG for one history provider and profile.
  *
  *   entity blob = canonical({ id, type, data })
  *   tree blob   = canonical({ layerInfo, components, entities: { id: hash } }),
@@ -106,18 +101,12 @@ function remapObjectIds(value, idMap) {
  *      Dropping a layer's history recomputes that closure, which is what lets
  *      unreachable objects become collectible again.
  */
-export class LayerHistoryStore {
-    /**
-     * `keyKind` decides what a history is kept *per*. Layers are numbered, so
-     * their keys are non-negative integers; Prefab definitions are UUIDs, so
-     * theirs are strings. Everything else — commits, branches, retention,
-     * signatures, packaging, merge — is identical, which is the whole reason
-     * Prefab history reuses this class instead of growing a parallel one.
-     */
-    constructor(grid, { filePrefix = REFS_FILE_PREFIX, keyKind = 'layer' } = {}) {
+export class HistoryStore {
+    constructor(grid, provider) {
         this.grid = grid;
-        this.filePrefix = filePrefix;
-        this.keyKind = keyKind === 'id' ? 'id' : 'layer';
+        this.provider = provider;
+        this.kind = provider.kind;
+        this.filePrefix = provider.filePrefix;
         this.refs = this._emptyRefs();
         this.loaded = false;
         // A read that failed is not the same as "no history": GC must veto
@@ -126,7 +115,7 @@ export class LayerHistoryStore {
         // Unknown features the stored index or a segment needs. A newer build
         // wrote it: read what can be read, and never write over it.
         this.newerFormat = [];
-        this.index = new LayerHistoryIndex(() => this._storage(), () => this.filename());
+        this.index = new HistoryIndex(() => this._storage(), () => this.filename());
         this._retain = new Set();
         // commitHash -> the author's signature over that hash. Authorship has
         // to be provable offline, and a commit cannot contain its own
@@ -161,13 +150,8 @@ export class LayerHistoryStore {
         return `${this.filePrefix}${safe}.json`;
     }
 
-    // The only thing that differs between a layer history and a Prefab one.
     normalizeKey(value) {
-        if (this.keyKind === 'id') {
-            return typeof value === 'string' && value ? value : null;
-        }
-        const layerId = Number(value);
-        return Number.isSafeInteger(layerId) && layerId >= 0 ? layerId : null;
+        return this.provider.normalizeKey(value);
     }
 
     // Before a reload: let writes under way finish, then refuse any more. The
@@ -181,6 +165,7 @@ export class LayerHistoryStore {
     // Live state carried across a hot reload, so nothing has to be read again.
     captureState() {
         return {
+            kind: this.kind,
             refs: this.refs,
             loaded: this.loaded,
             unreadable: this.unreadable,
@@ -194,6 +179,7 @@ export class LayerHistoryStore {
 
     adoptState(state) {
         if (!state || typeof state !== 'object') return false;
+        if (state.kind && state.kind !== this.kind) return false;
         this.refs = { ...this._normalizeRefs(state.refs), extra: state.refs?.extra || {} };
         this.newerFormat = Array.isArray(state.newerFormat) ? state.newerFormat : [];
         this.index.adoptState(state.index);
@@ -347,6 +333,13 @@ export class LayerHistoryStore {
         return !!this.refs.layers?.[layerId]?.head;
     }
 
+    collectForGC(keep) {
+        // Veto during a write: the new blobs are not yet in the index.
+        if (!this.loaded || !this.writable || this._writesInFlight) return null;
+        for (const hash of this._retain) keep.add(hash);
+        return keep;
+    }
+
     retainedHashes() {
         return new Set(this._retain);
     }
@@ -400,6 +393,12 @@ export class LayerHistoryStore {
         return await expandTree(root, (group) => this.readObject(group));
     }
 
+    _missingCommitFeatures(commit) {
+        const missing = missingHistoryFeatures(commit);
+        if (commit?.kind !== this.kind) missing.push('kind ' + String(commit?.kind).slice(0, 64));
+        return missing;
+    }
+
     /**
      * How much of a version this build can use.
      *
@@ -413,7 +412,7 @@ export class LayerHistoryStore {
     async inspectAccess(commitHash) {
         const commit = await this.readCommit(commitHash);
         if (!commit) return { level: 'missing', missing: [], objects: [] };
-        const needs = missingHistoryFeatures(commit);
+        const needs = this._missingCommitFeatures(commit);
         const { tree, missing } = needs.length
             ? { tree: null, missing: needs }
             : await this._readTreeParts(commit.tree);
@@ -440,10 +439,7 @@ export class LayerHistoryStore {
                 for (const name of object ? missingHistoryFeatures(object) : []) names.add(name);
                 continue;
             }
-            // Prefab records nest their nodes; world objects carry components
-            // directly.
-            const found = [object.data, ...(object.data?.nodes || [])]
-                .flatMap((node) => newer(node?.data?.components ?? node?.components));
+            const found = this.provider.components(object).flatMap(newer);
             if (found.length) objects.push(id);
             for (const record of found) names.add(record.type);
         }
@@ -541,8 +537,9 @@ export class LayerHistoryStore {
      * is asynchronous, and a world that keeps being edited during the write
      * must not contribute half of one state and half of another.
      */
-    commit(options) {
-        return this._enqueueWrite(() => this._commitNow(options));
+    async commit(options) {
+        const context = captureContext(options);
+        return await this._enqueueWrite(() => this._commitNow({ ...options, context }));
     }
 
     // Depth, not a flag: `dropLayer` has to see that some write is still on
@@ -574,10 +571,11 @@ export class LayerHistoryStore {
         forkedFrom = null,
         checkpoint = false,
         committedAt = Date.now(),
+        context,
         allowEmpty = false
     } = {}) {
         if (this.normalizeKey(layerId) === null) {
-            throw new Error('History is only kept for personal layers and Prefabs');
+            throw new Error('Invalid identifier for this history provider');
         }
         if (!this.loaded && !this.unreadable) await this.load();
         this._assertWritable();
@@ -590,7 +588,7 @@ export class LayerHistoryStore {
         const lastCheckpoint = checkpoint && previous?.checkpoints[0]
             ? await this.readObject(previous.checkpoints[0].commit)
             : null;
-        if (!allowEmpty && (parentCommit?.tree === treeEncoded.hash
+        if (!allowEmpty && !context.changeSet && (parentCommit?.tree === treeEncoded.hash
             || lastCheckpoint?.tree === treeEncoded.hash)) {
             return {
                 committed: false,
@@ -614,6 +612,8 @@ export class LayerHistoryStore {
             authors: this._normalizeAuthors(authors),
             forkedFrom
         });
+        Object.assign(commit, context);
+        await this._recordDependencies(commit, snapshot?.entities || []);
         const commitEncoded = await encodeHistoryObject(commit);
 
         // Every object first, then the ref. A crash between the two leaves
@@ -749,6 +749,10 @@ export class LayerHistoryStore {
         if (this._closed) throw new Error('This history was reloaded, so it is no longer changed from here');
     }
 
+    get writable() {
+        return !this._closed && !this.unreadable && !this.newerFormat.length;
+    }
+
     _assertWritable() {
         this._assertOpen();
         if (this.unreadable) {
@@ -863,7 +867,7 @@ export class LayerHistoryStore {
     // `needs` names what this build is missing, from the parts already at hand.
     // inspectAccess() is the complete answer and reads every object.
     async _describeCommit(commit) {
-        const missing = missingHistoryFeatures(commit);
+        const missing = this._missingCommitFeatures(commit);
         const root = missing.length ? null : await this.readObject(commit.tree);
         if (root) missing.push(...missingHistoryFeatures(root));
         return {
@@ -876,7 +880,7 @@ export class LayerHistoryStore {
     async readCommit(hash) {
         const commit = await this.readObject(hash);
         return commit && typeof commit === 'object' && isHistoryHash(commit.tree)
-            ? { hash, ...commit }
+            ? { ...structuredClone(commit), hash }
             : null;
     }
 
@@ -884,7 +888,7 @@ export class LayerHistoryStore {
     // first parent (the whole tree for a root commit).
     async summarizeCommit(hash) {
         const commit = await this.readCommit(hash);
-        if (!commit) return null;
+        if (!commit || this._missingCommitFeatures(commit).length) return null;
         const tree = await this.readTree(commit.tree);
         if (!tree) return null;
         const parentHash = Array.isArray(commit.parents) ? commit.parents[0] : null;
@@ -898,7 +902,7 @@ export class LayerHistoryStore {
     // be read has to throw instead.
     async readEntityAt(commitHash, entityId) {
         const commit = await this.readCommit(commitHash);
-        const tree = commit ? await this.readTree(commit.tree) : null;
+        const tree = commit && !this._missingCommitFeatures(commit).length ? await this.readTree(commit.tree) : null;
         if (!tree) throw new Error(`Version ${commitHash} could not be read`);
         const hash = tree.entities?.[entityId];
         if (!hash) return null;
@@ -959,7 +963,7 @@ export class LayerHistoryStore {
     // What one commit introduced, relative to its first parent.
     async diffCommit(commitHash, baseHash = undefined) {
         const commit = await this.readCommit(commitHash);
-        if (!commit) return null;
+        if (!commit || this._missingCommitFeatures(commit).length) return null;
         const nextTree = await this.readTree(commit.tree);
         if (!nextTree) return null;
 
@@ -967,6 +971,7 @@ export class LayerHistoryStore {
             ? (Array.isArray(commit.parents) ? commit.parents[0] : null)
             : baseHash;
         const parentCommit = parentHash ? await this.readCommit(parentHash) : null;
+        if (parentCommit && this._missingCommitFeatures(parentCommit).length) return null;
         const baseTree = parentCommit ? await this.readTree(parentCommit.tree) : null;
 
         return {
@@ -985,7 +990,7 @@ export class LayerHistoryStore {
      */
     async diffSnapshotToCommit(snapshot, layerInfo, commitHash) {
         const commit = await this.readCommit(commitHash);
-        if (!commit) return null;
+        if (!commit || this._missingCommitFeatures(commit).length) return null;
         const nextTree = await this.readTree(commit.tree);
         if (!nextTree) return null;
         const { tree: liveTree, treeEncoded, pendingWrites } = await this.buildTree(snapshot, layerInfo);
@@ -1008,7 +1013,7 @@ export class LayerHistoryStore {
      */
     async materialize(commitHash) {
         const commit = await this.readCommit(commitHash);
-        if (!commit) return null;
+        if (!commit || this._missingCommitFeatures(commit).length) return null;
         const tree = await this.readTree(commit.tree);
         if (!tree || typeof tree !== 'object') return null;
 
@@ -1019,14 +1024,46 @@ export class LayerHistoryStore {
             entities.push({ id: object.id, type: object.type, data: object.data ?? {} });
         }
 
+        // Restore and schema migration may mutate the working copy. Never let
+        // them change the cached originals used for comparisons and Git export.
         return {
             commit,
-            layerInfo: tree.layerInfo || null,
-            snapshot: {
+            layerInfo: structuredClone(tree.layerInfo || null),
+            snapshot: structuredClone({
                 version: 1,
                 components: Array.isArray(tree.components) ? tree.components : [],
                 entities
-            }
+            })
+        };
+    }
+
+    async _recordDependencies(commit, records) {
+        const dependencies = dependenciesOf(this.provider, records);
+        if (!dependencies.length) return;
+        for (const entry of dependencies) {
+            const hash = await this.provider.resolveDependency?.(this.grid, entry);
+            if (isHistoryHash(hash)) entry.commit = hash;
+        }
+        commit.dependencies = dependencies;
+    }
+
+    // Passive status never opens an external file. Only exporting can prove
+    // the referenced bytes were available and included in a particular zip.
+    async inspectPreservation(hash) {
+        const version = await this.materialize(hash);
+        if (!version) return null;
+        const { commit, snapshot } = version;
+        const assets = [];
+        for (const asset of collectAssetHashes(snapshot)) {
+            const status = await this._storage()?.getBlobStatus?.(asset, { verifyReference: false });
+            const state = !status ? 'unknown' : !status.available ? 'missing'
+                : status.storageKind === 'copy' ? 'preserved' : 'referenced';
+            assets.push({ hash: asset, state });
+        }
+        return {
+            assets,
+            dependencies: Array.isArray(commit.dependencies) ? structuredClone(commit.dependencies)
+                : dependenciesOf(this.provider, snapshot.entities)
         };
     }
 
@@ -1075,7 +1112,7 @@ export class LayerHistoryStore {
 
     createBranch(layerId, name, fromCommit = null) {
         return this._queueRefMutation(async () => {
-            if (!LayerHistoryStore.isValidBranchName(name)) {
+            if (!HistoryStore.isValidBranchName(name)) {
                 throw new Error(`'${name}' is not a valid branch name`);
             }
             const entry = this.getLayerRefs(layerId);
@@ -1113,7 +1150,7 @@ export class LayerHistoryStore {
     setHead(layerId, { commit, branch = null }) {
         return this._queueRefMutation(async () => {
             if (!isHistoryHash(commit)) throw new Error('A commit hash is required');
-            if (branch !== null && !LayerHistoryStore.isValidBranchName(branch)) {
+            if (branch !== null && !HistoryStore.isValidBranchName(branch)) {
                 throw new Error(`'${branch}' is not a valid branch name`);
             }
             return await this._mutateRefs(layerId, (current) => {
@@ -1338,6 +1375,10 @@ export class LayerHistoryStore {
             worldRevision: Number.isSafeInteger(worldRevision) ? worldRevision : 0,
             authors: this._normalizeAuthors(authors)
         });
+        const translated = unstoredObjects(pendingWrites);
+        const records = await Promise.all(Object.values(merged.entities).map((hash) =>
+            translated.get(hash) ?? this.readObject(hash)));
+        await this._recordDependencies(commit, records);
         const commitEncoded = await encodeHistoryObject(commit);
 
         for (const entry of [...pendingWrites, ...groups]) await this._storeEncoded(entry);
@@ -1438,10 +1479,6 @@ export class LayerHistoryStore {
 
     // --- Git repositories ---------------------------------------------------
 
-    get kind() {
-        return this.keyKind === 'id' ? HISTORY_KIND_PREFAB : HISTORY_KIND_WORLD;
-    }
-
     /**
      * All branches as a zipped Git repository: `{ bytes, filename, summary,
      * remember }`. Call `remember()` when it is actually saved, so the next one
@@ -1466,6 +1503,7 @@ export class LayerHistoryStore {
             readCommit: (hash) => this.readObject(hash),
             readObject: (hash) => this.readObject(hash),
             readTreeParts: (hash) => this._readTreeParts(hash),
+            dependencies: (record) => dependenciesOf(this.provider, [record]),
             getSignature: (hash) => this.getCommitSignature(hash),
             loadAsset: async (hash) => {
                 try {
@@ -1757,7 +1795,7 @@ export class LayerHistoryStore {
             const keepAll = () => {
                 for (const hash of this._retain) retain.add(hash);
             };
-            if (missing.length || missingHistoryFeatures(commit).length) keepAll();
+            if (missing.length || this._missingCommitFeatures(commit).length) keepAll();
             if (!tree) {
                 if (missing.length) {
                     for (const parent of commit.parents || []) pending.push(parent);
@@ -1786,4 +1824,4 @@ export class LayerHistoryStore {
     }
 }
 
-export { DEFAULT_BRANCH as LAYER_HISTORY_DEFAULT_BRANCH, REFS_FILE_PREFIX };
+export { DEFAULT_BRANCH as LAYER_HISTORY_DEFAULT_BRANCH };

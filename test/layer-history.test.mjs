@@ -12,23 +12,23 @@ import {
     compareTrees,
     hashCanonicalText,
     versionSignaturePayload
-} from '../src/modules/core/spaces/LayerHistory.js';
+} from '../src/modules/core/history/History.js';
 import {
     diffComponentRecords,
     diffEntityObjects,
     diffPropertyTrees,
     formatDiffValue,
     summarizeObjectDiff
-} from '../src/modules/core/spaces/LayerHistoryDiff.js';
+} from '../src/modules/core/history/HistoryDiff.js';
 import {
     copiedEntityId,
     matchCopiedEntities,
     COMPONENTS_CONFLICT_ID,
     resolveMerge,
     threeWayMergeTrees
-} from '../src/modules/core/spaces/LayerHistoryMerge.js';
+} from '../src/modules/core/history/HistoryMerge.js';
 import { TrashManager } from '../src/modules/core/storage/TrashManager.js';
-import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
+import { historyService } from '../src/modules/core/history/HistoryService.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import {
     LayerHistoryWindow,
@@ -467,7 +467,7 @@ test('deduplication survives a restart: the store asks for retained objects', as
 
     // A restart, not a hot reload: nothing is adopted, so the store reads the
     // refs document back and has written nothing itself.
-    harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+    harness.manager.layerHistory = historyService.open(harness.grid);
     await harness.manager.layerHistory.load();
     const afterRestart = harness.blobWriteCount();
 
@@ -495,7 +495,7 @@ test('a retained object whose bytes are gone is written again, not assumed prese
     const collected = tree.entities['cube-2'];
     harness.blobs.delete(collected);
 
-    harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+    harness.manager.layerHistory = historyService.open(harness.grid);
     await harness.manager.layerHistory.load();
     moved.position.x = 5;
     await harness.manager.commitLayer(LAYER, { message: 'moved one' });
@@ -779,7 +779,7 @@ test('a refs read that storage could not answer is unreadable, not empty', async
     // A later session over a backend that is not answering: the document is
     // there, the read is not, and storage says so with ok:false instead of
     // throwing.
-    const reloaded = new LayerHistoryStore(harness.grid);
+    const reloaded = historyService.open(harness.grid);
     harness.failReads(true);
     assert.equal(await reloaded.load(), false);
     assert.equal(reloaded.unreadable, true);
@@ -848,7 +848,7 @@ async function withTrash(harness) {
         },
         // What a restart sees: only what was saved.
         async reload() {
-            harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+            harness.manager.layerHistory = historyService.open(harness.grid);
             await harness.manager.layerHistory.load();
         }
     };
@@ -1091,7 +1091,7 @@ test('history recreated after a cleanup is written again, not assumed to be ther
     const again = await manager.commitLayer(LAYER, { message: 'two' });
     assert.equal(again.tree, first.tree, 'the same content');
     const afterRestart = async (head) => {
-        const reopened = new LayerHistoryStore(harness.grid);
+        const reopened = historyService.open(harness.grid);
         assert.equal(await reopened.load(), true);
         return await reopened.materialize(head);
     };
@@ -1177,7 +1177,7 @@ test('spaces reload drains a pending branch write before carrying history forwar
     releaseWrite();
     await Promise.all([branching, quiescing]);
 
-    const replacement = new LayerHistoryStore(harness.grid);
+    const replacement = historyService.open(harness.grid);
     assert.equal(replacement.adoptState(harness.manager.layerHistory.captureState()), true);
     assert.equal(replacement.getLayerRefs(LAYER).branches.experiment, commit.hash);
     assert.equal(harness.historyDocument().layers[LAYER].branches.experiment, commit.hash);
@@ -1214,7 +1214,7 @@ test('spaces reload drains an import through its incoming ref', async () => {
     assert.equal(await target.manager.discardIncomingHistory(commit.hash), false);
     releaseIncoming();
     await Promise.all([importing, quiescing]);
-    const replacement = new LayerHistoryStore(target.grid);
+    const replacement = historyService.open(target.grid);
     replacement.adoptState(target.manager.layerHistory.captureState());
     assert.equal(replacement.listIncoming()[0].head, commit.hash);
     assert.ok(replacement.retainedHashes().has(commit.hash));
@@ -1265,7 +1265,7 @@ test('a stored refs document with an unknown version is not adopted', async () =
 });
 
 test('a detached head is represented explicitly rather than inferred', async () => {
-    const store = new LayerHistoryStore({ modules: { get: () => null } });
+    const store = historyService.open({ modules: { get: () => null } });
     const normalized = store._normalizeRefs({
         version: 1,
         layers: {
@@ -3190,4 +3190,98 @@ test('a backup restores as a new layer with its branches, on another computer', 
     assert.equal(receiver.manager.getLayerInfo(layerId).name, 'Workshop');
     assert.deepEqual(receiver.manager.getLayerHistory(layerId).branches, { main: second.hash, idea: first.hash });
     assert.equal(receiver.entities.get('cube-1').position.x, 5);
+});
+
+test('a timeline-only commit cannot be opened by forking through the API', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const current = await harness.manager.commitLayer(LAYER, { message: 'Start' });
+    const future = await encodeHistoryObject({
+        ...await store.readObject(current.hash), needs: ['future-layout']
+    });
+    harness.blobs.set(future.hash, future.text);
+    assert.equal((await store.inspectAccess(future.hash)).level, 'timeline');
+    assert.equal(await harness.manager.forkLayer(LAYER, { commit: future.hash }), null);
+});
+
+test('a world reader cannot apply a commit of an unknown kind', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const current = await harness.manager.commitLayer(LAYER, { message: 'Start' });
+    const future = await encodeHistoryObject({
+        ...await store.readObject(current.hash), kind: 'workspace'
+    });
+    harness.blobs.set(future.hash, future.text);
+    assert.equal((await store.inspectAccess(future.hash)).level, 'timeline');
+});
+
+test('visitor attribution survives a checkpoint followed by a recorded version and backup', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'Start' });
+    harness.addEntity(makeEntity('visitor-cube'));
+    harness.manager._recordEntityAuthor(LAYER, VISITOR_KEY, 'visitor-cube');
+    const checkpoint = await harness.manager._recordHistoryCheckpoint(LAYER, 'Saved');
+    assert.equal(checkpoint.committed, true);
+    const recorded = await harness.manager.commitLayer(LAYER, { message: 'With visitor' });
+    const { bytes } = await store.exportRepository(LAYER);
+    const reader = createHarness().manager.layerHistory;
+    await reader.load();
+    const incoming = await reader.importRepository(bytes);
+    assert.equal(incoming.head, recorded.hash);
+    assert.deepEqual((await reader.readCommit(incoming.head)).authors[VISITOR_KEY], ['visitor-cube']);
+});
+
+test('a read-only index blocks checkout before changing the live world', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await manager.commitLayer(LAYER, { message: 'Start' });
+    cube.position.x = 42;
+    const last = await manager.commitLayer(LAYER, { message: 'Moved' });
+    manager.layerHistory.newerFormat = ['index 2'];
+    const broadcasts = harness.signedBroadcasts.length;
+    const result = await manager.checkoutLayerHistory(LAYER, first.hash);
+    assert.equal(await manager.revertLayerToCommit(LAYER, first.hash, { force: true }), false);
+    assert.equal(result.ok, false);
+    assert.equal(harness.entities.get('cube-1').position.x, 42);
+    assert.equal(manager.getLayerHistory(LAYER).head, last.hash);
+    assert.equal(harness.signedBroadcasts.length, broadcasts);
+});
+
+test('a backup keeps both names and the current branch at a shared tip', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const first = await manager.commitLayer(LAYER, { message: 'Start' });
+    await manager.createLayerBranch(LAYER, 'experiment');
+    const { bytes } = await manager.layerHistory.exportRepository(LAYER);
+    const receiver = createHarness().manager;
+    await receiver.layerHistory.load();
+    const incoming = await receiver.layerHistory.importRepository(bytes);
+    const layerId = await receiver.forkLayer(null, { commit: incoming.head });
+    const restored = receiver.getLayerHistory(layerId);
+    assert.deepEqual(restored.branches, { main: first.hash, experiment: first.hash });
+    assert.equal(restored.branch, 'main');
+});
+
+test('history checkout broadcasts to visitors while a live socket is graded unstable', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await manager.commitLayer(LAYER, { message: 'Start' });
+    cube.position.x = 3;
+    await manager.commitLayer(LAYER, { message: 'Moved' });
+    harness.grid.modules.get('core.network').api.getConnectionStatus = () => 'unstable';
+    assert.equal((await manager.checkoutLayerHistory(LAYER, first.hash)).ok, true);
+    assert.equal(harness.signedBroadcasts.at(-1).type, 'world-snapshot-replaced');
 });

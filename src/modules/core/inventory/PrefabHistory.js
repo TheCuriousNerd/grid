@@ -1,6 +1,6 @@
-import { canonicalize } from '../spaces/LayerHistory.js';
-import { diffPropertyTrees } from '../spaces/LayerHistoryDiff.js';
-import { resolveMerge, threeWayMergeTrees } from '../spaces/LayerHistoryMerge.js';
+import { canonicalize } from '../history/History.js';
+import { diffPropertyTrees } from '../history/HistoryDiff.js';
+import { resolveMerge, threeWayMergeTrees } from '../history/HistoryMerge.js';
 import { snapshotPrefabRevision } from './PrefabLinks.js';
 
 /**
@@ -27,13 +27,12 @@ import { snapshotPrefabRevision } from './PrefabLinks.js';
  */
 
 export const PREFAB_HISTORY_RECORD_TYPE = 'prefab:definition';
-export const PREFAB_HISTORY_FILE_PREFIX = 'prefab_history_';
 
 // Top-level definition fields that are content rather than bookkeeping. The
 // revision counter and timestamps move on every save and would make an
 // untouched Prefab look changed.
 const MERGEABLE_META_FIELDS = Object.freeze([
-    'name', 'rootNodeId', 'externalTargets',
+    'name', 'rootNodeId', 'externalTargets', 'spawnDefaults',
     'internalReferences', 'externalReferences', 'excludedObjects'
 ]);
 

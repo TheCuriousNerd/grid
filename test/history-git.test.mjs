@@ -10,12 +10,12 @@ import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
 
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
 import { normalizeAnyPrefab } from '../src/modules/core/inventory/ObjectTemplateManager.js';
-import { PREFAB_HISTORY_FILE_PREFIX, prefabFromHistoryRecord } from '../src/modules/core/inventory/PrefabHistory.js';
+import { prefabFromHistoryRecord } from '../src/modules/core/inventory/PrefabHistory.js';
 import { describeBackup, saveHistoryBackup } from '../src/modules/core/ui/HistoryBackup.js';
-import { isZipFile } from '../src/modules/core/spaces/HistoryGit.js';
-import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/spaces/LayerHistory.js';
-import { originalEntityId } from '../src/modules/core/spaces/LayerHistoryMerge.js';
-import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
+import { isZipFile } from '../src/modules/core/history/HistoryGit.js';
+import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/history/History.js';
+import { originalEntityId } from '../src/modules/core/history/HistoryMerge.js';
+import { createHistoryService, historyService } from '../src/modules/core/history/HistoryService.js';
 import copiesV1 from './fixtures/history/copies-v1.mjs';
 import prefabV1 from './fixtures/history/prefab-v1.mjs';
 import worldV1 from './fixtures/history/world-v1.mjs';
@@ -35,7 +35,7 @@ async function realCrypto() {
     return { crypto, key: signed.signer };
 }
 
-async function createStore({ documents = new Map(), blobs = new Map(), identity, definitions = [], options } = {}) {
+async function createStore({ documents = new Map(), blobs = new Map(), identity, definitions = [], kind, service = historyService } = {}) {
     const { crypto, key } = identity || await realCrypto();
     const writes = [];
     const storage = {
@@ -62,9 +62,9 @@ async function createStore({ documents = new Map(), blobs = new Map(), identity,
         'core.users': { api: { getCurrentUser: () => ({ publicKey: key }) } },
         'core.components': { api: { listDefinitions: () => definitions } }
     };
-    const store = new LayerHistoryStore({ modules: { get: (id) => modules[id] || null } }, options);
+    const store = service.open({ modules: { get: (id) => modules[id] || null } }, kind);
     await store.load();
-    return { store, documents, blobs, writes, key, identity: { crypto, key } };
+    return { store, documents, blobs, writes, key, modules, identity: { crypto, key } };
 }
 
 let clock = 1766700000123;
@@ -111,7 +111,7 @@ function zipFolder(root, { withGit = true } = {}) {
 
 const git = (cwd, ...args) => execFileSync('git', [
     '-c', 'user.name=Pat Example', '-c', 'user.email=pat@example.invalid', '-c', 'commit.gpgsign=false',
-    '-c', 'protocol.file.allow=always', ...args
+    '-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false', ...args
 ], {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
@@ -619,8 +619,8 @@ test('a forged signature or a changed file is never presented as the original', 
 });
 
 test('Prefab history makes the same round trip and is kept apart from worlds', async () => {
-    const options = { filePrefix: PREFAB_HISTORY_FILE_PREFIX, keyKind: 'id' };
-    const harness = await createStore({ options });
+    const kind = 'prefab';
+    const harness = await createStore({ kind });
     const record = (revision) => ({ id: 'prefab-1', type: 'prefab:definition', data: { name: 'Chair', revision } });
     for (const revision of [1, 2]) {
         await harness.store.commit({
@@ -630,7 +630,7 @@ test('Prefab history makes the same round trip and is kept apart from worlds', a
     }
     const { bytes } = await harness.store.exportRepository('prefab-1', { label: 'Chair' });
     assert.ok(Object.keys(unzipSync(bytes)).includes('Chair/prefab.json'));
-    const fresh = await createStore({ options });
+    const fresh = await createStore({ kind });
     const result = await fresh.store.importRepository(bytes);
     assert.deepEqual([result.head, result.unsigned], [harness.store.getLayerRefs('prefab-1').head, 0]);
     assert.equal((await fresh.store.readCommit(result.head)).kind, 'prefab');
@@ -896,13 +896,13 @@ test('checkpoints sit beside the versions, are thinned, and are kept on request'
 // Files as each released format wrote them. Never regenerate one: if it stops
 // opening, or its Git commit changes, people's existing backups break.
 
-async function openSample(stored, options) {
+async function openSample(stored, kind) {
     const sample = structuredClone(stored);
     const harness = await createStore({
         documents: new Map(Object.entries(sample.documents)),
         identity: { crypto: new CryptoManager(), key: sample.author },
         blobs: new Map(Object.entries(sample.blobs).map(([hash, text]) => [hash, Buffer.from(text, 'base64')])),
-        options
+        kind
     });
     assert.equal(harness.store.unreadable, false);
     assert.deepEqual([...await harness.store._collectReachable()].sort(), [...harness.store.retainedHashes()].sort());
@@ -912,7 +912,7 @@ async function openSample(stored, options) {
         assert.ok(await harness.store.verifyCommitSignature(head, signature, sample.author));
         const { bytes } = await harness.store.exportRepository(id, { label: 'sample' });
         assert.equal(new TextDecoder().decode(unzipSync(bytes)['sample/.git/refs/heads/main']).trim(), gitCommit);
-        const back = await (await createStore({ options })).store.importRepository(bytes);
+        const back = await (await createStore({ kind })).store.importRepository(bytes);
         assert.deepEqual([back.head, back.edited, back.unsigned], [head, 0, 0]);
     }
     return harness.store;
@@ -940,7 +940,7 @@ test('the version 1 sample of copied layers still opens and still names what it 
 });
 
 test('the version 1 Prefab sample still opens as a Prefab', async () => {
-    const store = await openSample(prefabV1, { filePrefix: PREFAB_HISTORY_FILE_PREFIX, keyKind: 'id' });
+    const store = await openSample(prefabV1, 'prefab');
     const [id] = Object.keys(prefabV1.gitCommits);
     const definitions = await Promise.all((await store.listCommits(id)).map(async ({ hash }) => (
         prefabFromHistoryRecord((await store.materialize(hash)).snapshot.entities[0])
@@ -976,4 +976,123 @@ test('a version made in Git belongs to the history it continues', async () => {
     assert.equal(fresh.store.getLayerRefs(3).id, recorded.history);
     await fresh.store.adoptHistory(4, { commit: made.hash });
     assert.notEqual(fresh.store.getLayerRefs(4).id, recorded.history, 'a fork is a history of its own');
+});
+
+test('a third provider can share the store without assuming string keys mean Prefabs', async () => {
+    const provider = { kind: 'workspace', filePrefix: 'workspaces_' };
+    const service = createHistoryService([provider]);
+    assert.throws(() => createHistoryService([provider, { ...provider, kind: 'other' }]), /duplicate/);
+    assert.throws(() => createHistoryService([provider, { ...provider, filePrefix: 'other_' }]), /duplicate/);
+    const options = { service, kind: provider.kind };
+    const harness = await createStore(options);
+    const { store, blobs } = harness;
+    const hash = sha256(PNG);
+    blobs.set(hash, PNG);
+    const file = (path) => ({ id: 'stable-id', type: 'file', data: { path, hash } });
+    const record = async (path) => store.commit({
+        layerId: 'workspace-1', snapshot: { entities: [file(path)] }, authorPublicKey: harness.key
+    });
+    const first = await record('before.png');
+    await store.createBranch('workspace-1', 'before');
+    const second = await record('subfolder/after.png');
+    assert.deepEqual(second.changes.changed, ['stable-id']);
+    assert.equal((await store.readCommit(first.hash)).kind, 'workspace');
+    assert.ok(store.filename().startsWith(provider.filePrefix));
+    assert.ok(store.collectForGC(new Set()).has(hash));
+    const { bytes } = await store.exportRepository('workspace-1');
+    const fresh = await createStore(options);
+    const imported = await fresh.store.importRepository(bytes);
+    assert.deepEqual([imported.head, imported.unsigned, imported.branches.length], [second.hash, 0, 2]);
+    const restored = await fresh.store.materialize(imported.head);
+    assert.deepEqual(restored.snapshot.entities, [file('subfolder/after.png')]);
+    assert.deepEqual(fresh.blobs.get(hash), PNG);
+    const worlds = (await createStore()).store;
+    assert.equal(worlds.adoptState(store.captureState()), false);
+    await assert.rejects(worlds.importRepository(bytes), /does not know/);
+    await store.close();
+    assert.equal(store.collectForGC(new Set()), null);
+    await assert.rejects(record('closed.png'), /reloaded/);
+});
+
+test('signed provenance, dependency pins and coordinated version references round trip', async () => {
+    const harness = await createStore();
+    const pin = 'c'.repeat(64);
+    harness.modules['core.inventory'] = { api: {
+        findPrefabRevisionCommit: async (id, revision) => id === 'lamp' && revision === 7 ? pin : null
+    } };
+    const link = { definitionId: 'lamp', definitionRevision: 7, sourceRevisions: { lamp: 7, bulb: 1 } };
+    const member = { kind: 'prefab', history: 'lamp-history', commit: pin };
+    const changeSet = { id: 'project-1', members: [member] };
+    const source = { type: 'agent', prompt: 'private' };
+    const { hash } = await commit(harness, 'Project', [cube('table', { prefabInstance: link })], { changeSet, source });
+    const { bytes, summary } = await harness.store.exportRepository(0, { currentOnly: true });
+    assert.equal(summary.externalDependencies, 2);
+    assert.equal(summary.allAssetBytesIncluded, true);
+    assert.match(describeBackup(summary, bytes.length).map(({ text }) => text).join(), /Linked histories/);
+    const fresh = await createStore();
+    const imported = await fresh.store.importRepository(bytes);
+    assert.equal(imported.unsigned, 0);
+    assert.equal(imported.head, hash);
+    const version = await fresh.store.readCommit(hash);
+    assert.deepEqual(version.source, { type: 'agent' });
+    assert.equal(version.authorPublicKey, harness.key);
+    assert.deepEqual(version.changeSet, changeSet);
+    assert.deepEqual(version.dependencies, [
+        { kind: 'prefab', id: 'bulb', revision: 1 },
+        { kind: 'prefab', id: 'lamp', revision: 7, commit: pin }
+    ]);
+    assert.equal(fresh.store.retainedHashes().has(pin), false);
+    await assert.rejects(commit(harness, 'Bad link', [], {
+        changeSet: { id: 'project-2', members: [{ ...member, commit: 'missing' }] }
+    }), /change set member/);
+    assert.equal(harness.store.getLayerRefs(0).head, hash);
+});
+
+test('preservation distinguishes a reference, a managed copy, and bytes verified for export', async () => {
+    const harness = await createStore();
+    const hash = sha256(PNG);
+    const { hash: version } = await commit(harness, 'Picture', [cube('frame', { hash })]);
+    const inspect = async () => (await harness.store.inspectPreservation(version)).assets[0].state;
+    assert.equal(await inspect(), 'unknown');
+    for (const [storageKind, state] of [['reference', 'referenced'], ['copy', 'preserved'], ['missing', 'missing']]) {
+        harness.modules['core.storage'].api.getBlobStatus = async (key, options) => {
+            assert.equal(key, hash);
+            assert.equal(options.verifyReference, false);
+            return { storageKind, available: storageKind !== 'missing' };
+        };
+        assert.equal(await inspect(), state);
+    }
+    harness.blobs.set(hash, Buffer.from('replacement'));
+    const bad = await harness.store.exportRepository(0);
+    assert.deepEqual(bad.summary.missingAssets, [hash]);
+    assert.equal(bad.summary.allAssetBytesIncluded, false);
+    harness.blobs.set(hash, PNG);
+    assert.equal((await harness.store.exportRepository(0)).summary.allAssetBytesIncluded, true);
+});
+
+test('migrating a working copy cannot change stored payloads or Git identities', async () => {
+    const harness = await createStore();
+    const { hash } = await commit(harness, 'Legacy', [cube('box', {
+        components: [{ type: 'timer', version: 1, properties: { seconds: 5 } }]
+    })]);
+    const before = await backUp(harness);
+    const { snapshot, commit: original } = await harness.store.materialize(hash);
+    const timer = snapshot.entities[0].data.components[0];
+    timer.version = 2;
+    timer.properties = { milliseconds: 5000 };
+    snapshot.components.length = 0;
+    original.parents.push('e'.repeat(64));
+    const again = await harness.store.materialize(hash);
+    assert.equal(again.snapshot.entities[0].data.components[0].properties.seconds, 5);
+    assert.equal(again.snapshot.components.length, 1);
+    assert.deepEqual(again.commit.parents, []);
+    assert.equal((await backUp(harness)).tip, before.tip);
+});
+
+test('cleanup waits for the index to become durable', async () => {
+    const { store } = await createStore();
+    const pending = store.commit({ layerId: 0, snapshot: { entities: [cube('a')] } });
+    assert.equal(store.collectForGC(new Set()), null);
+    const { hash } = await pending;
+    assert.ok(store.collectForGC(new Set()).has(hash));
 });

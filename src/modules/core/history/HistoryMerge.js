@@ -1,4 +1,4 @@
-import { canonicalize } from './LayerHistory.js';
+import { canonicalize } from './History.js';
 
 /**
  * Three-way merge over layer trees.
@@ -22,7 +22,7 @@ import { canonicalize } from './LayerHistory.js';
  * They get the same three-way treatment, as their own conflicts.
  *
  * Everything here is pure. Reading blobs, translating ID spaces, and writing
- * the merge commit belong to LayerHistoryStore.
+ * the merge commit belong to HistoryStore.
  */
 
 export const OURS = 'ours';

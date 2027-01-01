@@ -868,7 +868,7 @@ export class ObjectTemplateManager {
         if (next) template.spawnDefaults = next;
         else delete template.spawnDefaults;
         template.updatedAt = Date.now();
-        await this._changed();
+        await this._changed(template, 'Changed spawn defaults');
         return true;
     }
 

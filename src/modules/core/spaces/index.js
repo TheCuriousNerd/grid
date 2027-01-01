@@ -5,7 +5,7 @@ import { VoidSpace } from './default/void.js';
 import { PlazaSpace } from './default/plaza.js';
 import { PartyManager } from './PartyManager.js';
 import { collectUserRecords, resolveUserTarget } from '../console/CommandUtils.js';
-import { describeConflict } from './LayerHistoryMerge.js';
+import { describeConflict } from '../history/HistoryMerge.js';
 
 // One usage string: the default-case error and the registered help must not
 // drift apart as subcommands are added.
@@ -585,11 +585,7 @@ export default {
         // treating unread history as absent would delete it, and so would
         // guessing at an index written by a newer build.
         grid.hooks?.register?.('files:gc-keep', (keep) => {
-            const history = this.manager?.layerHistory;
-            if (!history || !history.loaded || history.unreadable || history.newerFormat.length) {
-                return null;
-            }
-            for (const hash of history.retainedHashes()) keep.add(hash);
+            return this.manager?.layerHistory?.collectForGC(keep) ?? null;
         });
 
         // Bind API
@@ -652,6 +648,7 @@ export default {
         this.api.listLayerCommits = this.api.listLayerCommits.bind(this);
         this.api.findLayerCommits = this.api.findLayerCommits.bind(this);
         this.api.readLayerCommit = this.api.readLayerCommit.bind(this);
+        this.api.inspectLayerPreservation = this.api.inspectLayerPreservation.bind(this);
         this.api.inspectLayerCommitAccess = this.api.inspectLayerCommitAccess.bind(this);
         this.api.listLayerCheckpoints = this.api.listLayerCheckpoints.bind(this);
         this.api.keepLayerCheckpoint = this.api.keepLayerCheckpoint.bind(this);
@@ -989,6 +986,10 @@ export default {
 
         // How much of a version this build can use: { level, missing, objects },
         // where level is full, view, timeline, or missing.
+        async inspectLayerPreservation(hash) {
+            return await this.manager.layerHistory.inspectPreservation(hash);
+        },
+
         async inspectLayerCommitAccess(commitHash) {
             return await this.manager.inspectLayerCommitAccess(commitHash);
         },

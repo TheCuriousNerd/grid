@@ -1,4 +1,4 @@
-import { isHistoryHash, missingHistoryFeatures } from './LayerHistory.js';
+import { isHistoryHash, missingHistoryFeatures } from './History.js';
 
 export const HISTORY_INDEX_FORMAT = 'grid-history-index';
 export const HISTORY_INDEX_VERSION = 1;
@@ -38,7 +38,7 @@ export function unknownFields(value, known) {
  * segments it no longer names. A crash in between leaves something listed that
  * need not be, never the reverse. Slots are reused rather than deleted.
  */
-export class LayerHistoryIndex {
+export class HistoryIndex {
     constructor(storage, filename) {
         this._storage = storage;
         this._filename = filename;

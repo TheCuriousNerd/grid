@@ -729,7 +729,9 @@ export class ObjectTemplatePane {
                     if (!await history.revert(stored.id, result.head)) throw new Error('Could not replace that Prefab');
                 } else {
                     const added = await history.adoptImported(result.head);
-                    if (!added.ok) throw new Error('This Prefab could not be added here');
+                    if (!added.ok) throw new Error(added.reason === 'invalid-dependencies'
+                        ? `${added.message}. Check the base and nested Prefabs before importing again.`
+                        : 'This Prefab could not be added here');
                 }
                 ui()?.showNotification?.(`${existing ? 'Replaced' : 'Added'} ${stored.name}`, 3500);
             }

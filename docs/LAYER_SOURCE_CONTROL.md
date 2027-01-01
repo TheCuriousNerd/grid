@@ -40,7 +40,7 @@ browse it.
 
 ### Object model
 
-Three object kinds, all canonical JSON (`spaces/LayerHistory.js`), each stored
+Three object kinds, all canonical JSON (`history/History.js`), each stored
 in `blobs/<sha256-of-its-own-canonical-bytes>`:
 
 ```
@@ -119,6 +119,80 @@ the version did not contain the object, and throws otherwise. An index written b
 a newer build makes the whole store view-only here: nothing is written over it,
 and blob GC is vetoed.
 
+### Provider and compatibility rules
+
+The internal history service registers the world and Prefab providers by
+explicit `kind`. Each has a separate index prefix, key validator, component
+reader and dependency reader. Each module owns its live store, drains its
+write queue on reload, and contributes its retention set to file cleanup.
+An in-flight write, unreadable index or newer index vetoes cleanup. The core
+image boot list and public module permissions stay unchanged.
+
+Providers map authored state to stable object IDs and JSON data. The store
+handles canonical bytes, signatures, trees, branches, diffs, retention and
+Git. The owner still controls how a merge is interpreted, which actions are
+permitted and how a result enters the live world. A test-only workspace
+provider exercises file rename, asset retention and signed Git round trips
+without adding workspace UI or a public registration API.
+
+The application release, history layout, provider schema and live revision
+are independent. Keep the stored commit and tree immutable. Materialization
+returns a detached working copy so migrations can run on that copy. Record
+the result as a new version if the user accepts it. Never migrate a signed
+object in place. Put compatible additions in the provider's authored `data`.
+An incompatible layout must declare `needs` on its containing history object.
+A reader that does not recognize the kind can show timeline metadata only.
+A Git import must match the destination provider and the declared commit kind.
+
+### Dependencies, groups and attribution
+
+A recorded layer collects its linked Prefabs, including source revisions.
+A Prefab records its base and nested mounts. Each optional `dependencies`
+entry identifies `kind` and `id`, plus the recorded `revision` when known.
+A matching local history lookup also records the immutable `commit` hash.
+A revision can be reused after undo. Only the hash selects an exact version.
+An absent hash leaves a hint. A link does not keep the target alive, grant
+access, bundle its history, install code or change live reconciliation rules.
+
+Callers can supply optional context when recording a layer.
+
+```js
+await spaces.api.commitLayer(layerId, {
+    message: 'Adjust the lamp and its placement',
+    source: { type: 'agent' },
+    changeSet: {
+        id: changeId,
+        members: [{ kind: 'prefab', history: prefabHistoryId, commit: prefabCommit }]
+    }
+});
+```
+
+A change set labels related work across histories. Record members first,
+then link to them from a coordinating version. This avoids cyclic hashes.
+The store validates the shape of up to 256 links. It does not promise atomic
+multi-history writes, fetch members or restore them as a group. Use opaque
+IDs safe to disclose. The source marker records assistance even if the
+caller supplies extra source fields. It excludes prompts, logs and credentials.
+The signing profile remains responsible. A checkpoint retains attribution
+for the next recorded version, because checkpoints are omitted from backups.
+
+### What a backup preserves
+
+`spaces.api.inspectLayerPreservation(hash)` and
+`inventory.api.inspectPrefabPreservation(hash)` return asset states and
+dependency references. Passive inspection reports `preserved` for a managed
+copy, `referenced` for an external file, `missing` for unavailable content,
+and `unknown` when status cannot be obtained. It does not read external
+files. If a reference changes, retaining its hash cannot recover the old bytes.
+
+Export verifies the bytes against their hashes. The summary reports
+`allAssetBytesIncluded` separately from external dependencies, checkpoints
+and omitted ancestors. Even with all file contents present, linked histories
+and installed modules remain separate. Save each required Prefab separately
+and import bases and nested definitions first. An unresolved variant or a
+failed library write leaves the library unchanged. No executable dependency
+is installed by a restore. Existing module review rules still apply.
+
 ### Room for files of any type
 
 Editing a file, by hand or by an agent, is meant to fit in this format. A history
@@ -127,7 +201,7 @@ needing a new format:
 
 - **Content is opaque.** A version refers to a file by the SHA-256 of its bytes and
   never looks inside, so every type works the same. An edited file on a layer is
-  the same object with another `hash`, and both contents stay in history.
+  the same object with another `hash`, and history keeps both hashes. Recovery also requires the bytes.
 - **How bytes are stored is not part of the format.** Storing large files in
   shared pieces can happen inside `core.storage` under the same hash.
 - **Files on their own are another `kind`,** with their own index document and Git
@@ -135,10 +209,9 @@ needing a new format:
   here. In a tree, a file is an ordinary object: an id that stays the same when it
   is renamed, and `data` with its path and `hash`. Older builds refuse to import a
   kind they do not know, and cleanup keeps what its index lists.
-- **What made a version goes in `source`,** as `{ type, ... }`. `git` is the only
-  type today; an `agent` type needs nothing from older builds, which keep it and
-  show the signing person. The signature is always that person's: an agent
-  has no authority of its own.
+- **Provenance** uses `source`. An unsigned Git edit has type `git`. An
+  agent-assisted version has type `agent` and keeps the signing person's key.
+  Neither grants additional authority.
 - **Showing and merging a type is code, not format.** A better comparison for a
   type can be added at any time and works on versions already recorded.
 
@@ -148,7 +221,7 @@ A tree with more than 32 objects names `groups` instead of `entities`: a list of
 hashes of `{ version, entities }` objects. Cuts fall after ids whose hash ends in
 zeros, so they depend only on which ids are present. Equal worlds still hash
 equally, and one edit rewrites one group. Read trees through
-`LayerHistoryStore.readTree()`, which puts them back together and returns null if
+`HistoryStore.readTree()`, which puts them back together and returns null if
 any part is missing.
 
 ### Index
@@ -336,7 +409,7 @@ exactly as restoring a world save is — the active layer's owner, holding
 
 ### Diff and selective apply (Phase 2)
 
-`spaces/LayerHistoryDiff.js` turns a hash difference into words a reviewer can
+`history/HistoryDiff.js` turns a hash difference into words a reviewer can
 act on. It is pure and unit tested; loading the blobs behind a changed hash is
 the store's job and rendering is the window's.
 
@@ -552,8 +625,7 @@ the registered window builder.
 
 A Prefab commit *is* a layer commit. The same object store, refs, retention,
 per-commit author signatures, backups, and merge machinery, keyed by
-definition id instead of layer id (`LayerHistoryStore`'s only difference is
-`keyKind`), with a tree that holds exactly one record:
+definition id instead of layer id. The Prefab provider uses one record per tree.
 
 ```
 record = { id: <definitionId>, type: 'prefab:definition', data: <snapshot> }
@@ -623,14 +695,16 @@ rest of the operations are on `core.inventory.api`.
 
 | File | Role |
 |---|---|
-| `src/modules/core/spaces/LayerHistory.js` | Canonical form, hashing, object shapes, tree comparison |
-| `src/modules/core/spaces/LayerHistoryDiff.js` | Semantic object/component/property diffs (pure) |
-| `src/modules/core/spaces/LayerHistoryMerge.js` | Three-way merge and conflict resolution (pure) |
-| `src/modules/core/spaces/LayerHistoryIndex.js` | The index and its segments on disk |
-| `src/modules/core/spaces/HistoryGit.js` | Grid history to a Git repository and back |
-| `src/modules/core/spaces/HistoryBackups.js` | Which attached files earlier backups held |
-| `src/modules/core/spaces/GitFormat.js` | Git objects, packs, and zips |
-| `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, commit writer, diffs, materialize, retention |
+| `src/modules/core/history/HistoryService.js` | Internal provider definitions and store creation |
+| `src/modules/core/history/HistoryMetadata.js` | Dependencies, change sets and agent attribution |
+| `src/modules/core/history/History.js` | Canonical form, hashing, object shapes, tree comparison |
+| `src/modules/core/history/HistoryDiff.js` | Semantic object/component/property diffs (pure) |
+| `src/modules/core/history/HistoryMerge.js` | Three-way merge and conflict resolution (pure) |
+| `src/modules/core/history/HistoryIndex.js` | The index and its segments on disk |
+| `src/modules/core/history/HistoryGit.js` | Grid history to a Git repository and back |
+| `src/modules/core/history/HistoryBackups.js` | Which attached files earlier backups held |
+| `src/modules/core/history/GitFormat.js` | Git objects, packs, and zips |
+| `src/modules/core/history/HistoryStore.js` | Blob-backed object store, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
 | `src/modules/core/spaces/index.js` | `core.spaces` API, `layer` console subcommands, `files:gc-keep` contributor |
 | `src/modules/core/ui/LayerHistoryWindow.js` | The managed `layer-history` window |

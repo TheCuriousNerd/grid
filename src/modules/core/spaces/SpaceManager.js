@@ -13,8 +13,8 @@ import {
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
-import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from './LayerHistory.js';
-import { describeSerializedEntity } from './LayerHistoryDiff.js';
+import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from '../history/History.js';
+import { describeSerializedEntity } from '../history/HistoryDiff.js';
 import {
     copiedEntityId,
     matchCopiedEntities,
@@ -22,9 +22,10 @@ import {
     resolveMerge,
     sharesEntities,
     threeWayMergeTrees
-} from './LayerHistoryMerge.js';
-import { isZipFile } from './HistoryGit.js';
-import { LayerHistoryStore } from './LayerHistoryStore.js';
+} from '../history/HistoryMerge.js';
+import { isZipFile } from '../history/HistoryGit.js';
+import { HistoryStore } from '../history/HistoryStore.js';
+import { historyService } from '../history/HistoryService.js';
 import {
     WORLD_SAVE_FILE_EXTENSION,
     WORLD_SAVE_FILE_FORMAT,
@@ -191,7 +192,7 @@ export class SpaceManager {
         // blob store, plus the attribution the owner node observes as it
         // applies edits. Layer -> (entityId -> author public key), last writer
         // wins, drained into the next commit once its refs are durable.
-        this.layerHistory = new LayerHistoryStore(grid);
+        this.layerHistory = historyService.open(grid, 'world');
         this._pendingAuthors = new Map();
 
         this._worldSaveMutations = Promise.resolve();
@@ -2177,6 +2178,9 @@ export class SpaceManager {
                 emitReplaced: false
             });
             if (!replaced) return false;
+            // Deferred edits below belong to the replacement. Do not carry
+            // credit for discarded work across a checkout or a world load.
+            if (reason !== 'layer-history-merge') this._pendingAuthors.delete(layerId);
 
             const ownerPublicKey = this.layerInfo.get(layerId)?.owner || null;
             if (ownerPublicKey) {
@@ -2184,7 +2188,7 @@ export class SpaceManager {
                     await this._queueAuthoritativeBroadcast(async () => {
                         const revision = this._nextWorldRevision(ownerPublicKey, layerId);
                         const network = this.grid.modules.get('core.network');
-                        if (network?.api?.getConnectionStatus?.() !== 'connected'
+                        if (!LIVE_NETWORK_STATUSES.has(network?.api?.getConnectionStatus?.())
                             || !network?.api?.broadcastSigned) {
                             return;
                         }
@@ -2216,6 +2220,7 @@ export class SpaceManager {
     // included. Left behind, they would read as unrecorded work at once, and the
     // next commit would undo them. The world and its name are saved together.
     async _applyHistoryVersion(snapshot, layerInfo, layerId, reason) {
+        if (!this.layerHistory.writable) return false;
         const info = this.layerInfo.get(layerId);
         const before = { name: info?.name, spaceId: info?.spaceId, loaded: this.layers.get(layerId) };
         if (info && layerInfo) {
@@ -2252,6 +2257,7 @@ export class SpaceManager {
     // restoring a world save: the active layer's owner, holding space:restore.
     canRevertLayerToCommit(layerId = this.activeLayer) {
         return layerId === this.activeLayer
+            && this.layerHistory.writable
             && this.canCommitLayerHistory(layerId)
             && this.canRestoreWorldSave();
     }
@@ -2271,10 +2277,8 @@ export class SpaceManager {
             // Fork lineage, so a reader can see where this layer came from and
             // a merge can find the version the two sides share.
             upstream: refs?.upstream || null,
-            canCommit: this.canCommitLayerHistory(layerId)
-                && !this.layerHistory.newerFormat.length,
+            canCommit: this.canCommitLayerHistory(layerId) && this.layerHistory.writable,
             canRevert: this.canRevertLayerToCommit(layerId)
-                && !this.layerHistory.newerFormat.length
         };
     }
 
@@ -2369,7 +2373,7 @@ export class SpaceManager {
     // that call already runs inside the restore queue, so waiting on the queue
     // would be waiting on itself.
     async _commitLayerNow(layerId, {
-        message = '', checkpoint = false, awaitRestore = true, forkedFrom = null
+        message = '', checkpoint = false, awaitRestore = true, forkedFrom = null, source, changeSet
     } = {}) {
         if (!this._acceptingWorldSaveOperations) return null;
         if (!this.canCommitLayerHistory(layerId)) {
@@ -2413,14 +2417,16 @@ export class SpaceManager {
             worldRevision,
             authors,
             forkedFrom,
+            source,
+            changeSet,
             checkpoint
         });
 
         if (!result?.committed) return result || null;
 
-        // Refs are durable now, so the attribution this commit recorded can be
-        // dropped. Anything authored during the write above stays pending.
-        this._clearIncludedAuthors(layerId, included);
+        // Only a durable branch version consumes credit. Automatic checkpoints
+        // are omitted from backups, and edits made during the write stay pending.
+        if (!checkpoint) this._clearIncludedAuthors(layerId, included);
         this.grid.modules.emit('layer-history:committed', {
             layerId,
             commit: result.hash,
@@ -2602,6 +2608,7 @@ export class SpaceManager {
     }
 
     async _checkoutLayerHistoryNow(layerId, target, { force = false } = {}) {
+        if (!this.layerHistory.writable) return { ok: false, reason: 'read-only' };
         if (!this.canRevertLayerToCommit(layerId)) {
             console.warn('[Spaces] Only the active layer owner can check out its history');
             return { ok: false, reason: 'not-permitted' };
@@ -2711,6 +2718,7 @@ export class SpaceManager {
     }
 
     async _forkLayerNow(sourceLayerId, { commit = null, name = '' } = {}) {
+        if (!this.layerHistory.writable) return null;
         const source = await this._resolveForkSource(sourceLayerId, commit);
         if (!source) {
             console.warn(`[Spaces] Layer ${sourceLayerId} cannot be forked`);
@@ -2808,7 +2816,7 @@ export class SpaceManager {
             const materialized = await this.layerHistory.materialize(commit);
             if (!materialized) return null;
             const together = incoming.filter(({ importId, branch }) => (
-                branch && importId === imported.importId && LayerHistoryStore.isValidBranchName(branch)
+                branch && importId === imported.importId && HistoryStore.isValidBranchName(branch)
             ));
             return {
                 imported: true,
@@ -2915,6 +2923,13 @@ export class SpaceManager {
         const fork = baseHash ? null : await this._forkPoint(layerId, refs, theirCommitHash, theirs);
         baseHash ||= fork?.base || null;
 
+        // Both sides and the base participate in destructive decisions.
+        for (const hash of [refs.head, theirCommitHash, baseHash]) {
+            if (!hash) continue;
+            const { level } = await this.layerHistory.inspectAccess(hash);
+            if (level === 'missing') return { ok: false, reason: hash === baseHash ? 'unreadable-base' : 'unreadable-tree' };
+            if (level !== 'full') return { ok: false, reason: 'newer-version' };
+        }
         const ourCommit = await this.layerHistory.readCommit(refs.head);
         const ourTree = ourCommit ? await this.layerHistory.readTree(ourCommit.tree) : null;
         const baseCommit = baseHash ? await this.layerHistory.readCommit(baseHash) : null;

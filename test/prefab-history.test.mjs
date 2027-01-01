@@ -983,3 +983,67 @@ test('a deleted Prefab comes back from Trash with its versions', async () => {
     cleanUp();
     assert.equal(harness.blobs.size, 0, 'emptying Trash frees everything');
 });
+
+test('a variant requires its base before adoption and then survives a reload', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    const base = await promoteToGraph(manager, created.id, 'Lamp');
+    const variant = await manager.createVariant(base.id, 'Tall lamp');
+    const { bytes } = await history.exportRepository(variant.id);
+    const receiver = await createManager();
+    const incoming = await receiver.history.importFile(new Blob([bytes]));
+    const result = await receiver.history.adoptImported(incoming.head);
+    assert.equal(result.reason, 'invalid-dependencies');
+    assert.match(result.message, /base.*unavailable/);
+    assert.ok(!receiver.manager.get(variant.id));
+    assert.equal(receiver.history.getRefs(variant.id), null);
+    const parent = await history.exportRepository(base.id);
+    const imported = await receiver.history.importFile(new Blob([parent.bytes]));
+    assert.ok((await receiver.history.adoptImported(imported.head)).ok);
+    assert.ok((await receiver.history.adoptImported(incoming.head)).ok);
+    const reopened = await createManager(receiver.harness);
+    const restored = reopened.manager.get(variant.id);
+    assert.ok(restored, 'adoption returned success but the Prefab was never persisted');
+    assert.ok(reopened.manager._expandDefinition(restored).nodes.length);
+});
+
+test('a spawn defaults edit survives an immediate Prefab backup', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    const base = await promoteToGraph(manager, created.id, 'Lamp');
+    const defaults = { transform: { scale: { y: 2 } } };
+    await manager.setSpawnDefaults(base.id, defaults);
+    assert.deepEqual(manager.get(base.id).spawnDefaults, defaults);
+    const { bytes } = await history.exportRepository(base.id);
+    const receiver = await createManager();
+    const incoming = await receiver.history.importFile(new Blob([bytes]));
+    const result = await receiver.history.adoptImported(incoming.head);
+    assert.equal(result.ok, true);
+    assert.deepEqual(receiver.manager.get(result.definitionId).spawnDefaults, defaults);
+});
+
+test('a rejected library write rolls back imported and replaced Prefabs', async () => {
+    const publisher = await createManager();
+    const created = await publisher.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(publisher.manager, created.id, 'Original');
+    const { bytes } = await publisher.history.exportRepository(created.id);
+    const { history, manager, harness } = await createManager();
+    const incoming = await history.importFile(new Blob([bytes]));
+    const storage = harness.grid.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    const reject = (name, value) => name.startsWith('object_templates_') ? false : save(name, value);
+    storage.saveFile = reject;
+    await assert.rejects(history.adoptImported(incoming.head), /rejected/);
+    assert.ok(!manager.get(created.id));
+    assert.equal(history.getRefs(created.id), null);
+    storage.saveFile = save;
+    assert.ok((await history.adoptImported(incoming.head)).ok);
+    await manager.rename(created.id, 'Changed');
+    const before = history.getRefs(created.id);
+    storage.saveFile = reject;
+    await assert.rejects(history.revert(created.id, incoming.head), /rejected/);
+    assert.equal(manager.get(created.id).name, 'Changed');
+    assert.deepEqual(history.getRefs(created.id), before);
+    const reloaded = await createManager(harness);
+    assert.equal(reloaded.manager.get(created.id).name, 'Changed');
+});

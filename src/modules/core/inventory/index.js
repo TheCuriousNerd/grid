@@ -40,9 +40,7 @@ export default {
             this.templateManager.collectHashes(keep);
             // Prefab history reaches definition snapshots and their assets that
             // the live library no longer names. Unread refs veto, like layers.
-            if (!this.prefabHistory?.loaded || this.prefabHistory.unreadable
-                || this.prefabHistory.store.newerFormat.length) return null;
-            this.prefabHistory.collectHashes(keep);
+            return this.prefabHistory?.store.collectForGC(keep) ?? null;
         });
 
         // Live-react to the Cyberdeck → Settings → General → Inventory toggle
@@ -87,6 +85,8 @@ export default {
             'removePrefab',
             'canCreatePrefab',
             'getPrefabHistory',
+            'findPrefabRevisionCommit',
+            'inspectPrefabPreservation',
             'listPrefabCommits',
             'diffPrefabCommit',
             'diffPrefabRevisions',
@@ -321,6 +321,15 @@ export default {
         // publishable with per-commit author signatures.
         getPrefabHistory(prefabId) {
             return this.prefabHistory?.getRefs(prefabId) || null;
+        },
+
+        async findPrefabRevisionCommit(id, revision) {
+            const version = await this.prefabHistory?.store.findRevision(id, revision);
+            return version?.hash ?? null;
+        },
+
+        async inspectPrefabPreservation(hash) {
+            return await this.prefabHistory?.store.inspectPreservation(hash) ?? null;
         },
 
         async listPrefabCommits(prefabId, options = {}) {

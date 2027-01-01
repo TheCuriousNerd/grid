@@ -343,6 +343,7 @@ export class GitReader {
         }
         const head = this._text('HEAD').trim();
         return {
+            branch: head.match(/^ref: refs\/heads\/(.+)$/)?.[1] ?? null,
             head: isGitId(head) ? head : refs[head.replace(/^ref: /, '')] || null,
             branches,
             shallow: new Set(this._text('shallow').split('\n').map((id) => id.trim()).filter(isGitId))

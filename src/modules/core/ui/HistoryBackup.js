@@ -34,6 +34,8 @@ export function describeBackup(summary, size) {
     const visible = [currentOnly
         ? 'everything in this version, including names, text and links inside objects'
         : 'every recorded version, including names, text and links inside objects'];
+    if (summary.assisted) visible.push('which versions were marked as agent-assisted');
+    if (summary.externalDependencies || summary.coordinated) visible.push('identifiers of linked versions');
     if (summary.deletedObjects) visible.push(plural(summary.deletedObjects, 'object') + ' you have since deleted');
     if (currentOnly && summary.message) visible.push(`its message: “${shorten(summary.message)}”`);
     else if (summary.messages) visible.push(plural(summary.messages, 'version message'));
@@ -68,6 +70,22 @@ export function describeBackup(summary, size) {
                 + 'no longer on this computer. To continue it, cancel, import the earlier backup to get '
                 + `${summary.lostAssets.length === 1 ? 'the file' : 'the files'} back, and try again. `
                 + 'Otherwise upload this one to a new, empty repository.'
+        });
+    }
+
+    if (summary.allAssetBytesIncluded === false || summary.assets || summary.externalDependencies || summary.coordinated) {
+        const external = summary.externalDependencies || summary.coordinated;
+        const complete = summary.allAssetBytesIncluded !== false && !external;
+        blocks.push({
+            type: 'paragraph',
+            label: complete ? 'Attached files included' : 'Other files or versions needed',
+            text: [
+                summary.allAssetBytesIncluded === false
+                    ? 'Some file contents are missing. Keep the originals separately.'
+                    : summary.assets ? 'This ZIP includes all attached files for the versions shown.' : '',
+                external ? 'Linked histories are separate. Back up related versions and any base or nested Prefabs too.' : '',
+                'Installed modules are not bundled.'
+            ].filter(Boolean).join(' ')
         });
     }
 
@@ -106,7 +124,7 @@ export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparin
         choicesLabel: 'Include',
         pickOne: true,
         choices: [
-            { id: 'all', checked: true, label: 'All versions: a full backup you can keep adding to' },
+            { id: 'all', checked: true, label: 'All recorded versions and branches' },
             { id: 'current', checked: false, label: 'Current version only: a copy to share, without the past' }
         ],
         confirmLabel: 'Continue',

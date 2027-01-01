@@ -1,9 +1,8 @@
-import { isZipFile } from '../spaces/HistoryGit.js';
-import { LayerHistoryStore } from '../spaces/LayerHistoryStore.js';
+import { isZipFile } from '../history/HistoryGit.js';
+import { historyService } from '../history/HistoryService.js';
 import { normalizeAnyPrefab, trackOperations } from './ObjectTemplateManager.js';
 import { applyPrefabNodePatches, applyPrefabVariant, recordPrefabRevision } from './PrefabLinks.js';
 import {
-    PREFAB_HISTORY_FILE_PREFIX,
     diffPrefabDefinitions,
     mergeVariantOverrides,
     prefabFromHistoryRecord,
@@ -27,10 +26,7 @@ export class PrefabHistoryManager {
     constructor(grid, templateManager) {
         this.grid = grid;
         this.templates = templateManager;
-        this.store = new LayerHistoryStore(grid, {
-            filePrefix: PREFAB_HISTORY_FILE_PREFIX,
-            keyKind: 'id'
-        });
+        this.store = historyService.open(grid, 'prefab');
         trackOperations(templateManager, this, [
             'revert', 'mergeFromBase', 'importFile', 'adoptImported', 'discardIncoming'
         ]);
@@ -133,7 +129,9 @@ export class PrefabHistoryManager {
     /** The definition snapshot a commit recorded. */
     async definitionAt(commitHash) {
         const materialized = await this.store.materialize(commitHash);
-        const record = materialized?.snapshot?.entities?.[0];
+        if (materialized?.snapshot?.entities?.length !== 1) return null;
+        const [record] = materialized.snapshot.entities;
+        if (record.id !== record.data?.id) return null;
         return prefabFromHistoryRecord(record);
     }
 
@@ -246,6 +244,9 @@ export class PrefabHistoryManager {
     async revert(definitionId, commitHash) {
         const definition = this.templates?.get?.(definitionId);
         if (!definition) throw new Error('That Prefab is no longer available');
+        if (!this.store.writable || (await this.store.inspectAccess(commitHash)).level !== 'full') {
+            throw new Error('This version cannot replace a Prefab here');
+        }
         const restored = await this.definitionAt(commitHash);
         if (!restored) throw new Error('That revision is missing or unreadable');
         return await this._replaceDefinition(
@@ -395,8 +396,23 @@ export class PrefabHistoryManager {
         const normalized = normalizeAnyPrefab(definition);
         if (!normalized) return { ok: false, reason: 'invalid-definition' };
 
-        this.templates.templates.push(normalized);
-        await this.templates._changed();
+        if (!this.store.writable) return { ok: false, reason: 'read-only' };
+        if (normalized.version === 2) {
+            try {
+                this.templates._expandDefinition(normalized);
+            } catch (error) {
+                return { ok: false, reason: 'invalid-dependencies', message: error.message };
+            }
+        }
+        const library = this.templates.templates;
+        library.push(normalized);
+        const rollback = () => {
+            const index = library.indexOf(normalized);
+            if (index >= 0) library.splice(index, 1);
+        };
+        // A warning-only save can leave a durable history pointing to a
+        // Prefab that disappears on reload. Publish only after the write.
+        await this.templates._save({ throwOnFailure: true, onFailure: rollback });
         const upstream = {
             ownerPublicKey: commit?.authorPublicKey || null,
             commit: commitHash
@@ -416,7 +432,7 @@ export class PrefabHistoryManager {
             });
         }
 
-        this.grid.modules.emit('prefabs:changed', {});
+        this.templates._notifyChanged();
         return { ok: true, definitionId: normalized.id, editable };
     }
 
@@ -426,6 +442,7 @@ export class PrefabHistoryManager {
     // Prefab is rejected here rather than stored. Both the version-1 legacy
     // shape and the version-2 graph are accepted, because a library holds both.
     async _replaceDefinition(definition, next, message) {
+        if (!this.store.writable) throw new Error('This Prefab history is read-only');
         const index = this.templates.templates.indexOf(definition);
         if (index < 0) return false;
         // The version-1 shape names no author, so it is always this profile's.
@@ -461,7 +478,14 @@ export class PrefabHistoryManager {
             throw error;
         }
 
-        await this.templates._changed();
+        await this.templates._save({
+            throwOnFailure: true,
+            onFailure: () => {
+                const at = this.templates.templates.indexOf(replacement);
+                if (at >= 0) this.templates.templates[at] = definition;
+            }
+        });
+        this.templates._notifyChanged();
         await this.record(replacement, message);
         await this.templates.reconcileDefinitionInstances(replacement.id);
         return true;

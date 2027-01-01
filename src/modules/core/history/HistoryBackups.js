@@ -1,4 +1,4 @@
-import { isHistoryHash } from './LayerHistory.js';
+import { isHistoryHash } from './History.js';
 
 /**
  * Which attached files earlier Git backups held.

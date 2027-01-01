@@ -1003,11 +1003,12 @@ entity/tree/commit objects in the existing blob store, with a per-identity index
 in `layer_versions_<key16>.json`. See
 [`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md). Prefab
 definitions keep the same kind of history on the same store, keyed by definition
-id — `LayerHistoryStore`'s `keyKind` is the only difference — while the
-twenty-snapshot ring keeps being written as the rollback-compatible projection.
+id. The internal `history/HistoryService.js` registers providers by explicit kind
+and unique index prefix. Each owner opens its own store and drains it on reload.
+The Prefab twenty-snapshot ring remains the rollback-compatible projection.
 Invariants that must not be relaxed:
 
-- `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
+- `history/History.js` decides which bytes are hashed. It canonicalizes the
   **complete persisted authored payload**; `_entityPropertyPatch` is a
   replication allow-list, not the persistence schema, and must never become the
   filter. Only the explicit `VOLATILE_FIELDS` list is stripped. Object keys sort;
@@ -1038,6 +1039,13 @@ Invariants that must not be relaxed:
   field. Files of any type have to fit without a new format: see "Room for files
   of any type" in `docs/LAYER_SOURCE_CONTROL.md`. Read trees with
   `readTree()`, because long ones are stored in groups.
+- Check commit kind, required features and store writability at mutation time,
+  including API calls. Checkpoints preserve pending attribution for the next
+  recorded version. A backup preserves distinct branches even at the same tip.
+- Dependency and change set links identify other versions. They grant no
+  authority or retention rights. Record an agent marker only, never its prompt.
+  A file reference can go missing. Check the bytes before claiming that a
+  backup holds them. Preserve historical objects when migrating a working copy.
 - The Git layout in `HistoryGit.js` is frozen: the same version must always give
   the same Git commit, or existing backups can no longer be continued. Never
   regenerate `test/fixtures/history/`.
