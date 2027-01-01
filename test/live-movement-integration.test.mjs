@@ -14,6 +14,7 @@ import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import PermissionModule from '../src/modules/core/permissions/index.js';
 import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
 import EntitiesModule from '../src/modules/core/entities/index.js';
+import { CubeEntity } from '../src/modules/core/entities/default/CubeEntity.js';
 import { StrokeEntity } from '../src/modules/core/entities/default/StrokeEntity.js';
 import { PointerTools, normalizePointerTools } from '../src/modules/core/ui/PointerTools.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
@@ -244,4 +245,31 @@ test('Plaza drag previews are temporary, visible while held, and cancel without 
     await waitFor(()=>b.entities.api.get(line.id).position.x===2,'Plaza movement before release');
     assert.equal(b.spaces.plazaState.entities[0].data.position.x,original);
     a.wi._cancelTransformEdit(before);await waitFor(()=>b.entities.api.get(line.id).position.x===original,'Plaza cancel');
+});
+
+test('Flatland Ground survives a signed layer snapshot, live reset and rejoin', {timeout:15000}, async t=>{
+    const {a,b}=await fixture(t);
+    for (const client of [a,b]) {
+        client.entities.api.registerType('core:cube',CubeEntity,{owner:'core.entities'});
+    }
+    assert.equal(a.permissions.manager.grant(b.key,2,0),true);
+    b.permissions.remoteSessionPermissions.set(a.key,{0:2});
+    const cube=await a.wi.spawnEntityFromData('core:cube',{
+        position:{x:18,y:0.25,z:0.25},flatlandPresentation:'ground'
+    });
+    b.spaces.context={type:'visiting',owner:a.key,targetLayer:0};
+    b.spaces.activeLayer=-2;
+    b.spaces.remoteEntityIdMaps.set(-2,b.spaces.remoteEntityIdMap);
+    await b.snapshotFrom(a);
+    const visitorPolicy=()=>b.entities.api.getFlatlandPresentationPolicy(b.entities.api.get(cube.id));
+    assert.equal(visitorPolicy(),'ground');
+    // High jitter grades an open WebSocket as unstable. The final edit
+    // still has to arrive even if there is no later revision to force resync.
+    a.net.connectionStatus='unstable';
+    a.wi.setEntityPresentation(cube.id,{flatlandPresentation:'default'});
+    await waitFor(()=>visitorPolicy()==='upright','visitor receives default');
+    a.wi.setEntityPresentation(cube.id,{flatlandPresentation:'ground'});
+    await waitFor(()=>visitorPolicy()==='ground','visitor receives Ground');
+    await b.snapshotFrom(a);
+    assert.equal(visitorPolicy(),'ground');
 });

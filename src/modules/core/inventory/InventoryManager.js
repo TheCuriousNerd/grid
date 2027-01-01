@@ -696,6 +696,7 @@ export class InventoryManager {
         }
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (data.flatlandPresentation === 'ground') meta.flatlandPresentation = 'ground';
         if (data.flatlandOrder === 1 || data.flatlandOrder === -1) meta.flatlandOrder = data.flatlandOrder;
         if (!isModule && typeof data.bob === 'boolean') meta.bob = data.bob;
         if (isModule) {
@@ -1104,6 +1105,7 @@ export class InventoryManager {
                     ? { mutationAccess: JSON.parse(JSON.stringify(meta.mutationAccess)) }
                     : {}),
                 ...(meta.visible === false ? { visible: false } : {}),
+                ...(meta.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(meta.flatlandOrder === 1 || meta.flatlandOrder === -1 ? { flatlandOrder: meta.flatlandOrder } : {}),
                 ...(meta.movementLocked === true ? { movementLocked: true } : {})
             };
@@ -1159,6 +1161,7 @@ export class InventoryManager {
                     : {}),
                 ...(components ? { components } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.mutationAccess != null
@@ -1194,6 +1197,7 @@ export class InventoryManager {
                     : {}),
                 ...(prepared.showBezel === true ? { showBezel: true } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.displayLabel

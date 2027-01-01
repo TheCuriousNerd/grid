@@ -78,6 +78,11 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
+- **Open a pull request, including a draft PR, only when the maintainer
+  explicitly asks for one.** A request to prepare a release can include
+  creating a GitHub release draft and uploading verified assets. It does
+  not authorize a PR or publication. Reuse an already prepared version.
+  See [release preparation](docs/RELEASE.md#release-preparation-and-pull-requests).
 - Use [release-based versioning](docs/RELEASE.md#when-to-change-a-version).
   Routine PRs, merges, reviews, development builds and reloads leave release
   versions and `docs/releases/` alone. Identify development builds by commit

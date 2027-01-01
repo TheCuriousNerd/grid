@@ -37,17 +37,24 @@ export class FlatlandDepthManager {
         this._size = new THREE.Vector3();
     }
 
-    apply(entities, camera) {
+    apply(entities, camera, ground = new Set()) {
         this.restore();
         const roots = new Set(entities.map(entity => entity?.mesh).filter(Boolean));
         const ordered = entities.filter(entity => entity?.mesh).map(entity => {
             entity.mesh.updateWorldMatrix(true, false);
             this._anchor.setFromMatrixPosition(entity.mesh.matrixWorld);
-            return { entity, id: String(entity.id || entity.mesh.uuid), z: this._anchor.z, order: entity.data?.flatlandOrder };
+            return { entity, id: String(entity.id || entity.mesh.uuid), z: ground.has(entity) ? -Infinity : this._anchor.z, order: entity.data?.flatlandOrder };
         }).sort(compareFlatlandAnchors);
         const liveMaterials = new Set();
         this.ranks.clear();
-        ordered.forEach(({ entity, id }, rank) => {
+        const sharedCount = ground.size ? ordered.filter(({entity}) => ground.has(entity)).length : 0;
+        let groundRank;
+        ordered.forEach(({ entity, id }, index) => {
+            // All automatic Ground parts share the same projection and pick
+            // rank. Ray distance and geometric depth resolve overlaps.
+            const shared = ground.has(entity);
+            if (shared) groundRank ??= index;
+            const rank = shared ? groundRank : index;
             this.ranks.set(id, rank);
             // The overhead camera is 250 units above its grounded anchor.
             // Reserve eye depth 5..105 for objects, ahead of the world floor.
@@ -55,7 +62,9 @@ export class FlatlandDepthManager {
             const near = camera?.near ?? 0.1;
             const far = camera?.far ?? 25000;
             const width = (200 / (far - near)) / Math.max(1, ordered.length);
-            const center = -1 + 2 * (105 - near) / (far - near) - (rank + 0.5) * width;
+            // Use the full span of the shared ranks for geometric precision.
+            const span = shared ? sharedCount : 1;
+            const center = -1 + 2 * (105 - near) / (far - near) - (rank + span / 2) * width;
             // Center the bounded mapping on THIS model, rather than on the
             // camera's far plane. atan(eyeDepth * .01) at eyeDepth=250 loses
             // almost all of a narrow band's precision to empty camera space.
@@ -69,8 +78,8 @@ export class FlatlandDepthManager {
             }
             this._bounds.getCenter(this._center);
             this._bounds.getSize(this._size);
-            const eyeCenter = camera?.matrixWorldInverse ? -this._center.z : 250;
-            const eyeRadius = Math.max(0.001, this._size.z * 0.5);
+            const eyeCenter = !shared && camera?.matrixWorldInverse ? -this._center.z : 250;
+            const eyeRadius = shared ? 10 : Math.max(0.001, this._size.z * 0.5);
             const clipCenter = -1 + 2 * (eyeCenter - near) / (far - near);
             const clipRadius = 2 * eyeRadius / (far - near);
             const visit = node => {
@@ -99,7 +108,7 @@ export class FlatlandDepthManager {
                         material.copy(source);
                         material.depthTest = true;
                         if (!material.transparent) material.depthWrite = true;
-                        cached.band.value.set(center, width * 0.45, clipCenter, clipRadius);
+                        cached.band.value.set(center, width * span * 0.45, clipCenter, clipRadius);
                         if (source.isShaderMaterial) {
                             // Keep live custom-uniform values shared with the source,
                             // but give the presentation its own uniform dictionary.

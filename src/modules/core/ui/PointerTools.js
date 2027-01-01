@@ -304,7 +304,7 @@ export class PointerTools {
 
     external(key) {
         const entry = this.registry.entries.get(this.assigned[key]);
-        return this.available(entry) ? entry : null;
+        return this.available(entry) && !entry.onActivate ? entry : null;
     }
 
     openBrushSettings(anchor) {
@@ -413,7 +413,7 @@ export class PointerTools {
             return;
         }
         const entry = this.registry.entries.get(id);
-        if (!this.available(entry)) return;
+        if (!this.available(entry) || entry.onActivate) return;
         this.cancel(false);
         this.interactions._endBoxSelect?.();
         this.grid.modules.get('core.scene')?._cancelLeftCameraDrag?.();

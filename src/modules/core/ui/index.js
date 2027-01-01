@@ -613,6 +613,19 @@ const CoreUI = {
             return this.worldInteractions.pointerTools.registry.register(definition, options);
         },
 
+        registerToolbarAction(definition, options) {
+            return this.worldInteractions.pointerTools.registry.registerAction(definition, options);
+        },
+
+        openWidgetSettings(id) {
+            const deck = this.cyberdeck?.open(null, 'settings', 'ui:circles');
+            const toggle = [...(deck?.el.querySelectorAll('.cyb-widget-visibility-toggle') || [])]
+                .find(box => box.dataset.widgetId === id);
+            toggle?.focus({ preventScroll:true });
+            toggle?.scrollIntoView({ block:'center' });
+            return deck;
+        },
+
         openDrawingTools() {
             return this.worldInteractions?.pointerTools?.openDrawingTools();
         },

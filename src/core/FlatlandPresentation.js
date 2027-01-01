@@ -1,6 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
-import { FlatlandDepthManager } from './FlatlandDepth.js';
+import { flatlandOrder, FlatlandDepthManager } from './FlatlandDepth.js';
 
 export const FLATLAND_PRESENTATION_POLICIES = Object.freeze([
     'upright',
@@ -16,8 +16,9 @@ export const FLATLAND_MODEL_VIEWS = Object.freeze(['front', 'top', 'isometric'])
 const MODEL_PRIMITIVES = new Set(['core:cube','core:sphere','core:pyramid','core:cylinder','core:capsule','core:torus']);
 // View from equal distances along +X, +Y and +Z. The canvas camera still
 // looks down -Y, so this is a temporary basis change around each model.
-const ISOMETRIC_BASIS = new THREE.Matrix4().makeRotationX(-Math.atan(Math.SQRT2))
-    .multiply(new THREE.Matrix4().makeRotationY(-Math.PI/4));
+const ISOMETRIC_BASES = [0, 1, 2, 3].map(turn =>
+    new THREE.Matrix4().makeRotationX(-Math.atan(Math.SQRT2))
+        .multiply(new THREE.Matrix4().makeRotationY(-Math.PI / 4 + turn * Math.PI / 2)));
 
 function isModel(entity) {
     if (entity.type === 'core:file') return entity.modelGroup?.visible === true && entity._modelLoaded === true;
@@ -63,7 +64,9 @@ function shouldPresent(policy) {
  * next simulation tick. Entity position/rotation/scale are never changed.
  */
 export class FlatlandPresentationManager {
-    constructor({ getEntities, getPolicy, isActive, getCamera, getModelView = () => DEFAULT_FLATLAND_MODEL_VIEW } = {}) {
+    constructor({ getEntities, getPolicy, isActive, getCamera, getModelView = () => DEFAULT_FLATLAND_MODEL_VIEW,
+        getIsometricTurn = () => 0 } = {}) {
+        this.getIsometricTurn = getIsometricTurn;
         this.getModelView = getModelView;
         this.getEntities = typeof getEntities === 'function' ? getEntities : () => [];
         this.getPolicy = typeof getPolicy === 'function'
@@ -106,7 +109,7 @@ export class FlatlandPresentationManager {
             if (view === 'top') return target.copy(baseMatrix);
             if (view === 'isometric') {
                 this._position.setFromMatrixPosition(baseMatrix);
-                return target.copy(baseMatrix).premultiply(ISOMETRIC_BASIS).setPosition(this._position);
+                return target.copy(baseMatrix).premultiply(ISOMETRIC_BASES[this.getIsometricTurn()] ?? ISOMETRIC_BASES[0]).setPosition(this._position);
             }
         }
         baseMatrix.decompose(this._position, this._quaternion, this._scale);
@@ -183,7 +186,18 @@ export class FlatlandPresentationManager {
         for (const entity of entities) {
             if (this.applyEntity(entity)) count++;
         }
-        this.depth.apply(entities.filter(entity => this.policyFor(entity) !== 'ground'), this.getCamera());
+        // Ground normally uses real depth. If a canvas object must go below
+        // it, reserve one shared depth band so the floor won't hide that object.
+        const hasBelow = entities.some(entity => entity.data?.flatlandOrder === -1);
+        const ground = new Set();
+        const canvas = entities.filter(entity => {
+            if (this.policyFor(entity) !== 'ground') return true;
+            if (entity.data?.flatlandPresentation !== 'ground') return false;
+            if (flatlandOrder(entity.data.flatlandOrder)) return true;
+            if (hasBelow) ground.add(entity);
+            return hasBelow;
+        });
+        this.depth.apply(canvas, this.getCamera(), ground);
         return count;
     }
 

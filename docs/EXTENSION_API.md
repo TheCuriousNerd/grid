@@ -385,7 +385,15 @@ profile/layer/modify guards to an object/space command. Use ordinary
 changes as world edits. Native spawn/delete paths use direction-specific guards.
 
 `setEntityPresentation()` validates color, opacity, rotation/bob flags and
-speed, and wireframe through the existing permission-aware property/undo path.
+speed, wireframe and Flatland presentation through the permission-aware property/undo path.
+Use `ui.setEntityPresentation(entityId, { flatlandPresentation: 'ground' })`
+to preserve a structure's footprint and geometric depth for every viewer.
+Use `'default'` to remove the override. Isolated modules can pass the same
+property to `world.presentation`. New entity data can include
+`flatlandPresentation: 'ground'`. The instance lookup
+`entities.getFlatlandPresentationPolicy(entity)` honors the saved override.
+Passing the type ID returns the registered default. Explicit Flatland order
+takes precedence for stacking until reset to Automatic.
 `frameEntities()` accepts 1–64 distinct visible active objects and refuses XR,
 orthographic, and cinematic cameras. Object visibility does not prove that it
 is inside the current camera frame.
@@ -473,6 +481,14 @@ ctx.use(grid.modules.get('core.ui').api.registerPointerTool({
     }
 }, { owner: grid.moduleId }));
 ```
+
+For a drawer button that leaves both mouse assignments unchanged, use
+`ui.registerToolbarAction({ id, label, icon, onActivate({ anchor }) { ... } }, { owner: grid.moduleId })`.
+Pass its disposer to `ctx.use`. Actions share tool IDs and custom drawer ordering.
+With `dropdown: true`, click, right-click and ArrowDown invoke the same action.
+The module owns the popup and its cleanup. Use `ui.openWidgetSettings(id)` to
+open Settings → UI → Buttons and focus a circular widget's visibility toggle.
+Check for these methods when supporting earlier clients.
 
 The tool appears in both mouse assignment rows in Pointer Tools. Grid groups
 canvas tools by their owning module in the Flatland and spatial toolbar

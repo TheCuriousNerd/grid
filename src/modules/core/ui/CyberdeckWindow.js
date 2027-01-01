@@ -1035,7 +1035,7 @@ export class CyberdeckWindow {
         } finally { this._avatarImportBusy = false; }
     }
 
-    open(userKey = null, tab = null) {
+    open(userKey = null, tab = null, settingsTab = null) {
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const key = userKey || me?.publicKey || me?.id || null;
         if (!key) return null;
@@ -1054,6 +1054,10 @@ export class CyberdeckWindow {
                 const root = existing.el.querySelector('.cyb-root');
                 if (root?._cyb) {
                     root._cyb.tab = tab;
+                    if (settingsTab) {
+                        root._cyb.settingsTab = settingsTab;
+                        root._cyb.settingsQuery = '';
+                    }
                     this._render(root);
                 }
             }
@@ -1064,7 +1068,7 @@ export class CyberdeckWindow {
             user: key,
             tab: tab || 'profile',
             dataTab: 'overview',
-            settingsTab: 'general',
+            settingsTab: settingsTab || 'general',
             systemTab: 'core.update:updates'
         };
         const options = this._buildOptions(params);

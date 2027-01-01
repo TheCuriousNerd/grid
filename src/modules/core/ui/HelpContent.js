@@ -623,6 +623,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
             field of view from 30° to 120°, or reset it to 75°.</p>
+            <p>The third-person camera moves closer when a solid collider blocks the view and
+            returns to your chosen distance when clear. To let it pass through walls, turn off
+            <strong>Third-person camera collision</strong> in Cyberdeck → Settings → General → Controls.</p>
             <ul>
                 <li><strong>Scroll over the world</strong> — move the third-person camera closer to or farther
                     from your avatar. Scrolling all the way in smoothly enters first person; scrolling out
@@ -1022,7 +1025,10 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
                 <li>In Flatland, click <strong>Model view</strong> beside Rotate to cycle through Front,
                     Top Down and Isometric. Images and the grid stay in place. Right-click that button to
-                    choose a view, or right-click <strong>Shape</strong> to switch between Rectangle and Ellipse.</li>
+                    choose a view or turn the isometric view left or right by 90°. Right-click <strong>Shape</strong> to switch between Rectangle and Ellipse.</li>
+                <li>For floors, roofs and other connected pieces, select them in Flatland and right-click
+                    <strong>Flatland presentation → Ground</strong>. Everyone sees the overhead footprint
+                    with higher surfaces visible. Choose <strong>Type default</strong> to reset.</li>
                 <li>In Flatland, right-click an object or selection and choose <strong>Flatland order</strong>.
                     <strong>Keep on Top</strong> draws it above automatic objects and <strong>Keep Below</strong>
                     draws it underneath them. Choose <strong>Automatic</strong> to reset. Use the Objects list

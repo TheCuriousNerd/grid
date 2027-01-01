@@ -1,4 +1,5 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
+import { choices } from '../src/modules/core/ui/PointerPalette.js';
 import { DEFAULT_TOOLBAR_WIDTH, drawers, moveTool, pointerLayout, sortedTools, toolbarWidth } from '../src/modules/core/ui/PointerLayout.js';
 import { drawingRegion, matchingInk } from "../src/modules/core/ui/DrawingRegion.js";
 import { hexToInk, inkToHex } from "../src/modules/core/ui/InkPicker.js";
@@ -1559,4 +1560,21 @@ test('reset restores toolbar width and automatic rows without erasing custom dra
     assert.equal(tools.layout.width, DEFAULT_TOOLBAR_WIDTH);
     assert.deepEqual(tools.layout.custom[0].tools, ['draw','erase']);
     assert.equal(saves.at(-1)[0], 'pointerLayout:v1');
+});
+
+test('drawer actions cannot replace pointer assignments', t => {
+    const { tools } = harness(t, 'flatland');
+    const options = { owner:'ext.actions' };
+    const action = { id:'open', label:'Open', onActivate() {} };
+    const key = 'ext.actions:open';
+    const listed = canvas => choices(tools, 'left', canvas).some(entry => entry.id === key);
+    assert.throws(() => tools.registry.registerAction({ ...action, onStart() {} }, options), /onActivate/);
+    assert.throws(() => tools.registry.register(action, options), /onStart/);
+    const dispose = tools.registry.registerAction(action, options);
+    assert.equal(listed(true), true);
+    assert.equal(listed(false), false);
+    tools.choose('left', key, true);
+    assert.equal(tools.external('left'), null);
+    dispose();
+    assert.equal(listed(true), false);
 });

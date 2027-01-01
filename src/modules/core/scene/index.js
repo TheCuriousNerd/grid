@@ -313,6 +313,36 @@ export function normalizeAvatarOrbitOrigins(value) {
     return result;
 }
 
+function constrainThirdPersonCamera(scene, origin) {
+    const physics = scene.grid?.modules?.get?.('core.physics')?.api;
+    if (!physics?.capsuleCast) return;
+    const camera = scene.camera;
+    const direction = (scene._cameraCastDirection || new THREE.Vector3())
+        .subVectors(camera.position, origin);
+    const distance = direction.length();
+    if (distance < 1e-6) return;
+
+    // Enclose the near plane corners. A zero-length capsule gives us a sphere
+    // with the controller's escape policy when already touching a surface.
+    const halfHeight = camera.near * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / camera.zoom;
+    const radius = Math.max(0.1, Math.hypot(camera.near, halfHeight, halfHeight * camera.aspect));
+    // The physics service samples at most 128 steps. Split long orbits so
+    // consecutive samples still overlap even across a paper-thin wall.
+    direction.divideScalar(distance);
+    const start = scene._cameraCastStart || new THREE.Vector3();
+    for (let travel = 0; travel < distance; travel += radius * 100) {
+        start.copy(origin).addScaledVector(direction, travel);
+        const [hit] = physics.capsuleCast({
+            a: start, b: start, radius, direction, distance: Math.min(distance - travel, radius * 100),
+            initialOverlap: 'escape', triggers: 'exclude', maxResults: 1
+        });
+        if (hit) {
+            camera.position.copy(origin).addScaledVector(direction, Math.max(0, travel + hit.distance - 0.005));
+            break;
+        }
+    }
+}
+
 function getAvatarCameraScale(scene) {
     return scene?.avatarCameraKey?.startsWith('vrm:') ? normalizeAvatarScale(scene.avatarCameraScale) : 1;
 }
@@ -1853,7 +1883,11 @@ export default {
             if (id === 'core.physics') this._destroyWalkPhysicsBridge?.();
         });
         grid.modules.on('module:loaded', ({ id } = {}) => {
-            if (id !== 'core.physics' || !this.walkMode) return;
+            if (id !== 'core.physics') return;
+            if (!this.walkMode) {
+                if (this.walkColliders.size) this._ensureWalkPhysicsBridge();
+                return;
+            }
             const position = this._getMovementPosition?.() || this.camera?.position;
             if (position) this._ensureWalkPhysicsController?.(position);
         });
@@ -2090,6 +2124,9 @@ export default {
         this._thirdPersonOffsetQuaternionValue = new THREE.Quaternion();
         this._thirdPersonCameraOffset = new THREE.Vector3();
         this._thirdPersonFirstPersonOffset = new THREE.Vector3();
+        this.thirdPersonCameraCollision = initialUserSettings?.thirdPersonCameraCollision !== false;
+        this._cameraCastDirection = new THREE.Vector3();
+        this._cameraCastStart = new THREE.Vector3();
         this._thirdPersonOrbitTarget = new THREE.Vector3();
         this._thirdPersonCameraPosition = new THREE.Vector3();
         this._thirdPersonLookAtMatrix = new THREE.Matrix4();
@@ -2156,10 +2193,13 @@ export default {
         this._flatlandViewPersistTimer = null;
         this._flatlandForward = new THREE.Vector3(0, 0, -1);
         this._flatlandRight = new THREE.Vector3(1, 0, 0);
+        const turn = previousState?.flatlandIsometricTurn ?? grid.storage?.get?.('flatlandIsometricTurn');
+        this.flatlandIsometricTurn = [0, 1, 2, 3].includes(turn) ? turn : 0;
         const modelView = previousState?.flatlandModelView ?? grid.storage?.get?.('flatlandModelView');
         this.flatlandModelView = FLATLAND_MODEL_VIEWS.includes(modelView) ? modelView : DEFAULT_FLATLAND_MODEL_VIEW;
         this.flatlandPresentationManager = new FlatlandPresentationManager({
             getModelView: () => this.flatlandModelView,
+            getIsometricTurn: () => this.flatlandIsometricTurn,
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
             getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
                 ?.getFlatlandPresentationPolicy?.(entity),
@@ -2252,6 +2292,7 @@ export default {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
             if (key === 'directionalMovement') this.directionalMovement = value !== false;
+            if (key === 'thirdPersonCameraCollision') this.thirdPersonCameraCollision = value !== false;
             if (key === 'cameraDirectedFlight') this.cameraDirectedFlight = value === true;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
@@ -2514,6 +2555,7 @@ export default {
                 viewMode: this.viewMode,
                 flatlandViewHeight: this.flatlandViewHeight,
                 flatlandModelView: this.flatlandModelView,
+                flatlandIsometricTurn: this.flatlandIsometricTurn,
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
                 spatialPlayerYaw: this.spatialPlayerYaw,
@@ -2717,6 +2759,15 @@ export default {
 
         getFlatlandModelView() {
             return this.flatlandModelView;
+        },
+
+        rotateFlatlandIsometric(direction) {
+            if (this.flatlandModelView !== 'isometric' || ![1, -1].includes(direction)) return false;
+            const turn = (this.flatlandIsometricTurn + direction + 4) % 4;
+            this.flatlandIsometricTurn = turn;
+            this.grid.storage?.set?.('flatlandIsometricTurn', turn);
+            this.grid.modules.emit('camera:flatland-model-view-changed', { view: 'isometric', turn });
+            return true;
         },
 
         setFlatlandModelView(view) {
@@ -4158,6 +4209,11 @@ export default {
             cameraOffset.lerp(firstPersonOffset, 1 - thirdPersonBlend);
         }
         this.camera.position.copy(this.thirdPersonPlayerPosition).add(cameraOffset);
+        // Clamp the blended view only. Keep the full orbit for aim and zoom,
+        // and record the resolved position below so it never looks like a teleport.
+        if (this.thirdPersonCameraCollision !== false) {
+            constrainThirdPersonCamera(this, orbitTarget);
+        }
         const authoredRotation = this._thirdPersonOffsetQuaternion();
         const centeredQuaternion = (
             this._thirdPersonCenteredQuaternion || new THREE.Quaternion()

@@ -518,9 +518,9 @@
     "notice": "8a160f8ccc7b896ce9c171d5ab1df6ce4fe612e56c3b052f2cefcce793942fe9"
   },
   "node_modules/node-forge": {
-    "version": "1.4.5",
+    "version": "1.5.0",
     "license": "(BSD-3-Clause OR GPL-2.0)",
-    "integrity": "sha512-z5BfO63F15VDXH2JaidFCClCyILPNIKoy1IewBTLXecAmQGNsSGbepQR+jOpam3QXvs94vj1VP6j6i4QtOojmA==",
+    "integrity": "sha512-tgu4P1sZf7VLoFb6MYApMTG1R2wEItBN7GFtY180fgwO7ePGH7yIzRK97YsRiRJJZZTwEFOHnz+naCvz8DJgMQ==",
     "notice": "ef57d67a087b458f666914c25ba9b8959305390e2eb3de579857e40b2e395674"
   },
   "node_modules/object-assign": {
@@ -745,5 +745,5 @@
     "integrity": "sha512-ezVYJPCegmCKBHT601xMRCmEkPIfkpOPwDjbAtrqG2JTYl5BlJgC5EUDoHRCq81oSMoqA0Tr0S4pns1xtL+PSg==",
     "notice": "7adebaeee45b60d995843745060fe5486b76eb6c9e8fc7bca6fbc67b8680d96d"
   },
-  "outputSha256": "dfffddc16eb30efa9210fb10000f49a2b3131b8c21b0c851ac927d28cb6b32ba"
+  "outputSha256": "05e48476430a1a193eb40bb0b19a2648251a0c343bc8b2b566566d342491cd16"
 }

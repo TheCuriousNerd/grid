@@ -76,7 +76,7 @@ export function choices(tools, key, canvas) {
     if (!tools.isFlatland()) options[1].label = 'Camera';
     if (key === 'right') options.splice(1,1);
     for (const entry of tools.registry.entries.values()) {
-        if ((!canvas || entry.canvas) && tools.available(entry)) options.push(entry);
+        if ((canvas ? entry.canvas : !entry.onActivate) && tools.available(entry)) options.push(entry);
     }
     return options;
 }
@@ -88,7 +88,7 @@ const shapes = drawingTools.filter(([id])=>id === 'rectangle' || id === 'ellipse
 
 // Both controls keep their normal primary action. Right-click, the corner
 // indicator and ArrowDown open the alternatives without hiding the toolbar.
-function groupedButton(tools, name, options, current, choose, cycle = false) {
+function groupedButton(tools, name, options, current, choose, cycle = false, extraActions = () => []) {
     const button = node('button','','palette-tool palette-group');
     button.type = 'button';
     button.dataset.group = name;
@@ -114,7 +114,7 @@ function groupedButton(tools, name, options, current, choose, cycle = false) {
             options.map(([id,label,icon])=>({
                 label, icon: id === current() ? 'grid:check' : 'grid:'+icon,
                 role:'menuitemradio', checked:id === current(), action:()=>choose(id)
-            })));
+            })).concat(extraActions()));
     };
     button.addEventListener('contextmenu',open);
     button.addEventListener('keydown',event=>{ if (event.key === 'ArrowDown') open(event); });
@@ -133,7 +133,11 @@ function modelViewButton(tools) {
     const scene = () => tools.grid.modules.get('core.scene')?.api;
     const current = () => scene()?.getFlatlandModelView?.() || DEFAULT_FLATLAND_MODEL_VIEW;
     const choose = id => scene()?.setFlatlandModelView?.(id);
-    return groupedButton(tools,'Model view',modelViews,current,choose,true);
+    return groupedButton(tools,'Model view',modelViews,current,choose,true, () =>
+        current() === 'isometric' ? [
+            { label:'Turn view left 90°', icon:'grid:rotate', action:()=>scene()?.rotateFlatlandIsometric?.(1) },
+            { label:'Turn view right 90°', icon:'grid:rotate', action:()=>scene()?.rotateFlatlandIsometric?.(-1) }
+        ] : []);
 }
 
 function floorButton(tools) {
@@ -405,6 +409,27 @@ export function populate(root, tools) {
         const buttons = options.map(option => {
             const { id, label, icon, shortcut } = option;
             if (grouped && id === 'rectangle') return shapeButton(tools);
+            if (option.onActivate) {
+                const activate = event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (tools.registry.entries.get(id) === option && tools.available(option)) {
+                        tools.invoke(option, 'onActivate', { anchor:button });
+                    }
+                };
+                const button = action(label, icon, activate, 'palette-tool');
+                button.dataset.tool = id;
+                if (option.dropdown) {
+                    button.classList.add('palette-group');
+                    button.append(node('i'));
+                    button.setAttribute('aria-haspopup', 'dialog');
+                    button.addEventListener('contextmenu', activate);
+                    button.addEventListener('keydown', e => {
+                        if (e.key === 'ArrowDown') activate(e);
+                    });
+                }
+                return button;
+            }
             const button = action(label, icon, () => tools.choose(key, id, canvas), 'palette-tool');
             button.dataset.toolButton = key;
             button.dataset.tool = id;
@@ -636,12 +661,27 @@ export class PointerRegistry {
     assigned = {};
     flatlandAssigned = {};
 
-    register(definition, { owner } = {}) {
-        const { id, label, icon, shortcut, onStart } = definition;
+    registerAction(definition, options) {
+        if (typeof definition.onActivate !== 'function' || definition.onStart !== undefined
+            || definition.shortcut != null || definition.canvas === false) {
+            throw new TypeError('Toolbar actions require onActivate and cannot take pointer assignments');
+        }
+        return this._register(definition, options);
+    }
+
+    register(definition, options) {
+        if (typeof definition.onStart !== 'function' || definition.onActivate !== undefined) {
+            throw new TypeError('Pointer tools require onStart');
+        }
+        return this._register(definition, options);
+    }
+
+    _register(definition, { owner } = {}) {
+        const { id, label, icon, shortcut } = definition;
         if (typeof owner !== 'string' || !owner || owner !== owner.trim() || owner.length > 128
             || typeof id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)
-            || typeof label !== 'string' || !label.trim() || typeof onStart !== 'function') {
-            throw new TypeError('Pointer tools require an owner, id, label and onStart');
+            || typeof label !== 'string' || !label.trim()) {
+            throw new TypeError('Pointer tools require an owner, id and label');
         }
         const key = owner + ':' + id;
         if (this.entries.has(key)) throw new Error('Duplicate pointer tool ' + key);

@@ -128,7 +128,7 @@
         "js-yaml": "^4.3.2",
         "lazy-val": "file:packages/lazy-val",
         "marked": "^15.0.12",
-        "node-forge": "^1.4.5",
+        "node-forge": "^1.5.0",
         "three": "^0.180.0",
         "ws": "^8.23.3"
     },

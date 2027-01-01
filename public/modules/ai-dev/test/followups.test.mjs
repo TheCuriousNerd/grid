@@ -239,3 +239,18 @@ test('an uncertain composer acknowledgement preserves the draft and reuses its r
     assert.equal(view.prompt.value, '');
     assert.deepEqual(errors, ['Acknowledgement timed out']);
 });
+
+test('provider disconnect clears stale UI work and aborts pending actions through status recovery', async () => {
+    const thread = { threadId: 'a', activeTurnId: 'dead', turnStarting: true, pendingInputs: new Map([['q', {}]]) };
+    const ui = Object.assign({}, aiDev, { threads: new Map([['a', thread]]), busy: true,
+        providerActions: new AbortController(), _renderAll() {}, _ownedEmbodiment: () => null });
+    await ui._onSocketMessage(JSON.stringify({ type: 'agent/error', payload: { disconnected: true, message: 'Reconnecting' } }));
+    assert.equal(ui.providerActions.signal.aborted, true);
+    assert.equal(ui.status.unavailable, true);
+    await ui._onSocketMessage(JSON.stringify({ type: 'status/updated', payload: { authenticated: true } }));
+    ui._syncThreadBusy();
+    assert.equal(ui.busy, false);
+    assert.equal(thread.activeTurnId, null);
+    assert.equal(thread.pendingInputs.size, 0);
+    assert.equal(ui.status.message, 'Connected');
+});

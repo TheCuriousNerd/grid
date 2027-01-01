@@ -462,6 +462,13 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         );
         toggleRow(
             controls,
+            'thirdPersonCameraCollision',
+            'Third-person camera collision',
+            'Pull the camera closer when a wall or other solid collider gets in the way. Turn off to let the camera pass through.',
+            { defaultValue: true }
+        );
+        toggleRow(
+            controls,
             'cameraDirectedFlight',
             'Camera-directed Fly Mode',
             'In first-person Fly Mode, look up and move forward to climb, or look down to dive. Moving backward reverses direction. Strafing stays level and the up and down controls still work. With default bindings, hold Q/E to roll, release to keep the angle, or press both to level out. Arrow keys turn. Off by default.',

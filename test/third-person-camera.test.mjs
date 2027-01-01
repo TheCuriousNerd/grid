@@ -1969,3 +1969,52 @@ test('look speed rejects unusable values and stays in range', () => {
     assert.equal(normalizeLookSensitivity(0), 0.1);
     assert.equal(normalizeLookSensitivity(50), 3);
 });
+
+test('third-person collision shortens only the view, then restores zoom when clear', () => {
+    const { scene, modules, storageWrites } = createHarness({ walkMode: true });
+    const physics = new SpatialQueryService();
+    modules.set('core.physics', { api: physics });
+    const wall = {
+        shape: { type: 'box', halfExtents: { x: 5, y: 2, z: 0.05 } },
+        position: { x: 2, y: 2, z: 6 }
+    };
+    physics.registerProxy('room', { ...wall, id: 'wall' });
+    physics.registerProxy('room', { ...wall, id: 'sensor', trigger: true, position: { x: 2, y: 2, z: 5 } });
+    const eye = scene.camera.position.clone();
+    scene.api.setCameraMode('third', { persist: false });
+    const root = scene.thirdPersonPlayerPosition.clone();
+    const clipped = scene.camera.position.clone();
+    assert.ok(clipped.z > 5.6 && clipped.z < 5.85);
+    assert.equal(scene._reconcileExternalThirdPersonCameraChange(), false);
+    assert.equal(scene.thirdPersonPositionOffset.z, 4);
+    scene.thirdPersonCameraCollision = false;
+    scene._syncThirdPersonCamera();
+    assert.equal(scene.camera.position.z, 8);
+    scene.thirdPersonCameraCollision = true;
+    scene._syncThirdPersonCamera();
+    assert.deepEqual(scene.camera.position, clipped);
+    physics.unregisterProxy('room', 'wall');
+    scene._syncThirdPersonCamera();
+    assert.equal(scene.camera.position.z, 8);
+    assert.deepEqual(scene.thirdPersonPlayerPosition, root);
+    scene.api.setCameraMode('first', { persist: false });
+    assert.deepEqual(scene.camera.position, eye);
+    assert.deepEqual(storageWrites, []);
+});
+
+test('long third-person orbits stop at thin walls and follow a replacement physics service', () => {
+    const { scene, modules } = createHarness();
+    scene.thirdPersonPositionOffset.z = 50;
+    scene.api.setCameraMode('third', { persist: false });
+    const physics = new SpatialQueryService();
+    physics.registerProxy('room', {
+        id: 'partition', position: { x: 2, y: 3, z: 43.26 },
+        shape: { type: 'box', halfExtents: { x: 5, y: 3, z: 0.001 } }
+    });
+    modules.set('core.physics', { api: physics });
+    scene._syncThirdPersonCamera();
+    assert.ok(scene.camera.position.z > 43 && scene.camera.position.z < 43.16);
+    modules.set('core.physics', { api: new SpatialQueryService() });
+    scene._syncThirdPersonCamera();
+    assert.equal(scene.camera.position.z, 54);
+});

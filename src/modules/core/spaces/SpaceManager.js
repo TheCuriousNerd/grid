@@ -4888,6 +4888,7 @@ export class SpaceManager {
             const epoch = normalizePresentationEpoch(entity.data[PRESENTATION_EPOCH_FIELD]);
             if (epoch !== null) patch[PRESENTATION_EPOCH_FIELD] = epoch;
         }
+        if (entity?.data?.flatlandPresentation === 'ground') patch.flatlandPresentation = 'ground';
         if (entity?.data?.flatlandOrder === 1 || entity?.data?.flatlandOrder === -1) {
             patch.flatlandOrder = entity.data.flatlandOrder;
         }
@@ -5055,6 +5056,12 @@ export class SpaceManager {
                 entity.data[PRESENTATION_EPOCH_FIELD] = epoch;
                 applied = true;
             }
+        }
+        if (Object.hasOwn(properties, 'flatlandPresentation')
+            && ['ground', 'default'].includes(properties.flatlandPresentation)) {
+            if (properties.flatlandPresentation === 'default') delete entity.data.flatlandPresentation;
+            else entity.data.flatlandPresentation = 'ground';
+            applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'flatlandOrder')
             && [1, 0, -1].includes(properties.flatlandOrder)) {
@@ -5438,7 +5445,9 @@ export class SpaceManager {
         return this._queueAuthoritativeBroadcast(async () => {
             const revision = action === 'preview' ? undefined : this._nextWorldRevision(scope.ownerPublicKey, scope.layerId);
             const liveNetwork = this.grid.modules.get('core.network');
-            if (liveNetwork?.api?.getConnectionStatus?.() !== 'connected'
+            // A slow open socket can still deliver edits. Skipping a revision
+            // here leaves visitors stale until the next delta triggers resync.
+            if (!LIVE_NETWORK_STATUSES.has(liveNetwork?.api?.getConnectionStatus?.())
                 || !liveNetwork?.api?.broadcastSigned) {
                 return;
             }
