@@ -653,7 +653,11 @@ export class ObjectTemplateManager {
 
     async _track(work) {
         if (this._closed) throw new Error('Prefabs were reloaded. Try again.');
-        const operation = work();
+        // A replacement is visible while its library write is pending.
+        // Start later mutations only after it has succeeded or rolled back.
+        const operation = this._replacementWrite
+            ? this._replacementWrite.then(work)
+            : work();
         this._operations.add(operation);
         try {
             return await operation;
@@ -762,7 +766,13 @@ export class ObjectTemplateManager {
             options.onFailure?.();
             console.warn('[Prefabs] Save failed:', error);
         });
-        await (options.throwOnFailure ? saving : this._saving);
+        const settled = this._saving;
+        if (options.replacement) this._replacementWrite = settled;
+        try {
+            await (options.throwOnFailure ? saving : settled);
+        } finally {
+            if (this._replacementWrite === settled) this._replacementWrite = null;
+        }
     }
 
     _notifyChanged() {

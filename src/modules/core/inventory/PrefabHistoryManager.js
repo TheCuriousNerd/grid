@@ -147,6 +147,7 @@ export class PrefabHistoryManager {
             return { shallow: true, commit: commitHash, base: parentHash, nodes: [], meta: [] };
         }
         const before = parentHash ? await this.definitionAt(parentHash) : null;
+        if (!after || (parentHash && !before)) return null;
         return { commit: commitHash, base: parentHash || null, ...await this._diff(before, after) };
     }
 
@@ -423,7 +424,7 @@ export class PrefabHistoryManager {
         // A warning-only save can leave a durable history pointing to a
         // Prefab that disappears on reload. Publish only after the write.
         const copied = editable ? structuredClone(normalized) : null;
-        await this.templates._save({ throwOnFailure: true, onFailure: rollback });
+        await this.templates._save({ replacement: true, throwOnFailure: true, onFailure: rollback });
         const upstream = {
             ownerPublicKey: commit?.authorPublicKey || null,
             commit: commitHash
@@ -493,6 +494,7 @@ export class PrefabHistoryManager {
 
         const recordedDefinition = structuredClone(replacement);
         await this.templates._save({
+            replacement: true,
             throwOnFailure: true,
             onFailure: () => {
                 const at = this.templates.templates.indexOf(replacement);

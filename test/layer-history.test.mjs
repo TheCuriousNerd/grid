@@ -3420,3 +3420,23 @@ test('a second edit by the same visitor during persistence earns credit on the n
     }
     assert.equal(manager._pendingAuthors.has(LAYER), false);
 });
+
+test('an unreadable parent or parent tree makes both comparisons unavailable', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'first' });
+    cube.position.x = 4;
+    const second = await harness.manager.commitLayer(LAYER, { message: 'second' });
+    assert.ok(await store.summarizeCommit(first.hash));
+    assert.ok(await store.diffCommit(first.hash));
+    for (const hash of [first.hash, first.commit.tree]) {
+        const original = harness.blobs.get(hash);
+        harness.blobs.delete(hash);
+        store._objectCache.clear();
+        assert.equal(await store.summarizeCommit(second.hash), null);
+        assert.equal(await store.diffCommit(second.hash), null);
+        harness.blobs.set(hash, original);
+    }
+});

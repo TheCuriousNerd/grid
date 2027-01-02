@@ -1192,3 +1192,29 @@ test('a replacement and a revision during its write retain separate Prefab commi
     assert.equal(later.worldRevision, replacement.worldRevision + 1);
     assert.equal((await history.definitionAt(later.hash)).nodes[0].data.name, 'Later');
 });
+
+test('a rename queued during a failed replacement applies to the original Prefab', async () => {
+    const { harness, manager, history } = await createManager();
+    const { id } = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, id, 'Earlier');
+    const target = history.getRefs(id).head;
+    await promoteToGraph(manager, id, 'Current');
+    const storage = harness.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    let rename;
+    storage.saveFile = async (name, value) => {
+        if (name.startsWith('object_templates_') && !rename) {
+            rename = manager.rename(id, 'New title');
+            return false;
+        }
+        return save(name, value);
+    };
+    await assert.rejects(history.revert(id, target), /rejected/);
+    assert.equal(await rename, true);
+    const reloaded = await createManager(harness);
+    for (const definition of [manager.get(id), reloaded.manager.get(id),
+        await history.definitionAt(history.getRefs(id).head)]) {
+        assert.equal(definition.name, 'New title');
+        assert.equal(definition.nodes[0].data.name, 'Current');
+    }
+});

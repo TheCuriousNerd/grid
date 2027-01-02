@@ -961,8 +961,8 @@ export class HistoryStore {
         if (!tree) return null;
         const parentHash = Array.isArray(commit.parents) ? commit.parents[0] : null;
         if (commit.shallowGit || this.isMissingParent(parentHash)) return { shallow: true };
-        const parentCommit = parentHash ? await this.readObject(parentHash) : null;
-        const parentTree = parentCommit?.tree ? await this.readTree(parentCommit.tree) : null;
+        const parentTree = await this._comparisonTree(parentHash);
+        if (parentHash && !parentTree) return null;
         return compareTrees(parentTree, tree);
     }
 
@@ -1029,6 +1029,14 @@ export class HistoryStore {
         };
     }
 
+    // Only a true root compares against an empty tree.
+    async _comparisonTree(hash) {
+        if (!hash) return null;
+        const parent = await this.readCommit(hash);
+        if (!parent || this._missingCommitFeatures(parent).length) return null;
+        return this.readTree(parent.tree);
+    }
+
     // What one commit introduced, relative to its first parent.
     async diffCommit(commitHash, baseHash = undefined) {
         const commit = await this.readCommit(commitHash);
@@ -1042,12 +1050,11 @@ export class HistoryStore {
         if ((baseHash === undefined && commit.shallowGit) || this.isMissingParent(parentHash)) {
             return { shallow: true, commit: commitHash, base: parentHash, objects: [], spaceComponents: [], layerInfo: [] };
         }
-        const parentCommit = parentHash ? await this.readCommit(parentHash) : null;
-        if (parentCommit && this._missingCommitFeatures(parentCommit).length) return null;
-        const baseTree = parentCommit ? await this.readTree(parentCommit.tree) : null;
+        const baseTree = await this._comparisonTree(parentHash);
+        if (parentHash && !baseTree) return null;
 
         return {
-            base: parentCommit?.hash || null,
+            base: parentHash || null,
             commit: commitHash,
             ...(await this.diffTrees(baseTree, nextTree))
         };
