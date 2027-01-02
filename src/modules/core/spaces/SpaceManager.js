@@ -2148,7 +2148,9 @@ export class SpaceManager {
             return false;
         }
 
+        const unchanged = this._historyReplacementGuard(layerId);
         await this._recordCheckpointBeforeReplace(layerId, `Before loading '${save.name}'`);
+        if (layerId !== this.activeLayer || !this.canRestoreWorldSave() || !unchanged()) return false;
         const reason = save.kind === 'space-template' ? 'space-template' : 'world-save';
         if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, reason)) return false;
 
@@ -2456,6 +2458,16 @@ export class SpaceManager {
         );
     }
 
+    // Recheck synchronously before acquiring the restore lock. Local edits
+    // during history reads need not bump a wire revision.
+    _historyReplacementGuard(layerId) {
+        const capture = () => JSON.stringify(this._snapshotLayer(layerId));
+        const state = capture();
+        const head = this.layerHistory.getLayerRefs(layerId)?.head;
+        return (expected = head) => head === expected
+            && this.layerHistory.getLayerRefs(layerId)?.head === head && capture() === state;
+    }
+
     // git-revert semantics: the world moves back, history moves forward. The
     // reverted state is recorded as a new commit whose parent is the current
     // head, so nothing in the recorded past is rewritten or lost.
@@ -2467,6 +2479,7 @@ export class SpaceManager {
         // Reverting replaces the world exactly as checking out does, so it owes
         // the user the same protection: the forward commit it records captures
         // the reverted state, which is no help to work that was never recorded.
+        const unchanged = this._historyReplacementGuard(layerId);
         if (!force && await this.hasUncommittedLayerChanges(layerId)) {
             console.warn('[Spaces] Refusing to revert over uncommitted changes');
             return false;
@@ -2501,6 +2514,7 @@ export class SpaceManager {
         }
 
         if (force) await this._recordCheckpointBeforeReplace(layerId);
+        if (!this.canRevertLayerToCommit(layerId) || !unchanged()) return false;
         if (!await this._applyHistoryVersion(snapshot, materialized.layerInfo, layerId, 'layer-history')) {
             return false;
         }
@@ -2624,6 +2638,7 @@ export class SpaceManager {
             return { ok: true, reason: 'already-current', commit: commitHash };
         }
 
+        const unchanged = this._historyReplacementGuard(layerId);
         if (!force && await this.hasUncommittedLayerChanges(layerId)) {
             return { ok: false, reason: 'uncommitted-changes' };
         }
@@ -2641,6 +2656,8 @@ export class SpaceManager {
         if (!snapshot) return { ok: false, reason: 'malformed-commit' };
 
         if (force) await this._recordCheckpointBeforeReplace(layerId);
+        if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
+        if (!unchanged()) return { ok: false, reason: 'uncommitted-changes' };
         if (!await this._applyHistoryVersion(
             snapshot, materialized.layerInfo, layerId, 'layer-history-checkout'
         )) {
@@ -3107,11 +3124,7 @@ export class SpaceManager {
             console.warn('[Spaces] Only the active layer owner can merge into it');
             return { ok: false, reason: 'not-permitted' };
         }
-        // Capture synchronously on both sides of the asynchronous clean
-        // check and merge preparation. Local edits need not bump a wire revision.
-        const liveState = () => JSON.stringify(this._snapshotLayer(layerId));
-        const initialState = liveState();
-        const initialHead = this.layerHistory.getLayerRefs(layerId)?.head;
+        const unchanged = this._historyReplacementGuard(layerId);
         if (await this.hasUncommittedLayerChanges(layerId)) {
             return { ok: false, reason: 'uncommitted-changes' };
         }
@@ -3151,8 +3164,7 @@ export class SpaceManager {
         if (!normalized) return { ok: false, reason: 'malformed-merge' };
         // No await between this check and acquiring the restore lock.
         if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
-        if (initialHead !== prepared.ourHead || this.layerHistory.getLayerRefs(layerId)?.head !== initialHead
-            || liveState() !== initialState) {
+        if (!unchanged(prepared.ourHead)) {
             return { ok: false, reason: 'uncommitted-changes' };
         }
         const { included, authors } = this._snapshotPendingAuthors(layerId);
@@ -3258,8 +3270,8 @@ export class SpaceManager {
 
     _serializedLayerEntity(layerId, entityId) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
-        if (entity && this.layerEntities.get(layerId)?.has(entityId)) {
-            return this._serializeEntity(entity);
+        if (this.layerEntities.has(layerId)) {
+            return entity && this.layerEntities.get(layerId).has(entityId) ? this._serializeEntity(entity) : null;
         }
         const persisted = this._getPersistedLayerSnapshot(layerId);
         const stored = (persisted?.entities || []).find((entry) => entry?.id === entityId);
@@ -3295,6 +3307,8 @@ export class SpaceManager {
         if (!selected.length) return { applied: [], removed: [], failed: [] };
 
         const result = { applied: [], removed: [], failed: [] };
+        const state = id => JSON.stringify(this._serializedLayerEntity(layerId, id));
+        const reviewed = new Map(selected.map(id => [id, state(id)]));
         if (!await this._usableHistoryVersion(commitHash, selected)) {
             return { ...result, failed: selected };
         }
@@ -3308,6 +3322,10 @@ export class SpaceManager {
                 continue;
             }
 
+            if (!this.canRevertLayerToCommit(layerId) || reviewed.get(entityId) !== state(entityId)) {
+                result.failed.push(entityId);
+                continue;
+            }
             if (!stored) {
                 // Absent at that commit means applying it removes the object.
                 if (!this.layerEntities.get(layerId)?.has(entityId)) continue;
@@ -3365,8 +3383,10 @@ export class SpaceManager {
             return false;
         }
 
-        const live = this._serializedLayerEntity(layerId, entityId);
-        if (!live) return false;
+        const componentState = object => JSON.stringify(object?.data?.components?.find?.(c => c?.id === componentId));
+        const original = this._serializedLayerEntity(layerId, entityId);
+        if (!original) return false;
+        const expected = componentState(original);
         if (!await this._usableHistoryVersion(commitHash, [entityId])) return false;
 
         let stored = null;
@@ -3378,6 +3398,11 @@ export class SpaceManager {
         }
         if (!stored) return false;
 
+        // Apply to the latest object, preserving unrelated edits. A change to
+        // the requested component itself requires a fresh review.
+        if (!this.canRevertLayerToCommit(layerId)) return false;
+        const live = this._serializedLayerEntity(layerId, entityId);
+        if (!live || live.type !== original.type || componentState(live) !== expected) return false;
         const storedComponents = Array.isArray(stored.data?.components) ? stored.data.components : [];
         const storedIndex = storedComponents.findIndex((record) => record?.id === componentId);
         const components = Array.isArray(live.data?.components)

@@ -3469,3 +3469,86 @@ test('a merge stops if live edits land during preparation or materialization', a
         });
     }
 });
+
+test('checkout and revert preserve live edits made while reading history', async t => {
+    for (const action of ['checkoutLayerHistory', 'revertLayerToCommit']) {
+        await t.test(action, async () => {
+            const harness = createHarness();
+            const { manager } = harness;
+            const store = manager.layerHistory;
+            await store.load();
+            const cube = harness.addEntity(makeEntity('cube-1'));
+            const first = await manager.commitLayer(LAYER, { message: 'first' });
+            cube.position.x = 3;
+            const second = await manager.commitLayer(LAYER, { message: 'second' });
+            const read = store.materialize.bind(store);
+            store.materialize = async (...args) => {
+                const snapshot = await read(...args);
+                cube.position.y = 12;
+                return snapshot;
+            };
+            const sent = harness.signedBroadcasts.length;
+            const result = await manager[action](LAYER, first.hash);
+            assert.deepEqual(result, action === 'checkoutLayerHistory'
+                ? { ok: false, reason: 'uncommitted-changes' } : false);
+            assert.equal(manager.getLayerHistory(LAYER).head, second.hash);
+            assert.equal(harness.entities.get('cube-1').position.y, 12);
+            assert.equal(harness.signedBroadcasts.length, sent);
+        });
+    }
+});
+
+test('a component restore keeps unrelated edits made while reading history', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    const store = manager.layerHistory;
+    await store.load();
+    const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', {
+        components: [{ id: 'c1', type: 'core:light', properties: { intensity: 1 } }]
+    }));
+    const first = await manager.commitLayer(LAYER, { message: 'first' });
+    cube.data.components[0].properties.intensity = 9;
+    const read = store.readEntityAt.bind(store);
+    store.readEntityAt = async (...args) => {
+        const result = await read(...args);
+        cube.position.y = 7;
+        cube.data.name = 'New title';
+        return result;
+    };
+    assert.equal(await manager.restoreLayerObjectComponent(LAYER, first.hash, cube.id, 'c1'), true);
+    const restored = harness.entities.get(cube.id);
+    assert.equal(restored.data.components[0].properties.intensity, 1);
+    assert.equal(restored.data.name, 'New title');
+    assert.equal(restored.position.y, 7);
+});
+
+test('a world load preserves edits made during checkpoint persistence', async () => {
+    const { manager, addEntity } = createHarness();
+    await manager.layerHistory.load();
+    const cube = addEntity(makeEntity('cube-1'));
+    const save = await manager.createWorldSave('Start');
+    const checkpoint = manager._recordCheckpointBeforeReplace.bind(manager);
+    manager._recordCheckpointBeforeReplace = async (...args) => {
+        await checkpoint(...args);
+        cube.position.y = 19;
+    };
+    assert.equal(await manager.restoreWorldSave(save.id), false);
+    assert.equal(manager._serializedLayerEntity(LAYER, cube.id).data.position.y, 19);
+});
+
+test('a selective object restore refuses to overwrite an edit made during its read', async () => {
+    const { manager, addEntity } = createHarness();
+    const store = manager.layerHistory;
+    await store.load();
+    const cube = addEntity(makeEntity('cube-1'));
+    const first = await manager.commitLayer(LAYER, { message: 'first' });
+    const read = store.readEntityAt.bind(store);
+    store.readEntityAt = async (...args) => {
+        const result = await read(...args);
+        cube.position.y = 8;
+        return result;
+    };
+    const result = await manager.applyLayerCommitObjects(LAYER, first.hash, [cube.id]);
+    assert.deepEqual(result.failed, [cube.id]);
+    assert.equal(manager._serializedLayerEntity(LAYER, cube.id).data.position.y, 8);
+});
