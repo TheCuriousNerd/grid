@@ -11636,3 +11636,21 @@ test('control hints hide and return live, and touch leaves out the Shift tip', (
     assert.equal(hint(touchHud).hidden, true);
     assert.ok(touchHud.el.children.some(({ textContent }) => textContent === 'Undo'));
 });
+
+test('right-clicking a multi-selection saves the whole group through the current inventory', async t => {
+    const entities = ['first', 'second'].map(id => makeEntity(id, 'core:cube', { name: id }));
+    const harness = createHarness(t, { entities, activeIds: entities.map(e => e.id) });
+    harness.modulesById.get('core.entities').api.get = id => entities.find(e => e.id === id);
+    harness.modulesById.set('core.inventory', { api: { canCreatePrefab: () => true, createPrefabFromSelection() {} } });
+    const world = new WorldInteractions(harness.grid, harness.windowManager);
+    for (const entity of entities) world.selection.set(entity.id, { entity });
+    world._onEntityRightClick({ entityId: 'second', screenX: 20, screenY: 30, source: 'world' });
+    const save = harness.contextMenus.at(-1).items.find(item => item.label === 'Save as Prefab');
+    assert.equal(save.disabled, false);
+    const calls = [];
+    harness.modulesById.set('core.inventory', { api: {
+        createPrefabFromSelection: ids => { calls.push(ids); return { name: 'Group' }; }
+    } });
+    await save.action();
+    assert.deepEqual(calls, [['second', 'first']]);
+});

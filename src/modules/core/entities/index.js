@@ -875,7 +875,10 @@ export default {
             // Entity IDs are global across every loaded layer. Hooks may
             // rewrite data.id, so collision protection belongs here, after
             // the hook chain and immediately before construction/insertion.
-            if (this.entities.has(id)) {
+            // `replaceExisting` swaps out the object with `requiredId`, once
+            // the new one is ready: refused or failed, the old one just stays.
+            const replaces = options.replaceExisting === true && options.requiredId === id;
+            if (this.entities.has(id) && !replaces) {
                 console.error(`Entity id '${id}' is already in use`);
                 return null;
             }
@@ -942,9 +945,12 @@ export default {
                 return null;
             }
             if (this.entities.has(id)) {
-                try { entity.onDestroy?.(); } catch (_) { /* detached entity */ }
-                console.error(`Entity id '${id}' is already in use`);
-                return null;
+                if (replaces) this.api.remove(id, { reason: 'replaced' });
+                else {
+                    try { entity.onDestroy?.(); } catch (_) { /* detached entity */ }
+                    console.error(`Entity id '${id}' is already in use`);
+                    return null;
+                }
             }
             return this._installConstructedEntity(entity);
         },

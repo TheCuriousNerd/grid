@@ -2,7 +2,12 @@
 /** Shared, asynchronous in-world confirmation. Cancellation always returns false. */
 export class ConfirmationDialog {
     constructor(windowManager) { this.windowManager = windowManager; }
-    open({ title = 'Are you sure?', message = '', blocks = null, choices = null, confirmLabel = 'Confirm', cancelLabel = 'Cancel', signal } = {}) {
+    /**
+     * Resolves to true or false, or with `choices` to the ids that were ticked.
+     * `pickOne` makes them alternatives, so exactly one id comes back.
+     */
+    open({ title = 'Are you sure?', message = '', blocks = null, choices = null,
+        choicesLabel = 'Allow these permissions', pickOne = false, confirmLabel = 'Confirm', cancelLabel = 'Cancel', signal } = {}) {
         this.destroy();
         if (signal?.aborted || !this.windowManager) return Promise.resolve(false);
         if (choices !== null && (!Array.isArray(choices) || choices.length < 1 || choices.length > 32 ||
@@ -11,7 +16,8 @@ export class ConfirmationDialog {
                 typeof choice.id !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(choice.id) ||
                 typeof choice.label !== 'string' || !choice.label || choice.label.length > 160 ||
                 /[\u0000-\u001f\u007f]/.test(choice.label) ||
-                typeof choice.checked !== 'boolean'))) return Promise.resolve(false);
+                typeof choice.checked !== 'boolean') ||
+            (pickOne && choices.filter(choice => choice.checked).length !== 1))) return Promise.resolve(false);
         return new Promise((resolve) => {
             const previousFocus = document.activeElement;
             const content = document.createElement('div');
@@ -42,14 +48,15 @@ export class ConfirmationDialog {
                 const group = document.createElement('fieldset');
                 group.style.cssText = 'border:1px solid #46566c;border-radius:6px;padding:8px 12px;margin:0 0 14px;display:flex;flex-direction:column;gap:8px;';
                 const legend = document.createElement('legend');
-                legend.textContent = 'Allow these permissions';
+                legend.textContent = choicesLabel;
                 legend.style.cssText = 'font-weight:600;padding:0 4px;';
                 group.append(legend);
                 for (const choice of choices) {
                     const row = document.createElement('label');
                     row.style.cssText = 'display:flex;align-items:start;gap:9px;cursor:pointer;white-space:normal;';
                     const input = document.createElement('input');
-                    input.type = 'checkbox';
+                    input.type = pickOne ? 'radio' : 'checkbox';
+                    if (pickOne) input.name = 'grid-confirmation-choice';
                     input.checked = choice.checked;
                     input.value = choice.id;
                     input.style.cssText = 'flex:none;margin-top:4px;';
@@ -115,7 +122,7 @@ export class ConfirmationDialog {
                 });
                 win.el.addEventListener('keyup', (event) => event.stopPropagation());
                 win.activate();
-                (choiceInputs[0] || cancel).focus();
+                (choiceInputs.find(input => pickOne && input.checked) || choiceInputs[0] || cancel).focus();
             } catch {
                 finish(false);
             }

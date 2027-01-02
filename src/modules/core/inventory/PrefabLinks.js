@@ -140,6 +140,17 @@ export function applyPrefabNodePatches(nodes, patches) {
     return nodes;
 }
 
+// Lay a variant's own changes over what its base holds.
+export function applyPrefabVariant(effective, { id, variant }) {
+    applyPrefabNodePatches(effective.nodes, variant.overrides);
+    for (const layer of variant.nestedOverrides || []) {
+        const mount = effective.nestedPrefabs?.find?.((candidate) => candidate.id === layer.mountId);
+        if (!mount) throw new Error(`Prefab variant '${id}' targets missing mount '${layer.mountId}'`);
+        mount.overrides = [...(mount.overrides || []), ...clonePrefabValue(layer.overrides, [])];
+    }
+    return effective;
+}
+
 export function snapshotPrefabRevision(definition) {
     const snapshot = clonePrefabValue(definition, {});
     delete snapshot.revisionHistory;
@@ -255,17 +266,7 @@ export function expandPrefabGraph(rootDefinition, getDefinition, {
         if (!base) throw new Error(`Prefab variant base '${baseId}' is unavailable`);
         result.sourceRevisions[base.id] = normalizePrefabRevision(base.revision, 1);
         const effective = resolveEffective(base, [...stack, baseId]);
-        applyPrefabNodePatches(effective.nodes, selected.variant.overrides);
-        for (const layer of selected.variant.nestedOverrides || []) {
-            const mount = effective.nestedPrefabs?.find?.((candidate) =>
-                candidate.id === layer.mountId);
-            if (!mount) {
-                throw new Error(
-                    `Prefab variant '${selected.id}' targets missing mount '${layer.mountId}'`
-                );
-            }
-            mount.overrides = [...(mount.overrides || []), ...clonePrefabValue(layer.overrides, [])];
-        }
+        applyPrefabVariant(effective, selected);
         effective.id = selected.id;
         effective.name = selected.name;
         effective.type = selected.type || effective.type;

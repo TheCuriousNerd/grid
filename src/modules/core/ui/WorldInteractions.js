@@ -3593,26 +3593,7 @@ export class WorldInteractions {
                 icon: 'grid:package',
                 disabled: !(inventoryApi.canCreatePrefab?.(entity) ??
                     inventoryApi.canCreateObjectTemplate?.(entity) ?? false),
-                action: async () => {
-                    try {
-                        // The menu may outlive a core.inventory hot reload, so
-                        // resolve the dependency again when the action runs.
-                        const liveInventoryApi = this.grid.modules
-                            .get('core.inventory')?.api;
-                        const createPrefab = liveInventoryApi?.createPrefab ||
-                            liveInventoryApi?.createObjectTemplate;
-                        if (!createPrefab) throw new Error('Prefabs are not available');
-                        const prefab = await createPrefab.call(liveInventoryApi, entity.id);
-                        if (!prefab) throw new Error('Could not save Prefab');
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            `Saved “${prefab?.name || entity.data?.name || 'Object'}” to Prefabs`,
-                            2800
-                        );
-                    } catch (error) {
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            error?.message || 'Could not save Prefab', 3500);
-                    }
-                }
+                action: () => this._savePrefab(entity)
             });
         }
 
@@ -4505,6 +4486,22 @@ export class WorldInteractions {
     }
 
     // --- Selection context menu: bulk actions on the box selection ---
+    async _savePrefab(entity, selection = null) {
+        try {
+            // Resolve again because a menu can outlive an inventory reload.
+            const api = this.grid.modules.get('core.inventory')?.api;
+            const create = selection ? api?.createPrefabFromSelection : api?.createPrefab || api?.createObjectTemplate;
+            if (!create) throw new Error('Prefabs are not available');
+            const prefab = await create.call(api, selection || entity.id);
+            if (!prefab) throw new Error('Could not save Prefab');
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Saved “${prefab.name || entity.data?.name || 'Object'}” to Prefabs`, 2800);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not save Prefab', 3500);
+        }
+    }
+
     _showSelectionMenu(entity, screenX, screenY) {
         const ui = this.grid.modules.get('core.ui');
         const targets = [...this.selection.values()].map((s) => s.entity);
@@ -4573,6 +4570,16 @@ export class WorldInteractions {
         ];
 
         const invApi = this.grid.modules.get('core.inventory')?.api;
+        if (invApi?.createPrefabFromSelection) {
+            const ids = [entity.id, ...targets.map(target => target.id).filter(id => id !== entity.id)];
+            items.splice(items.length - 2, 0, {
+                label: 'Save as Prefab',
+                icon: 'grid:package',
+                disabled: !targets.every(target => invApi.canCreatePrefab?.(target) && this._canLocally(
+                    'entity:duplicate', target.data?.owner, target.data?.mutationAccess)),
+                action: () => this._savePrefab(entity, ids)
+            });
+        }
         const hasCaptureCheck = typeof invApi?.canCaptureEntity === 'function';
         const storable = targets.filter((t) => this._isInventoryDroppable(t) &&
             (!hasCaptureCheck || invApi.canCaptureEntity(t, { keep: true })));

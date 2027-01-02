@@ -622,8 +622,18 @@ function legacyProjection(definition, resolveDefinition = null) {
     });
 }
 
-function normalizeAnyPrefab(raw) {
+export function normalizeAnyPrefab(raw) {
     return normalizePrefabDefinition(raw) || normalizeObjectTemplate(raw);
+}
+
+// Run these methods of `target` as operations `manager.close()` waits for. An
+// operation saves the library, its history and linked copies in several steps,
+// so waiting for the write queues alone could stop between two of them.
+export function trackOperations(manager, target, names) {
+    for (const name of names) {
+        const method = target[name];
+        target[name] = (...args) => manager._track(() => method.apply(target, args));
+    }
 }
 
 export class ObjectTemplateManager {
@@ -632,6 +642,55 @@ export class ObjectTemplateManager {
         this.templates = [];
         this.loaded = false;
         this._saving = Promise.resolve();
+        this._operations = new Set();
+        this._closed = false;
+        trackOperations(this, this, [
+            'setSpawnDefaults', 'createFromEntity', 'createVariant', 'addNestedPrefab',
+            'removeNestedPrefab', 'reviseDefinition', 'rename', 'rebaseDependency', 'remove',
+            'restoreTrashItem', 'applyInstance'
+        ]);
+    }
+
+    async _track(work) {
+        if (this._closed) throw new Error('Prefabs were reloaded. Try again.');
+        // Multiple edits may be waiting together. Recheck in case the first
+        // one starts another import or replacement before the next one runs.
+        const operation = (async () => {
+            while (this._adoption || this._replacementWrite) {
+                await (this._adoption || this._replacementWrite);
+            }
+            return work();
+        })();
+        this._operations.add(operation);
+        try {
+            return await operation;
+        } finally {
+            this._operations.delete(operation);
+        }
+    }
+
+    // The inserted definition is provisional until both library and history
+    // writes succeed. A failed import must finish its compensating save first.
+    async _withAdoption(work) {
+        let release;
+        this._adoption = new Promise(resolve => { release = resolve; });
+        try {
+            return await work();
+        } finally {
+            this._adoption = null;
+            release();
+        }
+    }
+
+    // One already running may start others, so this only shuts the door once
+    // everything is quiet.
+    async close() {
+        let saving;
+        do {
+            saving = this._saving;
+            await Promise.allSettled([...this._operations, saving]);
+        } while (this._operations.size || saving !== this._saving);
+        this._closed = true;
     }
 
     // Preferred product vocabulary without duplicating or migrating the live
@@ -723,7 +782,13 @@ export class ObjectTemplateManager {
             options.onFailure?.();
             console.warn('[Prefabs] Save failed:', error);
         });
-        await (options.throwOnFailure ? saving : this._saving);
+        const settled = this._saving;
+        if (options.replacement) this._replacementWrite = settled;
+        try {
+            await (options.throwOnFailure ? saving : settled);
+        } finally {
+            if (this._replacementWrite === settled) this._replacementWrite = null;
+        }
     }
 
     _notifyChanged() {
@@ -733,9 +798,16 @@ export class ObjectTemplateManager {
         this.grid.modules.emit('templates:changed', {});
     }
 
-    async _changed(options = {}) {
+    async _changed(changed = null, message = '', options = {}) {
+        // Capture all touched definitions before listeners or a pending
+        // library write can let another edit change the live objects.
+        const definitions = Array.isArray(changed) ? changed : [changed];
+        const recorded = definitions.filter(item => item?.id).map(item => cloneJSON(item));
         this._notifyChanged();
         await this._save(options);
+        if (recorded.length && this.history) {
+            await Promise.all(recorded.map(item => this.history.record(item, message)));
+        }
     }
 
     list() {
@@ -822,7 +894,7 @@ export class ObjectTemplateManager {
         if (next) template.spawnDefaults = next;
         else delete template.spawnDefaults;
         template.updatedAt = Date.now();
-        await this._changed();
+        await this._changed(template, 'Changed spawn defaults');
         return true;
     }
 
@@ -904,13 +976,22 @@ export class ObjectTemplateManager {
     async createFromEntity(entity, name = null, options = {}) {
         const owner = this._currentPublicKey();
         const included = [];
+        const selection = Array.isArray(entity) ? entity : null;
+        const selectionCurrent = () => {
+            const entities = this.grid.modules.get('core.entities')?.api;
+            const active = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            return selection.every(member => entities?.get?.(member.id) === member
+                && (!(active instanceof Set) || active.has(member.id)));
+        };
         const current = () => this.loaded && this._currentPublicKey() === owner &&
+            (!selection || selectionCurrent()) &&
             !options.signal?.aborted && options.isCurrent?.() !== false &&
             included.every(member => this._canCopyForCapture(member));
         const assertCurrent = () => { if (!current()) throw new Error('Prefab capture was cancelled because its context changed'); };
         assertCurrent();
-        const template = this._captureDefinition(entity, name, {
+        const template = this._captureDefinition(selection ? selection[0] : entity, name, {
             includedOut: included,
+            selection,
             validateEntity: member => {
                 if (!this._canCopyForCapture(member)) throw new Error('Cannot capture Prefab: copy permission is required for every included object');
             }
@@ -933,6 +1014,8 @@ export class ObjectTemplateManager {
         const thumbnail = await this._captureThumbnail(included);
         assertCurrent();
         if (thumbnail) template.thumbnail = thumbnail;
+        // Listeners can revise the live definition as soon as it is inserted.
+        const initialDefinition = cloneJSON(template);
         const removeCapture = () => {
             const index = this.templates.indexOf(template);
             if (index < 0) return;
@@ -955,6 +1038,9 @@ export class ObjectTemplateManager {
             removeCapture();
             throw error;
         }
+        // Record only after the guarded library save succeeds. A cancelled
+        // capture must leave neither a definition nor a history commit behind.
+        if (current()) await this.history?.record?.(initialDefinition, 'Created');
         return cloneJSON(template);
     }
 
@@ -987,7 +1073,7 @@ export class ObjectTemplateManager {
         if (!thumbnail && !template.thumbnail) return false;
         if (thumbnail) template.thumbnail = thumbnail;
         else delete template.thumbnail;
-        await this._changed(options);
+        await this._changed(null, '', options);
         return true;
     }
 
@@ -1094,7 +1180,7 @@ export class ObjectTemplateManager {
             thumbnail: base.thumbnail ? { ...base.thumbnail, inherited: true } : undefined
         });
         this.templates.unshift(variant);
-        await this._changed();
+        await this._changed(variant, 'Created as a variant');
         return cloneJSON(variant);
     }
 
@@ -1141,7 +1227,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw error;
         }
-        await this._changed();
+        await this._changed(definition, 'Mounted a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return cloneJSON(mount);
     }
@@ -1154,7 +1240,7 @@ export class ObjectTemplateManager {
         if (index < 0) return false;
         recordPrefabRevision(definition);
         definition.nestedPrefabs.splice(index, 1);
-        await this._changed();
+        await this._changed(definition, 'Removed a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1242,7 +1328,7 @@ export class ObjectTemplateManager {
         } else {
             applyPrefabNodePatches(definition.nodes, normalized);
         }
-        await this._changed();
+        await this._changed(definition, 'Revised');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1250,7 +1336,7 @@ export class ObjectTemplateManager {
     // `includedOut` collects the live entities the definition was captured
     // from, in capture order, so the caller can render a preview of exactly
     // what it stored (attachment children included, exclusions left out).
-    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null } = {}) {
+    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null, selection = null } = {}) {
         if (!canCreateObjectTemplate(rootEntity)) {
             throw new Error('This object type cannot be saved as a Prefab');
         }
@@ -1258,11 +1344,32 @@ export class ObjectTemplateManager {
         const spacesApi = this.grid.modules.get('core.spaces')?.api;
         const componentsApi = this.grid.modules.get('core.components')?.api;
         const activeIds = spacesApi?.getActiveEntityIds?.();
-        const all = entitiesApi?.getAll?.() || [rootEntity];
+        // A drag selection is exact. Keep selected hierarchies, and attach
+        // independent roots to the clicked object's highest selected parent
+        // in the saved graph only. Never reparent live objects.
+        const all = selection || entitiesApi?.getAll?.() || [rootEntity];
+        const joined = new Set();
+        if (selection) {
+            const byId = new Map(selection.map(entity => [entity.id, entity]));
+            const parentOf = entity => byId.get(getParentAttachmentComponent(entity)?.properties?.parentObjectId);
+            const chain = new Set();
+            while (parentOf(rootEntity)) {
+                if (chain.has(rootEntity)) throw new Error('Cannot save a Prefab from an attachment cycle');
+                chain.add(rootEntity);
+                rootEntity = parentOf(rootEntity);
+            }
+            for (const member of selection) {
+                if (!canCreateObjectTemplate(member) || (activeIds instanceof Set && !activeIds.has(member.id))) {
+                    throw new Error('Every selected object must be eligible and in the active layer');
+                }
+                if (member !== rootEntity && !parentOf(member)) joined.add(member.id);
+            }
+        }
         const childrenByParent = new Map();
         for (const candidate of all) {
             const attachment = getParentAttachmentComponent(candidate);
-            const parentId = String(attachment?.properties?.parentObjectId || '').trim();
+            const parentId = joined.has(candidate.id) ? rootEntity.id
+                : String(attachment?.properties?.parentObjectId || '').trim();
             if (!parentId) continue;
             if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
             childrenByParent.get(parentId).push(candidate);
@@ -1328,6 +1435,9 @@ export class ObjectTemplateManager {
                 pending.push({ entity: children[index], parentId: id });
             }
         }
+        if (selection && included.length !== selection.length) {
+            throw new Error('Cannot save every selected object. Check for attachment cycles.');
+        }
         if (Array.isArray(includedOut)) includedOut.push(...included);
 
         const rootAttachment = getParentAttachmentComponent(rootEntity);
@@ -1360,7 +1470,7 @@ export class ObjectTemplateManager {
             const worldResult = resolveAttachmentWorldMatrix(entity, entitiesApi, {
                 worldMatrixCache: worldMatrixByObjectId
             });
-            if (worldResult.error && parentObjectId) {
+            if (worldResult.error && (selection || parentObjectId)) {
                 throw new Error(`Cannot capture '${entity.data?.name || objectId}': ${worldResult.error}`);
             }
             const worldMatrix = worldResult.matrix;
@@ -1370,6 +1480,14 @@ export class ObjectTemplateManager {
                 : worldMatrix;
             const nodeId = nodeIdByObjectId.get(objectId);
             const data = sanitizeEntityData(entity, { includeTransform: false });
+            if (joined.has(objectId)) {
+                const { properties, error } = attachmentPropertiesForLocalMatrix(parentObjectId, localMatrix);
+                if (error) throw new Error(error);
+                data.components = (data.components || []).filter(c => c?.type !== 'parent-attachment');
+                data.components.push({
+                    id: freshId('component'), type: 'parent-attachment', version: 1, enabled: true, properties
+                });
+            }
             if (nodeId === 'node-1' && Array.isArray(data.components)) {
                 data.components = data.components.filter((component) =>
                     component?.type !== 'parent-attachment');
@@ -1409,7 +1527,7 @@ export class ObjectTemplateManager {
             });
         }
         const now = Date.now();
-        const fallbackName = capturedEntityName(rootEntity);
+        const fallbackName = selection ? `${capturedEntityName(rootEntity)} group` : capturedEntityName(rootEntity);
         return normalizePrefabDefinition({
             version: PREFAB_DEFINITION_VERSION,
             id: freshId('prefab'),
@@ -1433,7 +1551,7 @@ export class ObjectTemplateManager {
         if (!template || !clean || template.name === clean) return false;
         template.name = clean;
         template.updatedAt = Date.now();
-        await this._changed();
+        await this._changed(template, 'Renamed');
         return true;
     }
 
@@ -1482,7 +1600,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw new Error(`Cannot rebase Prefab dependency: ${error?.message || error}`);
         }
-        await this._changed();
+        await this._changed(definition, 'Rebased a dependency');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1497,7 +1615,7 @@ export class ObjectTemplateManager {
             const index = templates.indexOf(prefab);
             templates.splice(index, 1);
             try {
-                await this._changed({ throwOnFailure: !!trash });
+                await this._changed(null, '', { throwOnFailure: !!trash });
             } catch (error) {
                 // Another profile's library may have been loaded meanwhile.
                 if (this.templates === templates) {
@@ -1506,10 +1624,12 @@ export class ObjectTemplateManager {
                 }
                 throw error;
             }
+            await this._dropHistory(id);
             return true;
         };
         if (!trash) return await remove();
-        const payload = { prefab: cloneJSON(prefab) };
+        const history = await this.history?.capture?.(id) || null;
+        const payload = { prefab: cloneJSON(prefab), history };
         return await trash.discard({
             module: 'core.inventory',
             kind: 'prefab',
@@ -1518,25 +1638,43 @@ export class ObjectTemplateManager {
             icon: 'grid:cube',
             payload
         }, async () => {
-            if (JSON.stringify(cloneJSON(prefab)) !== JSON.stringify(payload.prefab)) {
+            const recorded = await this.history?.matches?.(id, history) ?? true;
+            if (!recorded || JSON.stringify(cloneJSON(prefab)) !== JSON.stringify(payload.prefab)) {
                 throw new Error('The Prefab changed while it was moving to Trash. Try again.');
             }
             return await remove();
         });
     }
 
+    // Its objects can be cleaned up once neither another definition nor Trash
+    // names them. The Prefab is already gone by now, so a failure here only
+    // wastes space.
+    async _dropHistory(id) {
+        try {
+            await this.history?.drop?.(id);
+        } catch (error) {
+            console.warn(`[Prefabs] Could not drop ${id} history:`, error);
+        }
+    }
+
     async restoreTrashItem(item, payload) {
         const prefab = item.kind === 'prefab' ? normalizeAnyPrefab(payload?.prefab) : null;
         if (!prefab) return null;
         if (this.get(prefab.id)) throw new Error('This Prefab is already in the library');
+        if (payload.history) {
+            if (!this.history) throw new Error('Version history is not running, so this stays in Trash');
+            await this.history.restore(prefab.id, payload.history);
+            if (this.get(prefab.id)) throw new Error('This Prefab is already in the library');
+        }
         const named = (name) => this.templates.some((entry) => entry.name === name);
         if (named(prefab.name)) prefab.name = restoredName(prefab.name, named);
         this.templates.push(prefab);
         try {
-            await this._changed({ throwOnFailure: true });
+            await this._changed(null, '', { throwOnFailure: true });
         } catch (error) {
             this.templates = this.templates.filter((entry) => entry !== prefab);
             this._notifyChanged();
+            await this._dropHistory(prefab.id);
             throw error;
         }
         return { message: `Restored the Prefab “${prefab.name}”` };
@@ -2440,24 +2578,27 @@ export class ObjectTemplateManager {
         }
         if (!beforeById.size) return false;
         const remaining = status.overrides.filter((override) => !selected.includes(override));
-        await this._changed();
+        const afterById = new Map([...beforeById.keys()].map((id) => [id, cloneJSON(this.get(id))]));
+        await this._changed([...afterById.values()], 'Applied instance overrides');
         const overridesByInstance = new Map([[status.instanceId, remaining]]);
         for (const definitionId of beforeById.keys()) {
             await this.reconcileDefinitionInstances(definitionId, { overridesByInstance });
         }
-        const afterById = new Map([...beforeById.keys()].map((id) => [id, cloneJSON(this.get(id))]));
-        const restoreDefinitions = async (snapshots) => {
+        const restoreDefinitions = async (snapshots, message) => {
+            const restored = [];
             for (const [id, snapshot] of snapshots) {
                 const index = this.templates.findIndex((item) => item.id === id);
-                if (index >= 0) this.templates[index] = normalizePrefabDefinition(snapshot);
+                if (index < 0) continue;
+                this.templates[index] = normalizePrefabDefinition(snapshot);
+                restored.push(this.templates[index]);
             }
-            await this._changed();
+            await this._changed(restored, message);
             for (const id of snapshots.keys()) await this.reconcileDefinitionInstances(id);
         };
         this.grid.modules.get('core.ui')?.api?.registerUndo?.({
             label: 'apply prefab override',
-            undo: () => restoreDefinitions(beforeById),
-            redo: () => restoreDefinitions(afterById)
+            undo: () => this._track(() => restoreDefinitions(beforeById, 'Undid instance overrides')),
+            redo: () => this._track(() => restoreDefinitions(afterById, 'Reapplied instance overrides'))
         });
         return true;
     }

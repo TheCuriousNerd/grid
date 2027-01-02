@@ -3,6 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { TrashManager, TRASH_FILE, TRASH_RETENTION_MS } from '../src/modules/core/storage/TrashManager.js';
+import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import { LocalGridStore, MemoryGridStoreDriver } from '../src/core/LocalGridStore.js';
 import { restoredName } from '../src/modules/core/storage/restoredName.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import { ObjectTemplateManager } from '../src/modules/core/inventory/ObjectTemplateManager.js';
@@ -18,7 +20,7 @@ function harness({ now } = {}) {
     const modules = new Map();
     const storage = {
         files, blobs, failSave: false, unreadable: false,
-        async _readFileResult(name) {
+        async readFileResult(name) {
             if (this.unreadable) return { ok: false, content: null };
             return { ok: true, content: structuredClone(files.get(name) ?? null) };
         },
@@ -63,6 +65,25 @@ test('the copy is saved and readable before the original is removed', async () =
     }), true);
     assert.deepEqual(seen.assets, [{ hash: HASH, name: 'photo.png' }]);
     assert.deepEqual(h.events.map(([name]) => name), ['trash:changed', 'trash:moved']);
+});
+
+test('Trash works on the storage Grid really uses', async (t) => {
+    const { window } = globalThis;
+    globalThis.window = { location: new URL('http://localhost:312/') };
+    t.after(() => { globalThis.window = window; });
+    const h = harness();
+    const storage = new StorageManager(h.grid);
+    storage._local = new LocalGridStore(new MemoryGridStoreDriver());
+    await storage._local.open();
+    h.modules.set('test.owner', { api: { restoreTrashItem: async (item, payload) => ({ message: payload.text }) } });
+    const trash = new TrashManager(h.grid, storage);
+    assert.equal(await trash.load(), true);
+    assert.equal(await trash.discard(entry(), async () => true), true);
+
+    const reopened = new TrashManager(h.grid, storage);
+    await reopened.load();
+    assert.equal((await reopened.restore(reopened.list()[0].id)).message, 'hello');
+    assert.deepEqual(reopened.list(), []);
 });
 
 test('nothing is removed when Trash cannot keep a copy', async () => {

@@ -274,6 +274,7 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             return () => ipcRenderer.removeListener('grid:window-preferences-changed', handler);
         }
     }),
+    importHistoryRepository: () => ipcRenderer.invoke('grid:history-repository'),
     folders: Object.freeze({
         status: () => ipcRenderer.invoke('grid:folder-access', { action: 'status' }),
         setAsk: ask => ipcRenderer.invoke('grid:folder-access', { action: 'set-ask', ask })

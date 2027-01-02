@@ -23,7 +23,7 @@ and [roadmap](../ROADMAP.md) before sharing a project or planning an integration
 | Topic | Guides |
 | --- | --- |
 | Input and navigation | [Input devices](./INPUT_DEVICES.md), [Mobile controls](./MOBILE_CONTROLS.md), [Flatland](./FLATLAND.md), [WebXR](./WEBXR.md), [Pointer tools](./POINTER_TOOLS.md) |
-| World authoring | [Objects and components](./OBJECT_COMPONENTS.md), [Physics](./PHYSICS.md), [Navigation and AI](./NAVIGATION_AI.md), [Cameras and timelines](./ANIMATION_TIMELINES.md), [Model Graph](./MODEL_GRAPH.md) (in progress) |
+| World authoring | [Objects and components](./OBJECT_COMPONENTS.md), [Physics](./PHYSICS.md), [Navigation and AI](./NAVIGATION_AI.md), [Cameras and timelines](./ANIMATION_TIMELINES.md), [Model Graph](./MODEL_GRAPH.md) (in progress), [Layer and Prefab history](./LAYER_SOURCE_CONTROL.md) |
 | Presentation | [Audio, rendering, and world UI](./AUDIO_RENDERING_WORLD_UI.md), [VFX and shaders](./VFX_AND_SHADERS.md), [Widgets](./WIDGET_SYSTEM.md), [Icons](./ICONS.md) |
 | Profiles and avatars | [Identity discs](./IDENTITY_DISCS.md), [VRM avatars](./VRM_AVATARS.md) |
 | Shared surfaces and output | [Shared browser](./SHARED_BROWSER.md), [Screen sharing](./SCREEN_SHARING.md), [Broadcast](./BROADCAST.md) |

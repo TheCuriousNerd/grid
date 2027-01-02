@@ -67,6 +67,7 @@ import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
 import { createBroadcastOutputManager } from './broadcast-output.js';
 import { installMainWindowOpenHandler } from './main-window-open.js';
+import { registerHistoryRepository } from './history-repository.js';
 import { registerFolderAccess } from './folder-access.js';
 import { gridApplicationMenuTemplate, registerGridWindowControls } from './grid-window-controls.js';
 
@@ -587,6 +588,9 @@ ipcMain.handle('grid:release-update', async (event, payload = {}) => {
 });
 
 app.whenReady().then(async () => {
+    registerHistoryRepository({
+        ipcMain, auth: authorizedGridWindow, dialog, generation: gridWindowGeneration, home: app.getPath('home'), dataDir
+    });
     registerFolderAccess({
         ipcMain,
         session: session.defaultSession,

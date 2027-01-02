@@ -107,7 +107,7 @@ export class TrashManager {
     }
 
     async _read() {
-        const result = await this.storage._readFileResult(TRASH_FILE);
+        const result = await this.storage.readFileResult(TRASH_FILE);
         const content = result?.content;
         if (!result?.ok) {
             this.readable = false;

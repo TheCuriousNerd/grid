@@ -5,6 +5,7 @@ import {
 } from '../ui/ListSelection.js';
 import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
 import { planBatchPlacement } from '../entities/BatchPlacement.js';
+import { importHistoryBackup, describeImport, saveHistoryBackup } from '../ui/HistoryBackup.js';
 import { renderIconValue } from '../ui/icons/GridIcon.js';
 
 function templateIcon(type) {
@@ -63,7 +64,7 @@ export class ObjectTemplatePane {
             Object.assign(state, changes);
             this.render(pane);
         };
-        const menu = makeListMenuButton(this.grid, () => listViewMenuItems({
+        const menu = makeListMenuButton(this.grid, () => [...listViewMenuItems({
             sorts: [['name', 'Name'], ['type', 'Type'], ['recent', 'Recent']],
             sortBy: state.sortBy,
             descending: state.sortDirection === 'desc',
@@ -71,7 +72,7 @@ export class ObjectTemplatePane {
             setSort: (sortBy) => apply({ sortBy }),
             setDescending: (value) => apply({ sortDirection: value ? 'desc' : 'asc' }),
             setView: (view) => apply({ view })
-        }));
+        }), { separator: true }, ...this._backupMenuItems(pane)]);
         toolbar.append(search, menu);
         pane._templateToolbar = { search, menu };
 
@@ -207,6 +208,23 @@ export class ObjectTemplatePane {
         summary.textContent = selected ? `${base} · ${selected} selected` : base;
     }
 
+    // Also in the toolbar menu: an iPhone has no way to right-click.
+    _backupMenuItems(pane) {
+        const selected = this._selectedTemplates(pane);
+        const [template] = selected;
+        return [
+            ...(selected.length === 1 && this.manager.history?.getRefs(template.id)?.head ? [{
+                label: `Back Up “${template.name}”…`,
+                icon: 'grid:download',
+                action: () => this._backUp(template)
+            }] : []),
+            { label: 'Import Backup…', icon: 'grid:upload', action: () => this._importBackup() },
+            ...(globalThis.gridDesktop?.importHistoryRepository ? [{
+                label: 'Open Git Checkout…', icon: 'grid:upload', action: () => this._importBackup(true)
+            }] : [])
+        ];
+    }
+
     _showListMenu(event, pane) {
         const listed = this._listedIds(pane).length;
         const selected = pane._templateState?.selection?.size || 0;
@@ -224,7 +242,9 @@ export class ObjectTemplatePane {
                     icon: 'grid:grid',
                     disabled: !selected,
                     action: () => this.clearSelection(pane)
-                }
+                },
+                { separator: true },
+                ...this._backupMenuItems(pane)
             ]);
     }
 
@@ -514,6 +534,11 @@ export class ObjectTemplatePane {
                         icon: 'grid:close',
                         action: () => this._clearThumbnail(template)
                     }] : []),
+                    ...(this.manager.history?.getRefs(template.id)?.head ? [{
+                        label: 'Back Up…',
+                        icon: 'grid:download',
+                        action: () => this._backUp(template)
+                    }] : []),
                     { separator: true },
                     {
                         label: 'Delete Prefab',
@@ -655,6 +680,89 @@ export class ObjectTemplatePane {
         input.addEventListener('blur', () => void finish(true));
         input.focus();
         input.select();
+    }
+
+    async _backUp(template) {
+        const { signal } = this._confirmationLifetime;
+        const notify = (message) => this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 4500);
+        try {
+            const saved = await saveHistoryBackup(
+                this.grid, (options) => this.manager.history.exportRepository(template.id, options), signal
+            );
+            if (saved) notify(`Saved ${saved}`);
+        } catch (error) {
+            notify(error?.message || 'Could not back up this Prefab');
+        }
+    }
+
+    // Shows what arrived, then adds it, or records it as the newest version of
+    // the same Prefab when that is already here.
+    async _importBackup(repository = false) {
+        const { signal } = this._confirmationLifetime;
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        const history = this.manager.history;
+        if (!history) return;
+        let result = null;
+        let adopting = false;
+        try {
+            result = await importHistoryBackup(this.grid, signal, repository,
+                (file, options) => history.importFile(file, options));
+            if (!result || signal.aborted) return;
+            const stored = await history.definitionAt(result.head);
+            if (!stored) throw new Error('This backup holds no Prefab this version of Grid can open');
+            const access = await history.store.inspectAccess(result.head);
+            const existing = this.manager.get(stored.id);
+            // Definitions can be edited in place, including legacy objects
+            // without a revision counter. Compare the approved contents too.
+            const approved = JSON.stringify(existing);
+            const assertCurrent = () => {
+                const current = this.manager.get(stored.id);
+                if (signal.aborted || current !== existing || JSON.stringify(current) !== approved) {
+                    throw new Error('That Prefab changed while you were deciding. Import it again.');
+                }
+            };
+            const accepted = await ui()?.confirm?.({
+                title: existing ? 'Replace this Prefab?' : 'Add this Prefab?',
+                message: `“${stored.name}”. ${describeImport(result)}.\n\n`
+                    + (access.level === 'view'
+                        ? `It uses newer versions of ${access.missing.join(', ')}. Those parts may not run here.\n\n`
+                        : '')
+                    + (existing
+                        ? `You already have “${existing.name}”. Its content is replaced and linked copies update; `
+                            + 'how it is now stays in its history.'
+                        : 'It is added to your Prefabs.'),
+                confirmLabel: existing ? 'Replace Prefab' : 'Add Prefab',
+                signal
+            });
+            if (accepted === true && !signal.aborted) {
+                assertCurrent();
+                if (existing) {
+                    if (!await history.revert(stored.id, result.head, {
+                        incoming: true, importId: result.importId, assertCurrent
+                    })) {
+                        throw new Error('Could not replace that Prefab');
+                    }
+                } else {
+                    adopting = true;
+                    const added = await history.adoptImported(result.head, { importId: result.importId });
+                    adopting = false;
+                    if (!added.ok) throw new Error(added.reason === 'invalid-dependencies'
+                        ? `${added.message}. Check the base and nested Prefabs before importing again.`
+                        : 'This Prefab could not be added here');
+                }
+                ui()?.showNotification?.(`${existing ? 'Replaced' : 'Added'} ${stored.name}`, 3500);
+            }
+        } catch (error) {
+            ui()?.showNotification?.(error?.message || 'Could not import that backup', 4500);
+        } finally {
+            // Nothing else lists these, so a declined import must not linger.
+            // A failed adoption still needs its pending refs for a retry.
+            for (const { head, importId } of adopting ? [] : history.listIncoming()) {
+                if (result && (result.importId ? importId === result.importId : head === result.head)) {
+                    await history.discardIncoming(head, importId).catch(() => {});
+                }
+            }
+        }
     }
 
     async _delete(template) {

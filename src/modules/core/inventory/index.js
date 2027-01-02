@@ -2,6 +2,7 @@
 import { InventoryManager } from './InventoryManager.js';
 import { InventoryWindow } from './InventoryWindow.js';
 import { PrefabManager } from './ObjectTemplateManager.js';
+import { PrefabHistoryManager } from './PrefabHistoryManager.js';
 import { disposePrefabThumbnailRenderer } from './PrefabThumbnail.js';
 
 /**
@@ -19,6 +20,13 @@ export default {
         this.templateManager = new PrefabManager(grid);
         await this.templateManager.init(ctx?.previousState);
 
+        // Commit-backed Prefab history, sharing the layer-history object store.
+        // Attached to the manager so every mutation records itself; the
+        // twenty-snapshot ring keeps being written as the rollback projection.
+        this.prefabHistory = new PrefabHistoryManager(grid, this.templateManager);
+        await this.prefabHistory.init(ctx?.previousState);
+        this.templateManager.history = this.prefabHistory;
+
         this.window = new InventoryWindow(grid, this.manager, this.templateManager);
         this.window.init();
 
@@ -30,6 +38,9 @@ export default {
             this.manager.collectHashes(keep);
             if (!this.templateManager?.loaded) return null;
             this.templateManager.collectHashes(keep);
+            // Prefab history reaches definition snapshots and their assets that
+            // the live library no longer names. Unread refs veto, like layers.
+            return this.prefabHistory?.store.collectForGC(keep) ?? null;
         });
 
         // Live-react to the Cyberdeck → Settings → General → Inventory toggle
@@ -55,6 +66,7 @@ export default {
             'openPrefabs',
             'restoreTrashItem',
             'createPrefab',
+            'createPrefabFromSelection',
             'buildPrefabRecords',
             'instantiatePrefab',
             'instantiateLinkedPrefab',
@@ -73,6 +85,20 @@ export default {
             'renamePrefab',
             'removePrefab',
             'canCreatePrefab',
+            'getPrefabHistory',
+            'findPrefabRevisionCommit',
+            'inspectPrefabPreservation',
+            'listPrefabCommits',
+            'diffPrefabCommit',
+            'diffPrefabRevisions',
+            'diffPrefabInstancePull',
+            'revertPrefabToCommit',
+            'mergePrefabFromBase',
+            'exportPrefabRepository',
+            'importPrefabBackupFile',
+            'listIncomingPrefabs',
+            'adoptImportedPrefab',
+            'discardIncomingPrefab',
             // Compatibility aliases for modules built against the original
             // Object Template vocabulary.
             'openTemplates',
@@ -91,8 +117,11 @@ export default {
         await this.templateManager.reconcileOutdatedInstances();
     },
 
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
         this.window?.destroy?.();
+        this.window = null;
+        // Everything below runs in one go, after the last Prefab write.
+        await this.prefabHistory?.close();
         this.manager?.destroy?.();
         this.templateManager?.destroy?.();
         // The preview renderer owns a GL context that outlives this module
@@ -111,12 +140,14 @@ export default {
                 prefabs,
                 // Older module definitions only know this state key. Keeping
                 // it also makes a failed reload safe to roll back.
-                templates: rollbackTemplates
+                templates: rollbackTemplates,
+                // Live refs, not a re-read. Nothing writes to them any more.
+                ...(this.prefabHistory?.captureState?.() || {})
             }
             : null;
-        this.window = null;
         this.manager = null;
         this.templateManager = null;
+        this.prefabHistory = null;
         if (state) return state;
     },
 
@@ -201,6 +232,15 @@ export default {
             return await this.templateManager?.createFromEntity(entity, name, options);
         },
 
+        async createPrefabFromSelection(entityIds, name = null) {
+            const entities = this.grid.modules.get('core.entities')?.api;
+            const selected = [...new Set(entityIds)].map(id => entities?.get?.(id));
+            if (selected.length < 2 || selected.some(entity => !entity)) {
+                throw new Error('Select at least two available objects');
+            }
+            return await this.templateManager?.createFromEntity(selected, name);
+        },
+
         // Placeable records for a definition built on the fly rather than
         // stored in the library. Used by model unpack, which replaces an
         // object with the graph instead of placing a new one.
@@ -283,6 +323,75 @@ export default {
 
         async removePrefab(prefabId) {
             return await this.templateManager?.remove(prefabId);
+        },
+
+        // --- Prefab history ---
+        // Commit-backed definition history on the layer-history object store:
+        // durable past the twenty-snapshot ring, deduplicated, diffable, and
+        // publishable with per-commit author signatures.
+        getPrefabHistory(prefabId) {
+            return this.prefabHistory?.getRefs(prefabId) || null;
+        },
+
+        async findPrefabRevisionCommit(id, revision) {
+            const version = await this.prefabHistory?.store.findRevision(id, revision);
+            return version?.hash ?? null;
+        },
+
+        async inspectPrefabPreservation(hash) {
+            return await this.prefabHistory?.store.inspectPreservation(hash) ?? null;
+        },
+
+        async listPrefabCommits(prefabId, options = {}) {
+            return await this.prefabHistory?.listCommits(prefabId, options) || [];
+        },
+
+        async diffPrefabCommit(commitHash, baseHash) {
+            return await this.prefabHistory?.diffCommit(commitHash, baseHash) || null;
+        },
+
+        // What a linked instance pinned at `fromRevision` would receive.
+        async diffPrefabRevisions(prefabId, fromRevision, toRevision = null) {
+            return await this.prefabHistory?.diffRevisions(
+                prefabId, fromRevision, toRevision
+            ) || null;
+        },
+
+        // What reconciling an out-of-date linked instance would bring it.
+        async diffPrefabInstancePull(instanceOrEntityId) {
+            return await this.prefabHistory?.pullDiff(instanceOrEntityId) || null;
+        },
+
+        async revertPrefabToCommit(prefabId, commitHash) {
+            return await this.prefabHistory?.revert(prefabId, commitHash);
+        },
+
+        // Three-way merge a variant with its base's newer revisions.
+        async mergePrefabFromBase(prefabId, options = {}) {
+            return await this.prefabHistory?.mergeFromBase(prefabId, options)
+                || { ok: false, reason: 'unavailable' };
+        },
+
+        // A Prefab's history as a zipped Git repository, and back.
+        async exportPrefabRepository(prefabId, options = {}) {
+            return await this.prefabHistory?.exportRepository(prefabId, options);
+        },
+
+        async importPrefabBackupFile(file, options) {
+            return await this.prefabHistory?.importFile(file, options);
+        },
+
+        listIncomingPrefabs() {
+            return this.prefabHistory?.listIncoming() || [];
+        },
+
+        async adoptImportedPrefab(commitHash, options = {}) {
+            return await this.prefabHistory?.adoptImported(commitHash, options)
+                || { ok: false, reason: 'unavailable' };
+        },
+
+        async discardIncomingPrefab(head) {
+            return await this.prefabHistory?.discardIncoming(head);
         },
 
         canCreatePrefab(entity) {

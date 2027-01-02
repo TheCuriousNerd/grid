@@ -645,7 +645,7 @@ test('multi-object Prefabs capture a parent-first local graph and keep a rollbac
     assert.equal(payload.templates[0].data.components.some((component) =>
         component.type === 'parent-attachment'), false);
 
-    const reloadState = CoreInventory.onUnload.call({
+    const reloadState = await CoreInventory.onUnload.call({
         window: { destroy() {} },
         manager: { items: [], prefs: {}, destroy() {} },
         templateManager: manager
@@ -1293,7 +1293,7 @@ test('Prefab hot-reload state accepts both names and retains the rollback key', 
         manager: { items: [], prefs: {}, destroy() {} },
         templateManager: manager
     };
-    const state = CoreInventory.onUnload.call(context, null, { reloading: true });
+    const state = await CoreInventory.onUnload.call(context, null, { reloading: true });
     assert.equal(state.prefabs, prefabs);
     assert.equal(state.templates, prefabs,
         'the legacy key remains available if a reload rolls back to older code');
@@ -1990,4 +1990,66 @@ test('a Prefab is named after the label someone gave the object', () => {
     assert.equal(capture({ displayLabel: '  ', name: 'Ball' }), 'Ball');
     assert.equal(capture({}), 'sphere');
     assert.equal(capture({ displayLabel: 'Moon' }, { name: 'Chosen' }), 'Chosen');
+});
+
+test('the Prefab toolbar menu offers backups to people who cannot right-click', () => {
+    const recorded = new Set(['a']);
+    const pane = Object.create(ObjectTemplatePane.prototype);
+    pane.manager = { history: { getRefs: (id) => (recorded.has(id) ? { head: 'h' } : null) } };
+    let selected = [];
+    pane._selectedTemplates = () => selected;
+    const labels = () => pane._backupMenuItems({}).map(({ label }) => label);
+
+    assert.deepEqual(labels(), ['Import Backup…']);
+    selected = [{ id: 'a', name: 'Lamp' }];
+    assert.deepEqual(labels(), ['Back Up “Lamp”…', 'Import Backup…']);
+    selected = [{ id: 'b', name: 'No history' }];
+    assert.deepEqual(labels(), ['Import Backup…']);
+    selected = [{ id: 'a', name: 'Lamp' }, { id: 'b', name: 'Two' }];
+    assert.deepEqual(labels(), ['Import Backup…']);
+});
+
+test('drag selection saves exactly the selected objects as one placeable graph without editing the originals', async () => {
+    const { grid, calls, activeIds, modules } = managerHarness();
+    const root = hierarchyEntity('parent', 'Frame', {
+        position: { x: 1, y: 2, z: 3 }, rotation: { x: 0, y: Math.PI / 2, z: 0 }
+    });
+    const child = hierarchyEntity('child', 'Handle', { components: [{
+        id: 'child-parent', type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: root.id, localY: 1 }
+    }] });
+    const outside = hierarchyEntity('outside', 'Outside', { components: structuredClone(child.data.components) });
+    const loose = hierarchyEntity('loose', 'Lamp', {
+        position: { x: 5, y: 4, z: 8 }, scale: { x: 2, y: 2, z: 2 }
+    });
+    const all = [root, child, loose, outside];
+    const before = structuredClone(all);
+    for (const member of all) activeIds.add(member.id);
+    modules.set('core.entities', { api: {
+        get: id => all.find(member => member.id === id), getAll: () => all, getTypes: () => ['core:cube']
+    } });
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    const capture = ids => CoreInventory.api.createPrefabFromSelection.call({ grid, templateManager: manager }, ids);
+    const saved = await capture(['child', 'parent', 'loose']);
+    assert.equal(saved.nodes[0].data.name, 'Frame');
+    assert.equal(saved.nodes.length, 3);
+    assert.deepEqual(all, before);
+    await manager.instantiate(saved.id, { x: 10, y: 10, z: 10 });
+    assert.equal(calls.graphs.length, 1);
+    const [frame, handle, lamp] = calls.graphs[0].records;
+    for (const record of [handle, lamp]) {
+        assert.equal(record.data.components[0].properties.parentObjectId, frame.data.id);
+    }
+    assert.ok(Math.abs(lamp.data.position.x - 14) < 1e-6);
+    assert.ok(Math.abs(lamp.data.position.y - 12) < 1e-6);
+    assert.ok(Math.abs(lamp.data.position.z - 15) < 1e-6);
+    assert.equal(lamp.data.scale.y, 2);
+    await assert.rejects(capture(['parent', 'removed']), /available objects/);
+    activeIds.delete('loose');
+    await assert.rejects(capture(['parent', 'loose']), /context changed/);
+    activeIds.add('loose');
+    modules.set('core.permissions', { api: { can: () => false } });
+    await assert.rejects(capture(['parent', 'loose']), /copy permission/);
+    assert.equal(manager.templates.length, 1);
 });

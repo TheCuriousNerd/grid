@@ -854,6 +854,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Spaces & Layers',
         blurb: 'Navigate layers, save worlds, and configure space-wide components.',
         keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
+            'history', 'version', 'backup', 'back up', 'git', 'github', 'gitea', 'checkpoint', 'branch',
             'snapshot', 'load', 'restore', 'access', 'permission', 'private', 'public', 'friends',
             'viewer', 'editor', 'admin', 'lighting', 'skybox', 'ambient audio', 'space component',
             'grid', 'floor', 'background', 'timer', 'state machine'],
@@ -881,10 +882,68 @@ const BUILT_IN_HELP_PAGES = [
             <p>Anyone can create and delete their own saves, including while visiting another user's space.
             Only the owner of the active personal layer can load one: loading replaces every object in that
             layer for everyone currently there, while people stay connected. The Load button asks for a second
-            confirmation because this replacement is destructive.</p>
+            confirmation. The objects it replaces stay in a checkpoint under
+            <strong>Layers → History</strong>. Saving over a save keeps the old one there too, or in
+            <strong>Trash</strong> if it did not come from a layer of yours.</p>
             <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
             as the starting point for the active layer. Preview images are embedded in exported save files and
             automatically cropped and compressed to a small fixed budget.</p>
+            <h3>Version history and backups</h3>
+            <p><em>Preview:</em> version history is new and may still change. Keep another copy, such as a world save,
+            of anything important.</p>
+            <p>Open <strong>Space Map → Layers → History</strong> to record versions of a layer, see what
+            changed, and go back. <strong>Checkpoints</strong> are recorded for you when you save or load a
+            world, or replace unrecorded changes; older ones are cleared unless you choose <em>Keep</em>.</p>
+            <p><strong>Branches &amp; sharing → Back up…</strong> saves the layer as a zipped Git repository. Unzip it
+            and add the folder to GitHub Desktop, or any Git tool, to keep it on GitHub, Gitea or another Git
+            service.</p>
+            <ul>
+                <li><strong>All recorded versions and branches</strong> leaves out automatic checkpoints. It includes
+                objects you have since deleted, so use a private repository unless you mean to share them.</li>
+                <li><strong>Current version only</strong> is a copy to share, without the past. It cannot be added to
+                another backup, so give it a new, empty repository.</li>
+            </ul>
+            <p>Create the repository without a README or other starting files, or Git will refuse the first upload.</p>
+            <p>To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
+            To continue your existing layer, record local changes first and choose <strong>Merge</strong>.</p>
+            <p>To work back and forth with Git, commit your edits in a clone and zip the whole folder,
+            including the hidden <code>.git</code> directory. Import that ZIP. Back up all recorded versions
+            to keep the original Git commits, emails, and tracked files. Unzip into a fresh folder and
+            push normally. If other people pushed meanwhile, fetch and merge first. A website’s
+            <em>Download ZIP</em> contains only the latest files.</p>
+            <p>Only committed changes travel with a repository. Full backups include tags, notes and
+            remote-tracking refs. A detached checkout stays detached. Create a branch before pushing.
+            Desktop users can choose <strong>Open Git…</strong> or <strong>Open Git Checkout…</strong>
+            for linked worktrees and partial clones. This requires Git. Review the shared folder and
+            origin before allowing access. Grid works from a copy and leaves your checkout alone.</p>
+            <p>Full backups keep the original Git object format, SHA-1 or SHA-256. Use the same
+            format on the destination. The desktop picker can open linked reftable worktrees with
+            a compatible Git installation.</p>
+            <p>To transfer history offline, choose a <strong>Git bundle</strong>. Choose a portable
+            bundle ZIP to keep the active branch, symbolic refs and available LFS files. Keep the full
+            base backup with any incremental bundle. Grid asks for the base when you import it.
+            A standard bundle may leave the active branch ambiguous. Check it before editing.</p>
+            <p>Grid keeps verified Git LFS files in repository and portable bundle ZIPs. Check the count before sharing.
+            Use <code>git lfs fetch --all</code> in your clone and import again to supply missing files.
+            To start tracking assets, choose the current version in a new Git LFS repository or
+            commit the tracking rules in Git. After extraction, run <code>git lfs install --local</code>
+            and <code>git lfs checkout</code>. Upload LFS files before pushing the branches.</p>
+            <p>A shallow clone keeps its history boundary. If a comparison or merge needs older versions,
+            import a ZIP of a deeper clone. Your current branch stays where it is. Symbolic links appear
+            as text in the ZIP. Submodules retain their pinned commits and start as empty directories.
+            Grid never follows links or downloads submodules. Review <code>.gitmodules</code> before
+            initializing them in Git.</p>
+            <p>To work on someone else's layer, visit it and choose <strong>Fork</strong> in its History. Change your
+            copy, record a version, and send them a backup of it. When they import it and choose
+            <strong>Merge</strong>, your changes land on their objects and theirs stay.</p>
+            <p>Prefabs have <strong>Back Up…</strong> in their right-click menu, and
+            <strong>Import Backup…</strong> when you right-click empty space in the Prefabs tab. On a touch screen,
+            tap the Prefab, then the <strong>⋮</strong> button beside the search box.</p>
+            <p>Versions made with a newer Grid are listed with a warning. If only some parts are newer, you can
+            still open the version as a new layer.</p>
+            <p>Keep separate backups of linked Prefabs. Import bases and nested Prefabs before the
+            definitions that use them. The backup dialog lists missing or oversized files. Keep their
+            originals too, especially for files that Grid references on your computer.</p>
             <h3>Visiting</h3>
             <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,
             revokes your rule, removes you as a friend, or blocks you while you are visiting, you return to
@@ -1304,6 +1363,10 @@ const BUILT_IN_HELP_PAGES = [
             while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
             warn about excluded descendants, and flag links that still target an outside object's stable ID.
             Outside links are preserved by default and may be unresolved in another space.</p>
+            <p>To save several objects together, drag a selection around them, right-click one and choose
+            <strong>Save as Prefab</strong>. Only selected objects are included. The clicked object (or its
+            highest selected parent) anchors the group. Separate objects attach to that anchor in the copy.
+            The originals stay in place. You need copy permission for every selected object.</p>
             <p>Saving a Prefab also captures a small rendered <strong>preview</strong> of the objects it
             stored, and a card shows it in place of the type icon. A Prefab from an older library grows one
             the first time you place it. Right-click a card and choose <strong>Update Preview</strong> to
