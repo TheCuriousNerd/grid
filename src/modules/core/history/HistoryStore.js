@@ -17,7 +17,7 @@ import {
 } from './History.js';
 import { captureContext, dependenciesOf } from './HistoryMetadata.js';
 import { originalEntityId } from './HistoryMerge.js';
-import { validGitBranch } from './GitFormat.js';
+import { checkGitRefs, validGitBranch } from './GitFormat.js';
 import { combineGitRefs, gitFormatFor, deepenGitOrigins, gitAncestry, readGitOrigins } from './GitOrigins.js';
 import { HistoryBackups } from './HistoryBackups.js';
 import { checkGitMerge, GIT_IMPORT_MAX_BRANCHES, exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
@@ -1203,6 +1203,12 @@ export class HistoryStore {
         const next = mutate(previousEntry ? { ...previousEntry } : null);
         if (!next) return false;
 
+        // Validate additions as a set. Leave deletion available to repair
+        // case or file/directory conflicts saved by an earlier build.
+        const names = Object.keys(next.branches);
+        if (names.some(name => !Object.hasOwn(previousEntry?.branches || {}, name))) {
+            checkGitRefs(names.map(name => 'refs/heads/' + name));
+        }
         const roots = await this._gitRootsFor(next, importedHeads, [], importId);
         if (roots.length) next.gitOrigins = roots;
         else delete next.gitOrigins;

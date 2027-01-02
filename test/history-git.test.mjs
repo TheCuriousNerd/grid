@@ -2414,3 +2414,16 @@ test('closing during the backup log write leaves attachment choices open', async
     local.blobs.set(local.hash, LOST);
     assert.notEqual((await backUp(await createStore(local))).tip, prepared.tip);
 });
+
+test('new branches must remain exportable together with existing refs', async () => {
+    const { store } = await sampleHistory();
+    const before = store.getLayerRefs(0);
+    for (const name of ['MAIN', 'main/topic']) {
+        await assert.rejects(store.createBranch(0, name), /Conflicting Git refs/);
+        await assert.rejects(store.setHead(0, { commit: before.head, branch: name }), /Conflicting Git refs/);
+        assert.deepEqual(store.getLayerRefs(0), before);
+    }
+    await store.createBranch(0, 'work/topic');
+    await assert.rejects(store.createBranch(0, 'work'), /Conflicting Git refs/);
+    assert.ok((await store.exportRepository(0)).bytes.length);
+});
