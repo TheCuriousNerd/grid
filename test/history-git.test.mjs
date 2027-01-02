@@ -1987,8 +1987,12 @@ test('linked and sparse checkout imports use the selected HEAD and ignore the in
         assert.equal(git(out, 'ls-files', 'unsaved.txt'), '');
         assert.equal(git(linked, 'status', '--porcelain'), status);
         assert.equal(git(out, 'fsck', '--strict', '--full'), '');
-        fs.writeFileSync(path.join(linked, '.git'), 'gitdir: ' + path.join(common, 'worktrees', 'absent'));
-        await assert.rejects(snapshotRepository(linked, { allowShared: async () => true }), /incomplete/);
+        // Git for Windows hides the worktree pointer. Create the broken
+        // fixture separately so we never need to overwrite that file.
+        const broken = path.join(path.dirname(repo), 'broken checkout');
+        fs.mkdirSync(broken);
+        fs.writeFileSync(path.join(broken, '.git'), 'gitdir: ' + path.join(common, 'worktrees', 'absent'));
+        await assert.rejects(snapshotRepository(broken, { allowShared: async () => true }), /incomplete/);
     });
 
 test('a partial checkout fetches only with consent, detects concurrent updates and reopens offline',
