@@ -1474,6 +1474,22 @@ test('failed asset resolution unregisters immediately and clears manager bookkee
         'later teardown must not unregister the failed reference a second time');
 });
 
+test('simultaneous component reads share storage work until a transfer completes', async () => {
+    const runtime = new ComponentRuntimeManager({ modules: { get: () => null } },
+        new ComponentRegistry(), { get: () => null }, { api: {} });
+    const asset = { hash: 'a'.repeat(64), mimeType: 'model/gltf-binary' };
+    let reads = 0;
+    const files = { api: { ensureBlob: async () => ++reads } };
+    const first = runtime._readComponentAsset(files, asset);
+    const duplicate = runtime._readComponentAsset(files, { ...asset });
+    assert.equal(reads, 1);
+    runtime.refreshAssets(asset.hash);
+    const fresh = runtime._readComponentAsset(files, asset);
+    assert.deepEqual(await Promise.all([first, duplicate, fresh]), [1, 1, 2]);
+    assert.equal(runtime.pendingAssetReads.size, 0);
+    runtime.destroy();
+});
+
 test('stale asset resolution cannot reuse a respawned component reference ID', async () => {
     const registry = new ComponentRegistry();
     const entities = new Map();

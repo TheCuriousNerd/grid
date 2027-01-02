@@ -66,37 +66,51 @@ export class ModelComponentRuntime {
 
         const files = this.context.grid.modules.get('core.files');
         const previewLimit = resolveModelPreviewLimit(files?.api?.getModelPreviewLimitBytes?.());
-        const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(null, asset);
-        if (this.destroyed) return;
-        const sourceSize = Number(authoritativeSize ?? asset.size);
-        if (Number.isFinite(sourceSize) && sourceSize > previewLimit) {
-            throw new Error(
-                `${asset.name || 'This model'} is larger than the ` +
-                `${Math.round(previewLimit / (1024 * 1024) * 10) / 10} MiB model preview limit`
-            );
-        }
-
-        const { blob, referenceId } = await this.context.resolveAsset(asset, 'asset');
-        this.referenceId = referenceId;
-        if (this.destroyed) {
-            this.context.releaseAsset(referenceId);
-            this.referenceId = null;
-            return;
-        }
-        const assets = this.context.grid.modules.get('core.assets');
-        if (!assets?.api?.acquireModelAsset) throw new Error('Model asset loading is unavailable');
         const vertexLimit = resolveModelVertexLimit(
             files?.api?.getPreviewLimits?.()?.modelMaxVertices);
-        const lease = await assets.api.acquireModelAsset(
-            asset.hash,
-            blob,
-            { name: asset.name, mimeType: asset.mimeType, maxSplats: vertexLimit }
-        );
+        // An installed module can supply a fresh, disposable model from the
+        // object's recipe. Keep the ordinary Model presentation and budgets.
+        const hooks = this.context.grid.hooks;
+        let lease = hooks?.has?.('model:local')
+            ? await hooks.first('model:local', this.object, component) : null;
         if (this.destroyed) {
             lease?.release?.();
-            this.context.releaseAsset(referenceId);
-            this.referenceId = null;
             return;
+        }
+        if (!lease?.model) {
+            const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(null, asset);
+            if (this.destroyed) return;
+            const sourceSize = Number(authoritativeSize ?? asset.size);
+            if (Number.isFinite(sourceSize) && sourceSize > previewLimit) {
+                throw new Error(
+                    `${asset.name || 'This model'} is larger than the ` +
+                    `${Math.round(previewLimit / (1024 * 1024) * 10) / 10} MiB model preview limit`
+                );
+            }
+
+            const { blob, referenceId } = await this.context.resolveAsset(asset, 'asset');
+            this.referenceId = referenceId;
+            if (this.destroyed) {
+                this.context.releaseAsset(referenceId);
+                this.referenceId = null;
+                return;
+            }
+            const assets = this.context.grid.modules.get('core.assets');
+            if (!assets?.api?.acquireModelAsset) throw new Error('Model asset loading is unavailable');
+            lease = await assets.api.acquireModelAsset(
+                asset.hash,
+                blob,
+                { name: asset.name, mimeType: asset.mimeType, maxSplats: vertexLimit }
+            );
+            if (this.destroyed) {
+                lease?.release?.();
+                this.context.releaseAsset(referenceId);
+                this.referenceId = null;
+                return;
+            }
+        } else if (Number(asset.size) > previewLimit) {
+            lease.release();
+            throw new Error('Model exceeds the model preview limit');
         }
         this.lease = lease;
         const model = lease?.model;
