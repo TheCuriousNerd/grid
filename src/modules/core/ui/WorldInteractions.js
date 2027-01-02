@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { pdfFallbackBlob } from '../files/pdfSource.js';
 import { mountPdfView } from './PdfView.js';
+import { boxSelectionVisibility } from './BoxSelectionVisibility.js';
 import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { canvasTextName, rewrittenTextProperties } from './CanvasText.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
@@ -8879,6 +8880,19 @@ export class WorldInteractions {
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
+        // A locked canvas surface can start a marquee even when its owner
+        // forbids edits. Leave placed-window headers and media clicks alone.
+        if (entity.data?.movementLocked === true && object && !mediaAction
+            && !this.grid.modules.get('core.scene')?.freeLookActive) {
+            this._onWorldMouseDown({ screenX, screenY, shift, clickSelection: true });
+            if (this.boxState) {
+                if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
+                    this._watchMediaToggleClick(entity, screenX, screenY);
+                }
+                return;
+            }
+        }
+
         if (!this._canSelectObjects() || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
@@ -9986,7 +10000,9 @@ export class WorldInteractions {
         // extend far beyond the object and should not enlarge its selection
         // target.
         const selectionPoint = new THREE.Vector3();
-        for (const entity of entities.api.getAll()) {
+        const all = entities.api.getAll();
+        const visible = boxSelectionVisibility(all, activeCamera);
+        for (const entity of all) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
             if (!this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
@@ -10000,11 +10016,8 @@ export class WorldInteractions {
             const sx = (v.x + 1) / 2 * window.innerWidth;
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
-
-            if (entity.data?.movementLocked === true) {
-                if (toggle && this.selection.has(entity.id)) this._deselect(entity.id);
-                continue;
-            }
+            if (entity.data?.movementLocked === true && !(toggle && this.selection.has(entity.id))) continue;
+            if (!visible(entity, v)) continue;
 
             if (toggle && this.selection.has(entity.id)) {
                 this._deselect(entity.id);

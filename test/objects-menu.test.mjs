@@ -6351,6 +6351,102 @@ test('shift box selection toggles selected objects while adding unselected objec
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
+test('a locked wall starts a marquee but shields hidden objects, including during Shift toggles', async t => {
+    const harness = createHarness(t);
+    window.innerWidth = window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(90, 1, 0.1, 100);
+    const scene = new THREE.Scene();
+    harness.modulesById.set('core.scene', { camera, scene });
+    const add = (id, x, z, width = 1) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, 3, 0.2));
+        mesh.position.set(x, 0, z);
+        scene.add(mesh);
+        const entity = { id, mesh, type: 'core:cube', data: {} };
+        harness.state.entities.push(entity);
+        t.after(() => { mesh.geometry.dispose(); mesh.material.dispose(); });
+        return entity;
+    };
+    const wall = add('wall', 0, -5, 4);
+    wall.data.movementLocked = true;
+    add('inside', -0.8, -3);
+    add('behind', 0, -10);
+    add('peeking', 3.9, -10, 2);
+    const api = harness.modulesById.get('core.entities').api;
+    api.get = id => api.getAll().find(e => e.id === id);
+    const wi = new WorldInteractions(harness.grid);
+    wi._canLocally = () => true;
+    const press = { entityId: wall.id, object: wall.mesh, screenX: 31, screenY: 36 };
+    await wi._onEntityMouseDown(press);
+    assert.ok(wi.boxState);
+    assert.equal(wi.dragState, null);
+    wi._onBoxMouseMove({ clientX: 80, clientY: 70 });
+    wi._onBoxMouseUp({ button: 0 });
+    assert.deepEqual([...wi.selection.keys()], ['inside', 'peeking']);
+
+    wall.mesh.visible = false;
+    wi._selectInRect(0, 0, 100, 100);
+    assert.ok(wi.selection.has('behind'));
+    wall.mesh.visible = true;
+    await wi._onEntityMouseDown({ ...press, shift: true });
+    assert.equal(wi.selection.size, 3);
+    wi._onBoxMouseMove({ clientX: 80, clientY: 70 });
+    wi._onBoxMouseUp({ button: 0 });
+    assert.deepEqual([...wi.selection.keys()], ['behind']);
+    wi._clearSelection();
+
+    wall.data.movementLocked = false;
+    wi._selectInRect(0, 0, 100, 100);
+    assert.ok(wi.selection.has('wall'));
+    assert.ok(wi.selection.has('behind'), 'unlocked surfaces allow selection through them');
+    wall.data.movementLocked = true;
+
+    wall.mesh.layers.set(1);
+    wi._selectInRect(0, 0, 100, 100);
+    assert.ok(!wi.selection.has('wall'));
+    assert.ok(wi.selection.has('behind'), 'a camera-excluded wall cannot block the view');
+    wall.mesh.layers.set(0);
+    wall.mesh.material.transparent = true;
+    wall.mesh.material.opacity = 0.3;
+    wi._selectInRect(0, 0, 100, 100);
+    assert.ok(wi.selection.has('behind'), 'objects remain visible through translucent glass');
+    assert.ok(!wi.selection.has('wall'));
+    wi._clearSelection();
+    await new Promise(resolve => setTimeout(resolve, 0));
+});
+
+test('overlapping attached parts select together until the front part is locked', t => {
+    const { parent, child, harness } = makeAttachedPair(t, 'back-part');
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
+    camera.position.z = 6;
+    const scene = new THREE.Scene();
+    scene.add(parent.mesh, child.mesh);
+    harness.modulesById.set('core.scene', { camera, scene });
+    const api = harness.modulesById.get('core.entities').api;
+    const wi = new WorldInteractions(harness.grid);
+    const attachment = child.data.components[0].properties;
+    Object.assign(attachment, { localX: 0, localZ: -2 });
+    const before = structuredClone(child.data.components);
+    const select = () => {
+        resolveAttachmentWorldMatrix(child, api).matrix.decompose(
+            child.mesh.position, child.mesh.quaternion, child.mesh.scale);
+        wi._selectInRect(0, 0, window.innerWidth, window.innerHeight);
+        return [...wi.selection.keys()];
+    };
+    assert.deepEqual(select(), [parent.id, child.id]);
+    assert.equal(child.mesh.position.z, -2);
+    parent.data.movementLocked = true;
+    assert.deepEqual(select(), [], 'the locked parent shields its attached child');
+    parent.rotation.y = Math.PI;
+    parent.mesh.rotation.copy(parent.rotation);
+    assert.deepEqual(select(), [child.id], 'the same child is selectable in front of the locked parent');
+    assert.deepEqual(child.data.components, before);
+    wi._clearSelection();
+    for (const { mesh } of [parent, child]) {
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+    }
+});
+
 test('world box selection follows the rendered object pose without using component bounds', async (t) => {
     const harness = createHarness(t);
     globalThis.window.innerWidth = 100;
