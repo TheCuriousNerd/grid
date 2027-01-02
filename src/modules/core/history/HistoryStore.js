@@ -1328,7 +1328,7 @@ export class HistoryStore {
     // Ancestors of a commit with their distance from it, so a merge base can
     // be chosen deterministically rather than by whichever parent came first.
     // There is no limit: stopping early would call two related histories unrelated.
-    async _ancestorDistances(commitHash) {
+    async _ancestorDistances(commitHash, visitEdge = null) {
         const distances = new Map();
         const queue = [[commitHash, 0]];
         while (queue.length > 0) {
@@ -1339,6 +1339,7 @@ export class HistoryStore {
             distances.set(hash, distance);
             const commit = await this._timelineCommit(hash);
             for (const parent of Array.isArray(commit?.parents) ? commit.parents : []) {
+                visitEdge?.(hash, parent);
                 queue.push([parent, distance + 1]);
             }
         }
@@ -1348,7 +1349,7 @@ export class HistoryStore {
     /**
      * The commit both sides descend from.
      *
-     * Chosen by smallest combined distance, with the hash as a tie-break, so a
+     * Among maximal common ancestors use combined distance, then hash, so a
      * criss-cross history that genuinely has several candidates still picks
      * the same one every time. Returns null when the two histories are
      * disjoint — a fork that had to write its own root commit is exactly that
@@ -1356,12 +1357,18 @@ export class HistoryStore {
      */
     async findMergeBase(ourHead, theirHead) {
         const ours = await this._ancestorDistances(ourHead);
-        const theirs = await this._ancestorDistances(theirHead);
+        // Every parent of a common commit is itself common and superseded.
+        // Mark direct edges during the second walk to cover the whole chain,
+        // even when a merge gives an older ancestor a much shorter path.
+        const superseded = new Set();
+        const theirs = await this._ancestorDistances(theirHead, (child, parent) => {
+            if (ours.has(child)) superseded.add(parent);
+        });
 
         let best = null;
         for (const [hash, distance] of ours) {
             const otherDistance = theirs.get(hash);
-            if (otherDistance === undefined) continue;
+            if (otherDistance === undefined || superseded.has(hash)) continue;
             const score = distance + otherDistance;
             if (!best || score < best.score || (score === best.score && hash < best.hash)) {
                 best = { hash, score };

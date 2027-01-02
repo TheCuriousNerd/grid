@@ -766,7 +766,8 @@ Histories that share neither a version nor an object are `unrelated`. Merging on
 only adds its objects, so `mergeLayerCommit` refuses until it is passed
 `allowUnrelated`, and the window asks first.
 
-The **merge base** is the commit both sides descend from, chosen by smallest
+The **merge base** excludes any common ancestor that has a newer common
+descendant. Among the remaining candidates Grid chooses the smallest
 combined distance with the hash as a tie-break so a criss-cross history picks
 the same base every time. When the histories are disjoint — exactly what
 happens when colliding IDs forced a fork to write its own root commit — the

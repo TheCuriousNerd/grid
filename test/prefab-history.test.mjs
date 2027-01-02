@@ -1168,3 +1168,27 @@ test('applying an override records its exact revision even when another edit ove
     assert.equal(redo.message, 'Reapplied instance overrides');
     assert.equal((await history.definitionAt(redo.hash)).nodes[0].data.color, 'blue');
 });
+
+test('a replacement and a revision during its write retain separate Prefab commits', async () => {
+    const { harness, manager, history } = await createManager();
+    const { id } = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, id, 'Restored');
+    const target = history.getRefs(id).head;
+    await promoteToGraph(manager, id, 'Before revert');
+    const storage = harness.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    let edit;
+    storage.saveFile = async (name, value) => {
+        if (name.startsWith('object_templates_') && !edit) {
+            edit = promoteToGraph(manager, id, 'Later');
+        }
+        return save(name, value);
+    };
+    assert.equal(await history.revert(id, target), true);
+    await edit;
+    const [later, replacement] = await history.listCommits(id);
+    assert.match(replacement.message, /^Reverted to/);
+    assert.equal((await history.definitionAt(replacement.hash)).nodes[0].data.name, 'Restored');
+    assert.equal(later.worldRevision, replacement.worldRevision + 1);
+    assert.equal((await history.definitionAt(later.hash)).nodes[0].data.name, 'Later');
+});

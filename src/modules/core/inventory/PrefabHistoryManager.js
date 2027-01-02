@@ -422,6 +422,7 @@ export class PrefabHistoryManager {
         };
         // A warning-only save can leave a durable history pointing to a
         // Prefab that disappears on reload. Publish only after the write.
+        const copied = editable ? structuredClone(normalized) : null;
         await this.templates._save({ throwOnFailure: true, onFailure: rollback });
         const upstream = {
             ownerPublicKey: commit?.authorPublicKey || null,
@@ -434,7 +435,7 @@ export class PrefabHistoryManager {
             // fork's own — and reverting to it would restore their definition
             // over ours. It gets its own root, with the lineage recorded beside
             // it so upstream revisions can still be merged in.
-            await this.record(normalized, `Copied from ${commitHash.slice(0, 8)}`);
+            await this.record(copied, `Copied from ${commitHash.slice(0, 8)}`);
             await this.store.setLineage(normalized.id, { upstream });
         } else {
             await this.store.adoptHistory(normalized.id, {
@@ -490,6 +491,7 @@ export class PrefabHistoryManager {
             throw error;
         }
 
+        const recordedDefinition = structuredClone(replacement);
         await this.templates._save({
             throwOnFailure: true,
             onFailure: () => {
@@ -498,7 +500,7 @@ export class PrefabHistoryManager {
             }
         });
         this.templates._notifyChanged();
-        const recorded = await this.record(replacement, message, incomingHead, importId);
+        const recorded = await this.record(recordedDefinition, message, incomingHead, importId);
         await this.templates.reconcileDefinitionInstances(replacement.id);
         if (incomingHead && !recorded?.committed) {
             throw new Error('The Prefab changed but its Git history could not be recorded. Keep the original backup.');

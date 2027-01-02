@@ -1236,7 +1236,7 @@ test('layer history survives a core.spaces hot reload without re-reading storage
 
     assert.equal(replacement.getLayerHistory(LAYER).head, result.hash);
     assert.equal(replacement.layerHistory.unreadable, false);
-    assert.equal(replacement._pendingAuthors.get(LAYER).get('cube-2'), VISITOR_KEY);
+    assert.equal(replacement._snapshotPendingAuthors(LAYER).authors[VISITOR_KEY][0], 'cube-2');
 });
 
 test('a refs document that could not be read is never overwritten by a commit', async () => {
@@ -3374,4 +3374,49 @@ test('a failed refs write removes the incomplete layer and allows a full retry',
     assert.equal(refs.head, head);
     assert.equal(refs.branch, 'side');
     assert.deepEqual(Object.keys(refs.branches).sort(), ['main', 'side']);
+});
+
+test('merge bases exclude older shared commits reached by shorter side branches', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    const put = async value => {
+        const { hash, text } = await encodeHistoryObject(value);
+        harness.blobs.set(hash, text);
+        return hash;
+    };
+    const tree = await put(treeObject({ entities: {} }));
+    const commit = (message, ...parents) => put(commitObject({ parents, tree, committedAt: 1, message }));
+    const old = await commit('old');
+    const shared = await commit('shared', old);
+    const tip = async name => commit(name,
+        await commit(name + '2', await commit(name + '1', shared)), await commit(name + ' side', old));
+    const ours = await tip('ours');
+    const theirs = await tip('theirs');
+    assert.equal(await store.findMergeBase(ours, theirs), shared);
+    assert.equal(await store.findMergeBase(theirs, ours), shared);
+    const left = await commit('left', ours, theirs);
+    const right = await commit('right', theirs, ours);
+    assert.equal(await store.findMergeBase(left, right), [ours, theirs].sort()[0]);
+});
+
+test('a second edit by the same visitor during persistence earns credit on the next commit', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    const store = manager.layerHistory;
+    await store.load();
+    harness.addEntity(makeEntity('cube-1'));
+    manager._recordEntityAuthor(LAYER, VISITOR_KEY, 'cube-1');
+    const persist = store._persistRefs.bind(store);
+    store._persistRefs = async () => {
+        store._persistRefs = persist;
+        harness.entities.get('cube-1').position.x = 7;
+        manager._recordEntityAuthor(LAYER, VISITOR_KEY, 'cube-1');
+        return persist();
+    };
+    for (const message of ['first', 'second']) {
+        const result = await manager.commitLayer(LAYER, { message });
+        assert.deepEqual(result.commit.authors?.[VISITOR_KEY], ['cube-1']);
+    }
+    assert.equal(manager._pendingAuthors.has(LAYER), false);
 });

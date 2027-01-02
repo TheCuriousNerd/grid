@@ -190,7 +190,7 @@ export class SpaceManager {
 
         // Durable per-layer history: a content-addressed commit DAG in the
         // blob store, plus the attribution the owner node observes as it
-        // applies edits. Layer -> (entityId -> author public key), last writer
+        // applies edits. Layer -> (entityId -> last edit), last writer
         // wins, drained into the next commit once its refs are durable.
         this.layerHistory = historyService.open(grid, 'world');
         this._pendingAuthors = new Map();
@@ -5355,7 +5355,8 @@ export class SpaceManager {
             }
             return false;
         }
-        pending.set(entityId, publicKey);
+        // Object identity distinguishes consecutive edits by the same author.
+        pending.set(entityId, { publicKey });
         return true;
     }
 
@@ -5368,7 +5369,9 @@ export class SpaceManager {
 
         const included = new Map(pending);
         const authors = {};
-        for (const [entityId, publicKey] of included) {
+        for (const [entityId, edit] of included) {
+            // A hot reload can inherit bare keys from the previous manager.
+            const publicKey = typeof edit === 'string' ? edit : edit.publicKey;
             if (!authors[publicKey]) authors[publicKey] = [];
             authors[publicKey].push(entityId);
         }
@@ -5381,8 +5384,8 @@ export class SpaceManager {
     _clearIncludedAuthors(layerId, included) {
         const pending = this._pendingAuthors.get(layerId);
         if (!pending) return;
-        for (const [entityId, publicKey] of included) {
-            if (pending.get(entityId) === publicKey) pending.delete(entityId);
+        for (const [entityId, edit] of included) {
+            if (pending.get(entityId) === edit) pending.delete(entityId);
         }
         if (!pending.size) this._pendingAuthors.delete(layerId);
     }
