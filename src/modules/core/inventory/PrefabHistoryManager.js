@@ -376,7 +376,11 @@ export class PrefabHistoryManager {
      * someone else, and "make an editable copy" is a fork that keeps the
      * lineage so later upstream revisions can still be merged in.
      */
-    async adoptImported(commitHash, { editable = false, name = '', importId } = {}) {
+    adoptImported(commitHash, options) {
+        return this.templates._withAdoption(() => this._adoptImported(commitHash, options));
+    }
+
+    async _adoptImported(commitHash, { editable = false, name = '', importId } = {}) {
         const stored = await this.definitionAt(commitHash);
         if (!stored) throw new Error('That published Prefab is missing or unreadable');
         const commit = await this.readCommit(commitHash);

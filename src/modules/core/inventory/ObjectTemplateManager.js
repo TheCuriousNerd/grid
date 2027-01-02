@@ -653,16 +653,32 @@ export class ObjectTemplateManager {
 
     async _track(work) {
         if (this._closed) throw new Error('Prefabs were reloaded. Try again.');
-        // A replacement is visible while its library write is pending.
-        // Start later mutations only after it has succeeded or rolled back.
-        const operation = this._replacementWrite
-            ? this._replacementWrite.then(work)
-            : work();
+        // Multiple edits may be waiting together. Recheck in case the first
+        // one starts another import or replacement before the next one runs.
+        const operation = (async () => {
+            while (this._adoption || this._replacementWrite) {
+                await (this._adoption || this._replacementWrite);
+            }
+            return work();
+        })();
         this._operations.add(operation);
         try {
             return await operation;
         } finally {
             this._operations.delete(operation);
+        }
+    }
+
+    // The inserted definition is provisional until both library and history
+    // writes succeed. A failed import must finish its compensating save first.
+    async _withAdoption(work) {
+        let release;
+        this._adoption = new Promise(resolve => { release = resolve; });
+        try {
+            return await work();
+        } finally {
+            this._adoption = null;
+            release();
         }
     }
 

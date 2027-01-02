@@ -1319,3 +1319,33 @@ test('failed history adoption rolls back the library and preserves a retry acros
         assert.equal(restored.manager.templates.length, 1);
     }
 });
+
+test('edits wait for Prefab adoption to commit or finish rolling back', async () => {
+    const publisher = await createManager();
+    const { id } = await publisher.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(publisher.manager, id, 'Published');
+    const { bytes } = await publisher.history.exportRepository(id);
+    for (const fail of [true, false]) {
+        const { harness, history, manager } = await createManager();
+        const incoming = await history.importFile(new Blob([bytes]));
+        const index = history.store.index;
+        const save = index.save.bind(index);
+        let rename;
+        let observed;
+        index.save = async (...args) => {
+            index.save = save;
+            rename = manager.rename(id, 'Later');
+            await Promise.resolve();
+            observed = manager.get(id).name;
+            if (fail) throw new Error('Index unavailable');
+            return save(...args);
+        };
+        const adoption = history.adoptImported(incoming.head);
+        if (fail) await assert.rejects(adoption, /Index unavailable/);
+        else assert.ok((await adoption).ok);
+        assert.notEqual(observed, 'Later');
+        assert.equal(await rename, !fail);
+        const restored = await createManager(harness);
+        assert.equal(restored.manager.get(id)?.name, fail ? undefined : 'Later');
+    }
+});
