@@ -905,8 +905,34 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <p>Create the repository without a README or other starting files, or Git will refuse the first upload.</p>
             <p>To bring a backup back, choose <strong>Import…</strong>, then <strong>Open as new layer</strong>.
-            A website's <em>Download ZIP</em> has only the latest version; for all of them, clone the repository
-            with Git and zip the whole folder.</p>
+            To continue your existing layer, record local changes first and choose <strong>Merge</strong>.</p>
+            <p>To work back and forth with Git, commit your edits in a clone and zip the whole folder,
+            including the hidden <code>.git</code> directory. Import that ZIP. Back up all recorded versions
+            to keep the original Git commits, emails, and tracked files. Unzip into a fresh folder and
+            push normally. If other people pushed meanwhile, fetch and merge first. A website’s
+            <em>Download ZIP</em> contains only the latest files.</p>
+            <p>Only committed changes travel with a repository. Full backups include tags, notes and
+            remote-tracking refs. A detached checkout stays detached. Create a branch before pushing.
+            Desktop users can choose <strong>Open Git…</strong> or <strong>Open Git Checkout…</strong>
+            for linked worktrees and partial clones. This requires Git. Review the shared folder and
+            origin before allowing access. Grid works from a copy and leaves your checkout alone.</p>
+            <p>Full backups keep the original Git object format, SHA-1 or SHA-256. Use the same
+            format on the destination. The desktop picker can open linked reftable worktrees with
+            a compatible Git installation.</p>
+            <p>To transfer history offline, choose a <strong>Git bundle</strong>. Choose a portable
+            bundle ZIP to keep the active branch, symbolic refs and available LFS files. Keep the full
+            base backup with any incremental bundle. Grid asks for the base when you import it.
+            A standard bundle may leave the active branch ambiguous. Check it before editing.</p>
+            <p>Grid keeps verified Git LFS files in repository and portable bundle ZIPs. Check the count before sharing.
+            Use <code>git lfs fetch --all</code> in your clone and import again to supply missing files.
+            To start tracking assets, choose the current version in a new Git LFS repository or
+            commit the tracking rules in Git. After extraction, run <code>git lfs install --local</code>
+            and <code>git lfs checkout</code>. Upload LFS files before pushing the branches.</p>
+            <p>A shallow clone keeps its history boundary. If a comparison or merge needs older versions,
+            import a ZIP of a deeper clone. Your current branch stays where it is. Symbolic links appear
+            as text in the ZIP. Submodules retain their pinned commits and start as empty directories.
+            Grid never follows links or downloads submodules. Review <code>.gitmodules</code> before
+            initializing them in Git.</p>
             <p>To work on someone else's layer, visit it and choose <strong>Fork</strong> in its History. Change your
             copy, record a version, and send them a backup of it. When they import it and choose
             <strong>Merge</strong>, your changes land on their objects and theirs stay.</p>

@@ -2717,9 +2717,9 @@ export class SpaceManager {
         return this._queueWorldSaveMutation(() => this._forkLayerNow(sourceLayerId, options));
     }
 
-    async _forkLayerNow(sourceLayerId, { commit = null, name = '' } = {}) {
+    async _forkLayerNow(sourceLayerId, { commit = null, name = '', importId, importedBranch } = {}) {
         if (!this.layerHistory.writable) return null;
-        const source = await this._resolveForkSource(sourceLayerId, commit);
+        const source = await this._resolveForkSource(sourceLayerId, commit, importId, importedBranch);
         if (!source) {
             console.warn(`[Spaces] Layer ${sourceLayerId} cannot be forked`);
             return null;
@@ -2762,7 +2762,8 @@ export class SpaceManager {
                     branch: source.branch,
                     branches: source.branches,
                     upstream: source.imported ? null : upstream,
-                    restored: source.imported === true
+                    restored: source.imported === true,
+                    importId, importedBranch
                 });
             } else {
                 const result = await this._commitLayerNow(layerId, {
@@ -2787,7 +2788,7 @@ export class SpaceManager {
         return layerId;
     }
 
-    async _resolveForkSource(sourceLayerId, commit) {
+    async _resolveForkSource(sourceLayerId, commit, importId, importedBranch) {
         // A layer being visited is a read-only source: what we fork is the
         // signed snapshot the owner already sent us.
         const remote = this.remoteLayerRuntimes.get(sourceLayerId);
@@ -2810,7 +2811,8 @@ export class SpaceManager {
         // branches that arrived with it, so a restored backup is whole.
         const incoming = this.layerHistory.listIncoming();
         const imported = commit && sourceLayerId === null
-            ? incoming.find((entry) => entry.head === commit)
+            ? incoming.find((entry) => entry.head === commit && (!importId || entry.importId === importId)
+                && (importedBranch === undefined || entry.branch === importedBranch))
             : null;
         if (imported) {
             const materialized = await this.layerHistory.materialize(commit);
@@ -2824,7 +2826,7 @@ export class SpaceManager {
                 spaceId: materialized.layerInfo?.spaceId,
                 commit,
                 snapshot: materialized.snapshot,
-                branch: together.find(({ head }) => head === commit)?.branch,
+                branch: imported.detached ? null : imported.branch || undefined,
                 branches: Object.fromEntries(together.map(({ branch, head }) => [branch, head])),
                 upstream: { ownerPublicKey: materialized.commit.authorPublicKey || null, commit }
             };
@@ -2868,22 +2870,23 @@ export class SpaceManager {
     }
 
     // --- Backups --------------------------------------------------------------
-    async exportLayerHistoryRepository(layerId = this.activeLayer, { currentOnly = false } = {}) {
+    async exportLayerHistoryRepository(layerId = this.activeLayer, { currentOnly = false, lfs = false, ...options } = {}) {
         return await this.layerHistory.exportRepository(layerId, {
-            currentOnly,
+            ...options, currentOnly, lfs,
             label: this.layerInfo.get(layerId)?.name || `Layer ${layerId}`
         });
     }
 
     // Read a zipped Git backup. This never touches a world: it makes the versions
     // in it readable, so the owner can compare them and take what they want.
-    async importLayerHistoryFile(file) {
-        if (!await isZipFile(file)) throw new Error('This is not a Grid backup. Choose the .zip file');
+    async importLayerHistoryFile(file, options) {
+        if (!await isZipFile(file)) throw new Error('This is not a Grid backup. Choose a .zip or .bundle file');
         if (!this._acceptingWorldSaveOperations) return null;
         const bytes = new Uint8Array(await file.arrayBuffer());
         return await this._queueWorldSaveMutation(async () => {
             if (!this._acceptingWorldSaveOperations) return null;
-            const result = await this.layerHistory.importRepository(bytes);
+            const result = await this.layerHistory.importRepository(bytes, options);
+            if (!result) return null;
             this.grid.modules.emit('layer-history:imported', {
                 head: result.head,
                 commits: result.commits.length,
@@ -2904,7 +2907,7 @@ export class SpaceManager {
      * forced the fork to write its own root — the place where they parted
      * stands in.
      */
-    async prepareLayerMerge(layerId, theirCommitHash) {
+    async prepareLayerMerge(layerId, theirCommitHash, importId) {
         const refs = this.layerHistory.getLayerRefs(layerId);
         if (!refs?.head) return { ok: false, reason: 'no-history' };
         if (refs.head === theirCommitHash) return { ok: false, reason: 'already-merged' };
@@ -2919,6 +2922,18 @@ export class SpaceManager {
         if (!baseHash && refs.upstream?.commit
             && await this.layerHistory.isAncestor(refs.upstream.commit, theirCommitHash)) {
             baseHash = refs.upstream.commit;
+        }
+        // A missing merge base in a shallow clone does not prove these
+        // layers are unrelated. Do not infer deletions from a partial DAG.
+        if ((!baseHash || this.layerHistory.isMissingParent(baseHash))
+            && (await this.layerHistory.hasShallowAncestor(refs.head)
+                || await this.layerHistory.hasShallowAncestor(theirCommitHash))) {
+            return { ok: false, reason: 'shallow-history' };
+        }
+        try {
+            await this.layerHistory.preflightGitMerge(layerId, theirCommitHash, importId);
+        } catch (error) {
+            return { ok: false, reason: 'git-conflict', detail: error.message };
         }
         const fork = baseHash ? null : await this._forkPoint(layerId, refs, theirCommitHash, theirs);
         baseHash ||= fork?.base || null;
@@ -3075,7 +3090,7 @@ export class SpaceManager {
     }
 
     async _mergeLayerCommitNow(layerId, theirCommitHash, {
-        resolutions = {}, message = '', allowUnrelated = false
+        resolutions = {}, message = '', allowUnrelated = false, importId
     } = {}) {
         if (!this.canRevertLayerToCommit(layerId)) {
             console.warn('[Spaces] Only the active layer owner can merge into it');
@@ -3085,7 +3100,7 @@ export class SpaceManager {
             return { ok: false, reason: 'uncommitted-changes' };
         }
 
-        const prepared = await this.prepareLayerMerge(layerId, theirCommitHash);
+        const prepared = await this.prepareLayerMerge(layerId, theirCommitHash, importId);
         if (!prepared.ok) return prepared;
         if (!await this._usableHistoryVersion(theirCommitHash)) {
             return { ok: false, reason: 'newer-version' };
@@ -3129,6 +3144,7 @@ export class SpaceManager {
             layerId,
             ourHead: prepared.ourHead,
             theirHead: prepared.theirHead,
+            importId,
             merged,
             pendingWrites: prepared.pendingWrites,
             authorPublicKey: this.layerInfo.get(layerId)?.owner || null,
@@ -3172,10 +3188,10 @@ export class SpaceManager {
         return this.layerHistory.listIncoming();
     }
 
-    discardIncomingHistory(head) {
+    discardIncomingHistory(head, importId, branch) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
         return this._queueWorldSaveMutation(async () => {
-            const dropped = await this.layerHistory.discardIncoming(head);
+            const dropped = await this.layerHistory.discardIncoming(head, importId, branch);
             if (dropped) this.grid.modules.emit('layer-history:incoming-changed', { head });
             return dropped;
         });

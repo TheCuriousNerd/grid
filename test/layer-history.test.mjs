@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
 
 import {
     treeObject,
@@ -2399,6 +2400,34 @@ test('a fork sent without its past asks about differences instead of duplicating
     assert.deepEqual(prepared.conflicts.map(({ id }) => id), ['lamp']);
 });
 
+test('a shallow branch needs its missing base before a layer merge can proceed', async () => {
+    const owner = createHarness();
+    const source = createHarness();
+    for (const harness of [owner, source]) {
+        await harness.manager.layerHistory.load();
+        harness.addEntity(makeEntity('lamp'));
+    }
+    const base = await owner.manager.commitLayer(LAYER, { message: 'Shared' });
+    const before = await sendHistory(owner, source);
+    await source.manager.layerHistory.adoptHistory(LAYER, { commit: before.head, restored: true });
+    source.entities.get('lamp').position.x = 7;
+    await source.manager.commitLayer(LAYER, { message: 'Middle' });
+    source.entities.get('lamp').position.x = 8;
+    const tip = await source.manager.commitLayer(LAYER, { message: 'Tip' });
+    const { bytes } = await source.manager.exportLayerHistoryRepository(LAYER);
+    const files = unzipSync(bytes);
+    const ref = Object.keys(files).find((path) => path.endsWith('/.git/refs/heads/main'));
+    files[ref.replace(/refs\/heads\/main$/, 'shallow')] = files[ref];
+    await owner.manager.importLayerHistoryFile(new Blob([zipSync(files)]));
+    const refused = await owner.manager.mergeLayerCommit(LAYER, tip.hash, { allowUnrelated: true });
+    assert.equal(refused.reason, 'shallow-history');
+    assert.equal(owner.manager.layerHistory.getLayerRefs(LAYER).head, base.hash);
+    await owner.manager.importLayerHistoryFile(new Blob([bytes]));
+    const prepared = await owner.manager.prepareLayerMerge(LAYER, tip.hash);
+    assert.equal(prepared.base, base.hash);
+    assert.equal(prepared.ok, true);
+});
+
 test('merging a history with nothing in common has to be asked for', async () => {
     const owner = createHarness();
     await owner.manager.layerHistory.load();
@@ -3284,4 +3313,24 @@ test('history checkout broadcasts to visitors while a live socket is graded unst
     harness.grid.modules.get('core.network').api.getConnectionStatus = () => 'unstable';
     assert.equal((await manager.checkoutLayerHistory(LAYER, first.hash)).ok, true);
     assert.equal(harness.signedBroadcasts.at(-1).type, 'world-snapshot-replaced');
+});
+
+test('opening a detached backup leaves main and Git branch names intact in the new layer', async () => {
+    const source = createHarness();
+    await source.manager.layerHistory.load();
+    source.addEntity(makeEntity('lamp'));
+    const first = await source.manager.commitLayer(LAYER, { message: 'First' });
+    await source.manager.createLayerBranch(LAYER, 'feature/lighting+fog');
+    source.entities.get('lamp').position.x = 9;
+    const second = await source.manager.commitLayer(LAYER, { message: 'Main' });
+    await source.manager.checkoutLayerHistory(LAYER, first.hash);
+    const receiver = createHarness().manager;
+    await receiver.layerHistory.load();
+    const { bytes } = await source.manager.exportLayerHistoryRepository(LAYER);
+    const incoming = await receiver.importLayerHistoryFile(new Blob([bytes]));
+    const layerId = await receiver.forkLayer(null, { commit: incoming.head });
+    const restored = receiver.getLayerHistory(layerId);
+    assert.equal(restored.head, first.hash);
+    assert.equal(restored.detached, true);
+    assert.deepEqual(restored.branches, { main: second.hash, 'feature/lighting+fog': first.hash });
 });

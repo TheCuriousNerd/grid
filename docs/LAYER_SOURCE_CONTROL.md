@@ -1,7 +1,6 @@
 # Layer & Prefab Source Control
 
-Status: **Implemented**, phases 1-5, and labelled **Preview** in the history
-window, the backup dialog, and Help. The label is for people; the stored format
+The history window, backup dialog and Help label this feature **Preview**. The stored format
 already follows the compatibility rules below. Personal layers have a durable, browsable
 commit history with semantic diffs, selective apply, per-object/per-component
 revert, branches, ID-preserving forks, signed Git backups, and three-way
@@ -131,9 +130,12 @@ image boot list and public module permissions stay unchanged.
 Providers map authored state to stable object IDs and JSON data. The store
 handles canonical bytes, signatures, trees, branches, diffs, retention and
 Git. The owner still controls how a merge is interpreted, which actions are
-permitted and how a result enters the live world. A test-only workspace
-provider exercises file rename, asset retention and signed Git round trips
-without adding workspace UI or a public registration API.
+permitted and how a result enters the live world. The shared compatibility tests in
+`test/history-git.test.mjs` exercise layers, Prefabs and the opt-in file provider.
+They check stable IDs through a rename and edit, signature verification,
+native Git ancestry, reload, retention, tag preservation, a fast-forward push
+to a checked local remote and a separate current-only copy. Add an example
+for each new provider before enabling it.
 
 The application release, history layout, provider schema and live revision
 are independent. Keep the stored commit and tree immutable. Materialization
@@ -195,18 +197,27 @@ is installed by a restore. Existing module review rules still apply.
 
 ### Room for files of any type
 
-Editing a file, by hand or by an agent, is meant to fit in this format. A history
-of files on their own is **not built yet**; these are the rules that keep it from
-needing a new format:
+`fileHistoryProvider` in `HistoryService.js` defines a private, opt-in `files`
+kind with the index prefix `file_versions_`. Only tests open this provider.
+There is no automatic tracking or file-history UI. A future owner chooses
+the store key for an independent file or collection, supplies the bytes to
+storage, checks authority and coordinates cleanup and reloads.
+
+A file snapshot has an `entities` array of records shaped like
+`{ id, type: "file", data: { path, hash } }`. The store checks snapshots
+when recording, merging, importing and materializing. Paths are relative
+metadata. They never authorize filesystem access. IDs must be unique and
+stable across renames. Case, Unicode and file/folder collisions are rejected.
+This provider uses the existing generic Git layout with `info.json`, object
+records and hash-named assets.
 
 - **Content is opaque.** A version refers to a file by the SHA-256 of its bytes and
   never looks inside, so every type works the same. An edited file on a layer is
   the same object with another `hash`, and history keeps both hashes. Recovery also requires the bytes.
 - **How bytes are stored is not part of the format.** Storing large files in
   shared pieces can happen inside `core.storage` under the same hash.
-- **Files on their own are another `kind`,** with their own index document and Git
-  layout, so real names and folders can appear in Git without touching the layouts
-  here. In a tree, a file is an ordinary object: an id that stays the same when it
+- **Files on their own are another `kind`,** with their own index. A native
+  folder layout would require a separate layout version. In a tree, a file is an ordinary object: an id that stays the same when it
   is renamed, and `data` with its path and `hash`. Older builds refuse to import a
   kind they do not know, and cleanup keeps what its index lists.
 - **Provenance** uses `source`. An unsigned Git edit has type `git`. An
@@ -306,7 +317,7 @@ conversion and `GitFormat.js` reads and writes Git's files; neither needs Git
 installed.
 
 ```
-grid.json, README.md, .gitattributes     the same in every version
+grid.json, README.md, .gitattributes     initial files in a Grid repository
 world.json or prefab.json                name, space, world-level components
 objects/<xx>/<id>.json                   one readable file per object
 assets/<sha256>.<ext>                    attached files
@@ -326,6 +337,215 @@ tidies a message it amends, with the original kept in `Grid-Meta` when they diff
 An object's file is named after its id, including the `~` of a copy
 (`<original>~<8 hex>.json`). An id a file system could trip over gets a hashed name.
 
+#### Working back and forth with Git
+
+1. Choose **All recorded versions and branches**. Unzip into a fresh folder.
+   Push to an empty repository with the same Git object format.
+2. Commit edits in a full or shallow clone. Zip the whole folder, including the hidden
+   `.git` directory. Uncommitted changes and local settings stay behind.
+3. Choose **Import…**. For an existing layer, record pending changes and
+   **Merge** the incoming branch. On another installation, **Open as new
+   layer** to restore its branches. For an existing Prefab, **Replace Prefab**
+   records a new revision with the incoming parent. A fork that needs new
+   object IDs or a new owner still starts a separate history.
+4. Record changes, back up all versions again and unzip into a fresh folder.
+   The original Git commits are ancestors of the new tip. From the exported
+   folder, run `git fetch <remote-url> main`, then
+   `git merge-base --is-ancestor FETCH_HEAD HEAD` (expect exit code 0) and
+   `git push <remote-url> HEAD:main`. Substitute your branch for `main`.
+   If another contributor pushed meanwhile, fetch and merge their work first.
+   Never force-push to continue a backup.
+
+**Privacy.** A full backup includes original Git author and committer
+addresses, messages, signature headers and tracked files, including deleted
+files and commits that cannot be shown on the Grid timeline. Review them
+before sharing. Full backups also include tags, notes and remote-tracking
+refs, including history reachable only through them. Grid excludes remote
+configuration, hooks, reflogs, stashes, staged and unstaged changes and
+untracked files. Commit any edits you want to keep before making the ZIP.
+A snapshot ZIP from a hosting site, a shallow clone or a current-only
+export cannot provide full ancestry. To resume a
+history imported by an older build that discarded Git objects, import the
+original full clone again.
+
+#### Shallow clones, links and submodules
+
+- **Shallow clones.** You can start with `git clone --depth=1 <remote-url>`.
+  Grid keeps the original commits and the reachable boundaries in
+  `.git/shallow`. Record changes and push to the original repository as above.
+  An empty server may refuse a shallow push because it lacks earlier objects.
+  For a comparison or merge that needs missing history, run
+  `git fetch --deepen=50 origin` or `git fetch --unshallow origin` in your
+  original clone, zip it again with `.git`, and import it. An exported ZIP
+  has no configured remote, so use the repository URL in place of `origin`
+  there. Matching Git commits extend the saved history in place, even if
+  you've recorded more versions since. The working layer and branch tips
+  stay put. Importing a shorter clone cannot truncate an existing history.
+- **Symbolic links.** Git retains mode `120000` and the exact target bytes.
+  The exported checkout uses `core.symlinks=false` and writes targets as
+  ordinary files. A subsequent clone with native links enabled may create
+  real links. Grid never follows them. Grid records, hash-named assets and
+  Git control files such as `.gitmodules` must be regular files.
+- **Submodules.** Git retains the `160000` entries, pinned commit IDs and
+  tracked `.gitmodules`. Import compares the pin with a standard checkout's
+  HEAD in the ZIP when present. A different revision can be ahead, behind
+  or on another branch. This check says nothing about remote availability.
+  Grid never fetches, initializes or bundles nested repositories. The
+  exported folders start empty. Review the URLs before initializing them
+  with Git. Keep independent backups of any unpublished child commits.
+
+#### Git refs and file contents
+
+- **Checkouts.** Full backups preserve detached HEAD, even when a branch
+  points at that same commit. Recording in this state leaves every branch
+  in place. Create a branch at the new tip before pushing. Grid keeps
+  supported branch names verbatim, including `feature/lighting+fog`.
+  It refuses names that cannot be restored safely or collide on disk.
+- **Remote-tracking refs.** Each remote retains its own namespace.
+  A local `main` can be behind `origin/main` and differ from `team/main`.
+  Remote-only refs stay remote-only, including after a local branch is
+  deleted. Configure URLs and credentials separately after extraction.
+- **Tags and notes.** Lightweight and annotated tags for commits, trees and blobs
+  retain their object IDs, including nested tags and embedded signature
+  bytes. Verify signatures separately in Git. Notes keep their own history. Notes and
+  tracking refs can fast-forward. Resolve divergent refs and moved tags in
+  Git before combining histories. Current-only copies
+  omit these refs and remote-tracking refs.
+- **Changed assets.** If a Git edit overwrites a hash-named asset, Grid
+  reads the content for that commit, uses its actual SHA-256 in the unsigned
+  snapshot and reports the change. The original Git tree remains intact.
+  A later Grid edit writes the corrected name and references. A files-only
+  ZIP reports mismatched contents as unavailable.
+
+#### Git LFS
+
+Grid recognizes v1 SHA-256 pointers across the entire retained Git history,
+including files outside `assets/` and commits reachable only through a tag,
+note or remote-tracking ref. It verifies the size and digest of each supplied
+payload in `.git/lfs/objects/` before saving anything. A corrupt payload stops
+import. An absent payload leaves a pointer and a visible missing-file count.
+Import a complete copy of the same commits to fill gaps in place. Grid keeps
+verified bytes available offline while those versions are retained. It never
+runs LFS extensions or custom Git filters.
+
+- To continue an existing repository, commit the tracking rules in Git, for
+  example with `git lfs track "assets/**"` and a commit of `.gitattributes`.
+  Import that commit. Future matching Grid assets get standard pointers.
+  Grid evaluates filter assignments in the root and `assets/.gitattributes`
+  in order, including common wildcards and overrides. Keep the JSON records
+  outside LFS. Simplify unsupported filter patterns or macros in Git first.
+- To start a separate repository, choose **Current version in a new Git LFS
+  repository** or pass `{ currentOnly: true, lfs: true }`. This copy starts
+  at its own root. Prior commits keep their original IDs in the source.
+- To back up an existing LFS clone, run `git lfs fetch --all` first if
+  necessary. Include the hidden `.git` directory. Check the verified count
+  before sharing. LFS contents count toward the ZIP limits below. Large
+  transfers need enough memory for the archive and its expanded contents.
+- To use a portable backup, extract it into a new folder. Install Git LFS,
+  run `git lfs install --local` followed by `git lfs checkout`, and review
+  the files. Configure a trusted LFS-capable origin. Use
+  `git lfs push --all origin` before a normal Git push. Review every ref
+  first because this can upload historical files as well.
+
+#### Desktop checkouts
+
+With Git installed, use **Open Git…** for layers or **Open Git Checkout…**
+for Prefabs. Only the native picker can select a checkout. The desktop app
+copies Git metadata and objects to temporary storage. It ignores the index,
+working files, hooks, local filters, config includes and alternate object
+stores. It checks refs and HEAD again before returning and removes the copy
+on completion or cancellation. Grid never writes to the selected checkout.
+A change to Git refs during import requires a retry.
+
+- **Linked worktrees** require separate approval for the shared repository.
+  Grid checks the links in both directions, reads the selected worktree's
+  HEAD and lists branches checked out elsewhere. A ZIP cannot grant access
+  to the shared directory. Use the desktop picker or a self-contained clone.
+- **Partial clones** can be opened offline when all required objects are
+  present. Otherwise Grid asks before retrieving missing objects from
+  `origin` into the private copy. LFS retrieval requires a separate decision
+  and the Git LFS executable. Declining it leaves the missing payloads listed.
+  Declining required Git objects stops the import. After a successful import,
+  the saved history can be reopened and exported offline.
+- Only ordinary HTTPS origins without embedded credentials or explicit
+  nonstandard ports, and local `file://` origins on macOS and Linux, support
+  this retrieval. Git may use saved credentials. Approve trusted sources only.
+  For SSH, custom LFS endpoints, alternate stores or other configurations,
+  prepare a self-contained clone with Git. ZIP imports always stay offline.
+- **Sparse checkouts** yield the full committed trees. For reftable, use
+  the desktop picker and a Git executable with reftable support. Grid asks
+  Git to resolve each worktree's HEAD against a private copy of its tables.
+  An active branch in another worktree is listed for review. The exported
+  repository uses ordinary file refs and keeps the same object IDs.
+  The desktop adapter accepts up to 1 GiB of source Git objects and 200,000
+  reachable objects before applying the ordinary import limits.
+
+#### Object formats and integrity
+
+Full exports continue the original SHA-1 or SHA-256 Git repository. Every
+commit, tree, tag, gitlink, pack and index uses that repository's format.
+Grid version hashes, Grid signatures and Git LFS payload IDs are independent
+of this choice. Mixing formats in one Git graph is refused. New repositories
+default to SHA-1. Choose **Current version in a new SHA-256 repository** to
+start a separate root. For a new history, callers can request
+`{ objectFormat: 'sha256' }` and call `remember()` upon saving to retain the
+choice. Grid checks pack and index trailers, entry offsets and CRCs, and
+verifies reachable object IDs before accepting the import.
+
+#### Git bundles
+
+Layers and Prefabs can exchange full or incremental histories through **Back
+up…** and **Import…**. ZIP backups remain the default. A standard bundle is
+an offline transfer. Git can clone a full bundle or fetch from one.
+
+- **Standard Git bundle** writes v2 for SHA-1 or v3 for SHA-256. The reader
+  accepts both versions, including Git-generated thin packs. A bundle carries
+  Git objects and ref tips. It cannot preserve symbolic links between refs or
+  the Git LFS payload cache. If multiple branches share the advertised HEAD,
+  Grid opens the exact commit detached. If HEAD is absent, Grid uses the
+  first advertised branch and warns that the checkout was unspecified.
+- **Portable Git bundle** puts the standard `history.bundle`, a
+  `grid-bundle.json` record of HEAD and symbolic refs, and available verified
+  LFS files in a ZIP. Open the whole ZIP in Grid. Keep it if you extract
+  just the bundle for use in Git. A missing LFS payload is listed for review.
+- **Incremental** asks for a full repository ZIP or full bundle. Its HEAD
+  must be part of the exported Git history. Grid excludes the objects
+  reachable from that commit. Keep both files. On import, supply a full
+  base containing all prerequisites when prompted. Grid verifies the
+  prerequisite commits, parents, trees and blobs before applying any delta.
+  Missing bases, unknown capabilities and filtered bundles stop import.
+  Deepen a shallow checkout before creating a bundle.
+- Programmatic exports accept `{ bundle: 'raw' }` or
+  `{ bundle: 'portable' }`. Include `base` as a Uint8Array to export a delta.
+  Pass `{ base }` when importing it. Both paths accept an AbortSignal as
+  `signal` and a version-count callback as `onProgress`. The UI verifies the
+  archive and shows a review before writing. A cancelled review adds no
+  refs. Browser ZIP processing and bundle compression and decoding run in
+  a worker. The complete transfer still has to fit in memory.
+
+#### Limits
+
+Use a repository with Grid's layout and UTF-8 paths. File and folder names
+must be distinct after Unicode normalization and case folding. Grid rejects
+Windows device names such as `NUL.txt`, invalid Windows filename characters
+and path components longer than 255 UTF-8 bytes. It never renames a tracked
+path or branch to make it fit. A reserved backup label uses the outer folder
+`grid-history`, which leaves commit IDs unchanged. Executable bits are
+preserved. Import and full export allow up to 32 local branches plus a
+detached HEAD, 512 additional refs and 5,000 reachable commits including
+notes. The file limit is 512 MiB. A ZIP can unpack to 1 GiB. The committed content
+budget is 50 MiB per object and 200 MiB total for unique blobs, commits
+and tag bodies. If a full backup would exceed those limits, Grid stops
+before saving it. Keep the original repository.
+
+Grid owns `grid.json`, the provider info file, object JSON and hash-named
+asset paths. Other files continue from the parent, including edits to
+the starter README and attributes. Conflicting changes to these files
+stop a merge before the live layer or Prefab changes. Resolve those
+files in Git and import again.
+
+#### Compatibility and storage
+
 - **Exports are deterministic**, so a later one continues an earlier one. The
   layout, the constant files, and the trailers are therefore frozen;
   `test/fixtures/history/` pins the resulting Git ids for a world, copied layers,
@@ -343,18 +563,35 @@ An object's file is named after its id, including the `~` of a copy
 - **Reading back rebuilds and compares hashes.** A match is the original
   version, and keeps its author only if the signature verifies. Anything edited
   or merged in Git becomes a new, unsigned version that continues from the one it
-  was made on and is marked as made in Git. A step that cannot be read is left
-  out and counted. Exporting such a version again gives it a new Git id.
-- **Grid stops at the file.** Uploading it is deliberately out of scope: no
-  sign-in or push belongs in core. People use Git or GitHub Desktop, and
-  an unrestricted module that wants to upload backups can build on the two export
-  calls above (sandboxed modules cannot reach them).
-- **Any Git service works** (GitHub, Gitea, Forgejo, GitLab, a bare folder): the
-  zip is an ordinary SHA-1 repository that passes the checks servers run on
-  arrival. A server repository created with SHA-256 ids cannot take it, and Grid
-  says it cannot read a clone of one. A repository created with a README refuses
-  the first push, as with any existing project. Checked against Gitea 28.5 and
-  GitHub.
+  was made on and is marked as made in Git. The original Git ID distinguishes
+  externally authored steps with otherwise identical Grid data. Git signatures
+  are preserved as bytes. Only a valid Grid signature verifies a Grid author.
+- **Repository imports keep the Git graph.** Local `gitRoot` references on incoming
+  proposals and `gitOrigins` on adopted histories retain the original commit
+  bodies, parent order, tree entries, file modes and bytes in the blob store.
+  These references come from the local import, never from commit trailers.
+  Unreadable intermediate Grid steps are counted and skipped on the timeline
+  but stay in Git. Export checks the reconstructed IDs and stops if the
+  original bytes are unavailable. Current-only exports omit this graph.
+  The index declares `git-origins-v1` while it owns Git roots so older builds
+  cannot discard the graph during cleanup. The additional `git-refs-v1`
+  requirement protects extended branch names and retained `gitRefs` roots
+  for tags, notes and remote-tracking history. Native unsigned versions include
+  the original Git commit and parent IDs in `source`. Their Grid parents
+  are resolved from the verified graph by `readCommit()`, keeping their
+  identity stable at any depth. Deepening updates only local graph references
+  after the new objects are saved. Signed Grid objects stay byte-identical.
+- **Review queue.** Pending branches survive restarts. A new import that
+  would exceed 264 pending entries is refused as a unit. Review or discard
+  earlier proposals first. The import ID distinguishes pending copies sharing
+  a tip. The `git-imports-v2` index requirement protects extended queues
+  and Git histories containing local LFS data from older readers.
+  The `git-object-formats-v1` requirement protects SHA-256 format selections
+  and graphs with the extended tag target types.
+- **Publishing** stays with Git or GitHub Desktop. Grid never pushes refs.
+- **Remote compatibility.** Check that the service accepts the selected
+  object format and supports Git LFS where required. Start with an empty
+  remote. If a remote already contains commits, fetch and merge before pushing.
 - **Current version only** (`{ currentOnly: true }`) leaves out earlier versions,
   other branches, and deleted objects. It is the same layout and the same Grid
   version, id and signature included, so changes made to it elsewhere can be
@@ -367,11 +604,10 @@ An object's file is named after its id, including the `~` of a copy
   "Download ZIP", which has only the latest files. It lands in the review queue. **Open as new layer** brings all its branches, unless the
   original objects are still loaded: their ids then have to change, so the copy
   starts a history of its own.
-- **A file that is too large leaves a plain-text note**, never a Git LFS pointer.
-  A pointer promises a file the server was never sent, and a server that checks
-  for that can refuse the whole push.
+- **Oversized ordinary assets** leave a plain-text note. Explicit LFS tracking
+  uses a pointer and includes the verified payload in the portable cache.
 - **Left out, and listed before saving:** files whose bytes are not on this
-  computer, files over 50 MiB (GitHub refuses 100) or past 200 MiB in total, and
+  computer, ordinary assets over 50 MiB or past 200 MiB in total, and
   checkpoints.
 - **A shortened history never shortens one that is here.** Versions an import
   stops at are listed in `shallow` only while this computer does not have them.
@@ -685,7 +921,7 @@ their own id with their history.
 
 ## Not implemented yet
 
-**Other things worth versioning**, such as modules and general files. `kind` and
+**Automatic tracking or editing of independent files and modules.** `kind` and
 `needs` leave room for them.
 
 **A Prefab commit list in the UI.** The Prefab menu backs up and imports; the
@@ -704,6 +940,7 @@ rest of the operations are on `core.inventory.api`.
 | `src/modules/core/history/HistoryGit.js` | Grid history to a Git repository and back |
 | `src/modules/core/history/HistoryBackups.js` | Which attached files earlier backups held |
 | `src/modules/core/history/GitFormat.js` | Git objects, packs, and zips |
+| `src/modules/core/history/GitOrigins.js` | Original Git commits, retention, replay and unrelated tracked files |
 | `src/modules/core/history/HistoryStore.js` | Blob-backed object store, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
 | `src/modules/core/spaces/index.js` | `core.spaces` API, `layer` console subcommands, `files:gc-keep` contributor |

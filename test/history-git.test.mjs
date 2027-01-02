@@ -5,17 +5,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { unzipSync, zipSync } from 'three/examples/jsm/libs/fflate.module.js';
 
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
 import { normalizeAnyPrefab } from '../src/modules/core/inventory/ObjectTemplateManager.js';
 import { prefabFromHistoryRecord } from '../src/modules/core/inventory/PrefabHistory.js';
-import { describeBackup, saveHistoryBackup } from '../src/modules/core/ui/HistoryBackup.js';
+import { describeBackup, describeImport, saveHistoryBackup } from '../src/modules/core/ui/HistoryBackup.js';
 import { isZipFile } from '../src/modules/core/history/HistoryGit.js';
 import { encodeHistoryObject, encodeTree, expandTree } from '../src/modules/core/history/History.js';
 import { originalEntityId } from '../src/modules/core/history/HistoryMerge.js';
-import { createHistoryService, historyService } from '../src/modules/core/history/HistoryService.js';
+import { createHistoryService, fileHistoryProvider, historyService } from '../src/modules/core/history/HistoryService.js';
 import copiesV1 from './fixtures/history/copies-v1.mjs';
 import prefabV1 from './fixtures/history/prefab-v1.mjs';
 import worldV1 from './fixtures/history/world-v1.mjs';
@@ -90,7 +91,8 @@ function unpack(bytes) {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-git-'));
     for (const [name, content] of Object.entries(unzipSync(bytes))) {
         fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
-        fs.writeFileSync(path.join(folder, name), content);
+        if (name.endsWith('/')) fs.mkdirSync(path.join(folder, name), { recursive: true });
+        else fs.writeFileSync(path.join(folder, name), content);
     }
     return { folder, repo: path.join(folder, fs.readdirSync(folder)[0]) };
 }
@@ -102,19 +104,29 @@ function zipFolder(root, { withGit = true } = {}) {
             const full = path.join(folder, entry.name);
             if (entry.isDirectory()) {
                 if (withGit || entry.name !== '.git') walk(full);
-            } else files[`backup/${path.relative(root, full).split(path.sep).join('/')}`] = new Uint8Array(fs.readFileSync(full));
+            } else {
+                const bytes = entry.isSymbolicLink() ? fs.readlinkSync(full, { encoding: 'buffer' }) : fs.readFileSync(full);
+                files[`backup/${path.relative(root, full).split(path.sep).join('/')}`] = new Uint8Array(bytes);
+            }
         }
     };
     walk(root);
     return zipSync(files);
 }
 
+// Git objects can be read-only on Windows. The asynchronous remover handles
+// those attributes and retries transient sharing violations during teardown.
+const removeFixture = folder => fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3 });
+const gitHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-git-config-'));
+const globalConfig = path.join(gitHome, 'empty-global');
+fs.writeFileSync(globalConfig, '');
+test.after(() => removeFixture(gitHome));
 const git = (cwd, ...args) => execFileSync('git', [
     '-c', 'user.name=Pat Example', '-c', 'user.email=pat@example.invalid', '-c', 'commit.gpgsign=false',
     '-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false', ...args
 ], {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    env: { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
 }).trim();
 
 const PNG = Buffer.concat([Buffer.from([0x89]), Buffer.from('PNG\r\n\x1a\n\r\nnot really a picture')]);
@@ -174,8 +186,9 @@ test('an exported history is a clean repository Git accepts, and it reads back i
         assert.deepEqual([result.edited, result.unsigned, result.skipped.length], [0, 0, 0]);
         assert.equal(result.head, refs.head);
         assert.deepEqual(
-            Object.fromEntries(result.branches.map(({ branch, hash }) => [branch, hash])), refs.branches
+            Object.fromEntries(result.branches.map(({ branch, hash }) => [branch, hash])), { main: refs.head }
         );
+        assert.equal(result.remotes, 3);
         const mine = await harness.store.materialize(refs.head);
         assert.deepEqual((await fresh.store.materialize(refs.head)).snapshot, mine.snapshot);
         assert.equal((await fresh.store.readCommit(refs.branches.idea)).message, '');
@@ -184,7 +197,7 @@ test('an exported history is a clean repository Git accepts, and it reads back i
         for (const hash of result.commits) assert.ok(fresh.store.retainedHashes().has(hash));
         assert.ok(fresh.store.retainedHashes().has(harness.picture));
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -199,8 +212,8 @@ test('a later export continues the earlier one', { skip: !hasGit }, async () => 
         git(first.repo, 'pull', '-q', '--ff-only', second.repo, 'main');
         assert.equal(git(first.repo, 'rev-parse', 'main'), git(second.repo, 'rev-parse', 'main'));
     } finally {
-        fs.rmSync(first.folder, { recursive: true });
-        fs.rmSync(second.folder, { recursive: true });
+        await removeFixture(first.folder);
+        await removeFixture(second.folder);
     }
 });
 
@@ -246,7 +259,7 @@ test('a file that turns up later does not rewrite versions already backed up', {
         git(old.repo, 'pull', '-q', '--ff-only', fresh.repo, 'main');
         assert.ok(fs.readFileSync(path.join(old.repo, `assets/${harness.hash}`)).equals(LOST));
     } finally {
-        for (const { folder } of [old, fresh]) fs.rmSync(folder, { recursive: true });
+        for (const { folder } of [old, fresh]) await removeFixture(folder);
     }
 
     // Another computer continues it too, once it has opened the backup.
@@ -346,7 +359,7 @@ test('a backup of the current version stands alone, and is still that version', 
         const edited = await harness.store.importRepository(zipFolder(repo));
         assert.equal(await harness.store.findMergeBase(head, edited.head), head, 'the edit can be merged');
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -374,9 +387,9 @@ test('servers that check what they receive accept a backup, and their ZIP downlo
         git(other, 'add', '.');
         git(other, 'commit', '-qm', 'One');
         git(other, 'gc', '-q');
-        await assert.rejects(harness.store.importRepository(zipFolder(other)), /SHA-256.*ZIP/);
+        await assert.rejects(harness.store.importRepository(zipFolder(other)), /not a Grid backup/);
     } finally {
-        for (const path of folders) fs.rmSync(path, { recursive: true });
+        for (const path of folders) await removeFixture(path);
     }
 });
 
@@ -400,9 +413,9 @@ test('importing a shortened copy of a history that is already here keeps all of 
         'current version only': async ({ store }) => (await store.exportRepository(0, { currentOnly: true })).bytes,
         'a shallow clone': async ({ store }) => {
             const { folder, repo } = unpack((await store.exportRepository(0)).bytes);
-            git(folder, 'clone', '-q', '--depth', '1', `file://${repo}`, 'short');
+            git(folder, 'clone', '-q', '--no-local', '--depth', '1', repo, 'short');
             const zip = zipFolder(path.join(folder, 'short'));
-            fs.rmSync(folder, { recursive: true });
+            await removeFixture(folder);
             return zip;
         }
     };
@@ -411,7 +424,10 @@ test('importing a shortened copy of a history that is already here keeps all of 
         const kept = harness.store.retainedHashes();
         const short = await make(harness);
         const { head } = await harness.store.importRepository(short);
-        assert.deepEqual(harness.store.retainedHashes(), kept, name);
+        // A shallow Git proposal temporarily keeps its original Git objects
+        // too. Discarding it must restore exactly the prior retention set.
+        const duringReview = harness.store.retainedHashes();
+        for (const hash of kept) assert.ok(duringReview.has(hash), name);
         await harness.store.discardIncoming(head);
         assert.deepEqual(harness.store.retainedHashes(), kept, `${name}, discarded`);
         assert.equal((await harness.store.exportRepository(0)).summary.versions, 4, name);
@@ -478,7 +494,9 @@ test('saving a backup asks what it should hold, and says what each kind gives aw
         assert.equal(asked.length, answers.length);
         assert.equal(asked[0].pickOne, true);
         assert.match(asked[0].message, /is a preview/);
-        assert.deepEqual(asked[0].choices.map(({ id, checked }) => [id, checked]), [['all', true], ['current', false]]);
+        assert.deepEqual(asked[0].choices.map(({ id, checked }) => [id, checked]), [['all', true], ['current', false], ['current-lfs', false],
+            ['current-sha256', false], ['bundle', false], ['portable', false], ['incremental', false],
+            ['incremental-portable', false]]);
         assert.deepEqual(made, answers.length > 1 ? [{ currentOnly: true }] : []);
     }
 });
@@ -524,7 +542,7 @@ test('versions edited or merged in Git arrive as new, unsigned versions', { skip
         assert.equal(latest.historyIncluded, false);
         assert.equal(latest.commits.length, 1);
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -568,7 +586,7 @@ test('a version keeps its author when Git tools add to its message', { skip: !ha
         const edited = await read();
         assert.deepEqual([edited.edited, edited.signature], [1, null]);
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -614,7 +632,7 @@ test('a forged signature or a changed file is never presented as the original', 
         await harness.store.importRepository(zipFolder(repo));
         assert.equal(harness.store.getCommitSignature(head), ours);
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -820,7 +838,7 @@ test('a backup from a newer Grid keeps every file it came with', { skip: !hasGit
         await assert.rejects((await createStore()).store.importRepository(zipFolder(repo, { withGit: false })),
             /newer version of Grid/);
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -857,7 +875,7 @@ test('any type of file keeps its ending and its exact bytes through Git', { skip
             assert.ok(fresh.blobs.get(sha256(bytes)).equals(bytes));
         }
     } finally {
-        fs.rmSync(folder, { recursive: true });
+        await removeFixture(folder);
     }
 });
 
@@ -1095,4 +1113,1238 @@ test('cleanup waits for the index to become durable', async () => {
     assert.equal(store.collectForGC(new Set()), null);
     const { hash } = await pending;
     assert.ok(store.collectForGC(new Set()).has(hash));
+});
+
+async function openClone(harness, repo, layerId = 0) {
+    const imported = await harness.store.importRepository(zipFolder(repo));
+    await harness.store.adoptHistory(layerId, {
+        commit: imported.head,
+        branch: imported.branches[0].branch,
+        branches: Object.fromEntries(imported.branches.map(({ hash, branch }) => [branch, hash])),
+        restored: true
+    });
+    for (const { hash } of imported.branches) await harness.store.discardIncoming(hash);
+    return imported;
+}
+
+test('two Git → Grid → Git pushes fast-forward a checked remote and keep native merges and files',
+    { skip: !hasGit }, async (t) => {
+        const first = await createStore();
+        await commit(first, 'Start', [cube('lamp')]);
+        const { folder, repo } = unpack((await backUp(first)).bytes);
+        t.after(() => removeFixture(folder));
+        const remote = path.join(folder, 'server.git');
+        git(folder, 'clone', '--bare', repo, remote);
+        git(remote, 'config', 'receive.fsckObjects', 'true');
+        git(remote, 'config', 'receive.denyNonFastForwards', 'true');
+        git(repo, 'remote', 'add', 'origin', remote);
+        git(repo, 'switch', '-qc', 'feature/light');
+        fs.writeFileSync(path.join(repo, 'README.md'), 'Team notes\n');
+        fs.writeFileSync(path.join(repo, 'run.sh'), 'echo example\n');
+        git(repo, 'add', '--chmod=+x', 'run.sh');
+        git(repo, 'add', 'README.md');
+        git(repo, 'commit', '-qm', 'Tools');
+        const feature = git(repo, 'rev-parse', 'HEAD');
+        git(repo, 'switch', '-q', 'main');
+        const lamp = path.join(repo, git(repo, 'ls-files', 'objects'));
+        for (const round of [1, 2]) {
+            const edited = JSON.parse(fs.readFileSync(lamp, 'utf8'));
+            edited.data.name = `Git ${round}`;
+            fs.writeFileSync(lamp, JSON.stringify(edited));
+            git(repo, 'commit', '-qam', 'Edit in Git', '--author=Collaborator <other@example.invalid>',
+                '--date=2025-02-03T10:20:30+0545', '-m', 'Long body '.repeat(90));
+            if (round === 1) git(repo, 'merge', '-q', 'feature/light', '-m', 'Combine');
+            git(repo, 'push', '-q', '--all', 'origin');
+            const tip = git(repo, 'rev-parse', 'HEAD');
+            const gitLog = git(repo, 'rev-list', '--parents', 'main');
+            const clone = path.join(folder, `clone${round}`);
+            git(folder, 'clone', '-q', '--no-local', remote, clone);
+            git(clone, 'gc', '-q', '--prune=now');
+            // Untracked files, repository configuration and hooks are never carried forward.
+            fs.writeFileSync(path.join(clone, 'private.txt'), 'local');
+            fs.mkdirSync(path.join(clone, '.git/hooks'), { recursive: true });
+            fs.writeFileSync(path.join(clone, '.git/hooks/post-commit'), 'local hook');
+            const fresh = await createStore();
+            const imported = await openClone(fresh, clone);
+            assert.equal(fresh.store.getCommitSignature(imported.head), null);
+            const reopened = await createStore(fresh);
+            const snapshot = (await reopened.store.materialize(imported.head)).snapshot;
+            assert.equal(snapshot.entities[0].data.name, `Git ${round}`);
+            assert.equal((await backUp(reopened)).tip, tip, 'unmodified export preserves the exact tip');
+            await commit(reopened, `Grid ${round}`, [cube('lamp', { name: `Grid ${round}` })]);
+            const saved = await backUp(reopened);
+            assert.equal(saved.summary.preservesGit, true);
+            const copy = unpack(saved.bytes);
+            t.after(() => removeFixture(copy.folder));
+            assert.equal(git(copy.repo, 'fsck', '--strict', '--full'), '');
+            assert.equal(git(copy.repo, 'status', '--porcelain'), '');
+            assert.equal(git(copy.repo, 'rev-list', '--parents', 'main^'), gitLog);
+            assert.equal(git(copy.repo, 'rev-parse', 'refs/remotes/origin/feature/light'), feature);
+            assert.equal(git(copy.repo, 'branch', '--list', 'feature/light'), '');
+            assert.equal(git(copy.repo, 'show', 'HEAD:README.md'), 'Team notes');
+            assert.match(git(copy.repo, 'ls-tree', 'HEAD', 'run.sh'), /^100755 /);
+            assert.equal(git(copy.repo, 'remote'), '');
+            for (const file of ['private.txt', '.git/hooks/post-commit']) {
+                assert.equal(fs.existsSync(path.join(copy.repo, file)), false);
+            }
+            git(copy.repo, 'push', '-q', remote, '--all');
+            git(repo, 'pull', '-q', '--ff-only', 'origin', 'main');
+            assert.equal(git(repo, 'rev-parse', 'HEAD'), saved.tip);
+            assert.equal(JSON.parse(fs.readFileSync(lamp, 'utf8')).data.name, `Grid ${round}`);
+        }
+    });
+
+test('a Grid merge continues the incoming Git side even across an unreadable intermediate commit',
+    { skip: !hasGit }, async (t) => {
+        const local = await createStore();
+        await commit(local, 'Shared', [cube('lamp')]);
+        const { folder, repo } = unpack((await backUp(local)).bytes);
+        t.after(() => removeFixture(folder));
+        const file = path.join(repo, git(repo, 'ls-files', 'objects'));
+        const before = fs.readFileSync(file);
+        fs.writeFileSync(file, 'unfinished');
+        git(repo, 'commit', '-qam', 'Broken JSON');
+        fs.writeFileSync(file, before);
+        fs.writeFileSync(path.join(repo, 'notes'), 'keep me');
+        git(repo, 'add', '-A');
+        git(repo, 'commit', '-qm', 'Fixed');
+        const tip = git(repo, 'rev-parse', 'HEAD');
+        const ours = await commit(local, 'Meanwhile', [cube('lamp'), cube('desk')]);
+        const incoming = await local.store.importRepository(zipFolder(repo));
+        assert.equal(incoming.skipped.length, 1);
+        const ourTip = (await backUp(local)).tip;
+        await local.store.commitMerge({
+            layerId: 0, ourHead: ours.hash, theirHead: incoming.head,
+            merged: await local.store.readTree(ours.tree), message: 'Reconcile', authorPublicKey: local.key
+        });
+        await local.store.discardIncoming(incoming.head);
+        const saved = await local.store.captureHistory(0);
+        await local.store.dropLayer(0);
+        assert.equal(local.store.retainedHashes().size, 0);
+        await local.store.restoreHistory(0, saved);
+        const output = unpack((await backUp(local)).bytes);
+        t.after(() => removeFixture(output.folder));
+        assert.equal(git(output.repo, 'log', '-1', '--format=%P'), `${ourTip} ${tip}`);
+        assert.equal(git(output.repo, 'show', 'HEAD:notes'), 'keep me');
+        assert.equal(git(output.repo, 'fsck', '--strict'), '');
+        const snapshot = unpack((await backUp(local, { currentOnly: true })).bytes);
+        t.after(() => removeFixture(snapshot.folder));
+        assert.equal(git(snapshot.repo, 'rev-list', '--count', '--all'), '1');
+        assert.equal(fs.existsSync(path.join(snapshot.repo, 'notes')), false);
+        local.blobs.delete(sha256(Buffer.from('keep me')));
+        await assert.rejects(backUp(local), /preserve Git history/);
+    });
+
+test('Git-only headers survive an amendment without changing Grid authorship or another layer',
+    { skip: !hasGit }, async (t) => {
+        const local = await createStore();
+        const version = await commit(local, 'Start', [cube('lamp')]);
+        const first = await backUp(local);
+        const { folder, repo } = unpack(first.bytes);
+        t.after(() => removeFixture(folder));
+        // An opaque multi-line header exercises byte preservation. Neither
+        // Grid nor this test treats the example as a verified Git signature.
+        const header = 'gpgsig -----BEGIN SSH SIGNATURE-----\n example\n -----END SSH SIGNATURE-----';
+        const body = git(repo, 'cat-file', 'commit', 'HEAD').replace('\n\n', `\n${header}\n\n`);
+        const file = path.join(folder, 'body');
+        fs.writeFileSync(file, body + '\n\nSigned-off-by: Pat Example <pat@example.invalid>\n');
+        const amended = git(repo, 'hash-object', '-w', '-t', 'commit', file);
+        git(repo, 'update-ref', 'HEAD', amended);
+        const result = await local.store.importRepository(zipFolder(repo));
+        assert.equal(result.head, version.hash);
+        assert.equal(result.unsigned, 0);
+        assert.equal((await backUp(local)).tip, first.tip, 'preview cannot substitute a different Git commit');
+        await local.store.adoptHistory(1, { commit: result.head, restored: true });
+        await local.store.discardIncoming(result.head);
+        assert.equal((await backUp(local, { layerId: 1 })).tip, amended);
+        assert.equal((await backUp(local)).tip, first.tip);
+    });
+
+test('Git file changes and deletions on one side survive a Grid merge', { skip: !hasGit }, async (t) => {
+    const first = await createStore();
+    await commit(first, 'Shared', [cube('lamp')]);
+    const { folder, repo } = unpack((await backUp(first)).bytes);
+    t.after(() => removeFixture(folder));
+    fs.writeFileSync(path.join(repo, 'old.txt'), 'old');
+    git(repo, 'add', 'old.txt');
+    git(repo, 'commit', '-qm', 'File');
+    const local = await createStore();
+    await openClone(local, repo);
+    const ours = await commit(local, 'Local', [cube('desk')]);
+    git(repo, 'rm', '-q', 'old.txt');
+    fs.writeFileSync(path.join(repo, 'README.md'), 'Edited');
+    git(repo, 'commit', '-qam', 'Remove old file');
+    const incoming = await local.store.importRepository(zipFolder(repo));
+    await local.store.commitMerge({
+        layerId: 0, ourHead: ours.hash, theirHead: incoming.head,
+        merged: await local.store.readTree(ours.tree), message: 'Merge', authorPublicKey: local.key
+    });
+    const output = unpack((await backUp(local)).bytes);
+    t.after(() => removeFixture(output.folder));
+    assert.equal(git(output.repo, 'ls-files', 'old.txt'), '');
+    assert.equal(git(output.repo, 'show', 'HEAD:README.md'), 'Edited');
+    assert.equal(git(output.repo, 'rev-parse', 'HEAD^2'), git(repo, 'rev-parse', 'HEAD'));
+});
+
+test('a link cannot supply a Grid record or cause a partial import', { skip: !hasGit }, async (t) => {
+    const original = await createStore();
+    await commit(original, 'Start', [cube('lamp')]);
+    const { folder, repo } = unpack((await backUp(original)).bytes);
+    t.after(() => removeFixture(folder));
+    git(repo, 'update-index', '--add', '--cacheinfo', '120000', git(repo, 'rev-parse', 'HEAD:README.md'), 'world.json');
+    git(repo, 'commit', '-qm', 'Link');
+    const fresh = await createStore();
+    await assert.rejects(fresh.store.importRepository(zipFolder(repo)), /must be regular files/);
+    assert.equal(fresh.writes.length, 0);
+    assert.equal(fresh.blobs.size, 0);
+});
+
+test('dropping a Git branch releases files unique to it and keeps the remaining history',
+    { skip: !hasGit }, async (t) => {
+        const original = await createStore();
+        await commit(original, 'Base', [cube('lamp')]);
+        const { folder, repo } = unpack((await backUp(original)).bytes);
+        t.after(() => removeFixture(folder));
+        const tip = git(repo, 'rev-parse', 'main');
+        git(repo, 'switch', '-qc', 'discard');
+        const note = Buffer.from('branch-only');
+        fs.writeFileSync(path.join(repo, 'draft.txt'), note);
+        git(repo, 'add', 'draft.txt');
+        git(repo, 'commit', '-qm', 'Unmerged');
+        git(repo, 'switch', '-q', 'main');
+        const local = await createStore();
+        await openClone(local, repo);
+        assert.ok(local.store.retainedHashes().has(sha256(note)));
+        await local.store.deleteBranch(0, 'discard');
+        assert.equal(local.store.retainedHashes().has(sha256(note)), false);
+        assert.equal((await backUp(local)).tip, tip);
+    });
+
+test('a shallow clone with a symlink and uninitialized submodule pushes normally and deepens in place',
+    { skip: !hasGit }, async (t) => {
+        const original = await createStore();
+        await commit(original, 'Grid base', [cube('lamp')]);
+        const { folder, repo } = unpack((await backUp(original)).bytes);
+        t.after(() => removeFixture(folder));
+        const child = path.join(folder, 'child');
+        git(folder, 'init', '-q', child);
+        fs.writeFileSync(path.join(child, 'private.txt'), 'Do not include this repository');
+        git(child, 'add', '.');
+        git(child, 'commit', '-qm', 'Child');
+        const pin = git(child, 'rev-parse', 'HEAD');
+        const target = '../outside-the-repository';
+        fs.writeFileSync(path.join(folder, 'target'), target);
+        const linkBlob = git(repo, 'hash-object', '-w', path.join(folder, 'target'));
+        git(repo, 'update-index', '--add', '--cacheinfo', '120000', linkBlob, 'alias');
+        git(repo, 'commit', '-qm', 'Link');
+        const linkCommit = git(repo, 'rev-parse', 'HEAD');
+        git(repo, 'submodule', 'add', '-q', child, 'lib/widget');
+        git(repo, 'commit', '-qm', 'Pin');
+        const tip = git(repo, 'rev-parse', 'HEAD');
+        const remote = path.join(folder, 'remote.git');
+        git(folder, 'clone', '-q', '--bare', repo, remote);
+        git(remote, 'config', 'receive.fsckObjects', 'true');
+        git(remote, 'config', 'receive.denyNonFastForwards', 'true');
+        const short = path.join(folder, 'short');
+        git(folder, 'clone', '-q', '-c', 'core.symlinks=false', '--no-local', '--depth=1', remote, short);
+        const local = await createStore();
+        const imported = await openClone(local, short);
+        assert.equal(imported.shallowGit, true);
+        assert.equal(imported.symlinks, 1);
+        assert.deepEqual(imported.submodules, [{ path: 'lib/widget', commit: pin, checkout: 'missing' }]);
+        assert.match(describeImport(imported), /no checkout/);
+        assert.equal(await local.store.hasShallowAncestor(imported.head), true);
+        assert.equal((await local.store.diffCommit(imported.head)).shallow, true);
+        assert.equal((await local.store.summarizeCommit(imported.head)).shallow, true);
+        assert.equal((await backUp(local)).tip, tip);
+        const next = await commit(local, 'After shallow import', [cube('lamp'), cube('desk')]);
+        const saved = await backUp(local);
+        assert.ok(saved.summary.shallowGit && saved.summary.incomplete);
+        assert.deepEqual(saved.summary.submodules, imported.submodules);
+        const notice = describeBackup(saved.summary, saved.bytes.length).map((block) => block.text).join(' ');
+        assert.match(notice, /lib\/widget @/);
+        assert.match(notice, /plain text/);
+        assert.match(notice, /deeper clone/);
+        const check = (backup, boundary) => {
+            const copy = unpack(backup.bytes);
+            t.after(() => removeFixture(copy.folder));
+            const cwd = copy.repo;
+            assert.equal(git(cwd, 'rev-parse', 'HEAD'), saved.tip);
+            assert.equal(git(cwd, 'rev-parse', 'HEAD^'), tip);
+            assert.equal(git(cwd, 'rev-parse', '--is-shallow-repository'), String(!!boundary));
+            if (boundary) assert.equal(fs.readFileSync(path.join(cwd, '.git/shallow'), 'utf8').trim(), boundary);
+            assert.equal(git(cwd, 'fsck', '--strict', '--full'), '');
+            assert.equal(git(cwd, 'status', '--porcelain'), '');
+            assert.equal(git(cwd, 'config', 'core.symlinks'), 'false');
+            assert.equal(fs.lstatSync(path.join(cwd, 'alias')).isFile(), true);
+            assert.equal(fs.readFileSync(path.join(cwd, 'alias'), 'utf8'), target);
+            assert.equal(git(cwd, 'ls-tree', 'HEAD', 'alias'), `120000 blob ${linkBlob}\talias`);
+            assert.equal(git(cwd, 'ls-tree', 'HEAD', 'lib/widget'), `160000 commit ${pin}\tlib/widget`);
+            assert.equal(git(cwd, 'rev-parse', 'HEAD:.gitmodules'), git(repo, 'rev-parse', 'HEAD:.gitmodules'));
+            assert.deepEqual(fs.readdirSync(path.join(cwd, 'lib/widget')), []);
+            assert.equal(fs.existsSync(path.join(cwd, '.git/modules')), false);
+            assert.throws(() => git(cwd, 'cat-file', '-e', pin));
+            return cwd;
+        };
+        const output = check(saved, tip);
+        git(output, 'push', '-q', remote, 'main');
+        assert.equal(git(remote, 'rev-parse', 'main'), saved.tip);
+        // Only an explicit Git operation checks out the disposable child.
+        git(output, 'submodule', 'update', '--init', '-q');
+        const nested = path.join(output, 'lib/widget');
+        assert.equal(git(nested, 'rev-parse', 'HEAD'), pin);
+        const preview = await createStore();
+        const synced = await preview.store.importRepository(zipFolder(output));
+        assert.equal(synced.submodules[0].checkout, 'matched');
+        git(nested, 'commit', '-q', '--allow-empty', '-m', 'Different revision');
+        const mismatch = await preview.store.importRepository(zipFolder(output));
+        assert.equal(mismatch.submodules[0].checkout, 'different');
+        assert.equal(mismatch.submodules[0].commit, pin);
+        assert.ok(!preview.blobs.has(sha256(Buffer.from('Do not include this repository'))));
+        // A deeper clone of the original repository, without the new Grid
+        // commit, still fills the gap under it. Its tip is never adopted.
+        const partial = path.join(folder, 'partial');
+        git(folder, 'clone', '-q', '-c', 'core.symlinks=false', '--no-local', '--depth=2', repo, partial);
+        const more = await local.store.importRepository(zipFolder(partial));
+        assert.equal(more.head, imported.head);
+        await local.store.discardIncoming(more.head);
+        check(await backUp(local), linkCommit);
+        git(partial, 'fetch', '-q', '--unshallow');
+        const full = await local.store.importRepository(zipFolder(partial));
+        assert.equal(full.head, imported.head);
+        await local.store.discardIncoming(full.head);
+        const reopened = await createStore(local);
+        assert.equal(reopened.store.getLayerRefs(0).head, next.hash);
+        assert.equal((await reopened.store.listCommits(0)).length, 4);
+        assert.equal(await reopened.store.hasShallowAncestor(next.hash), false);
+        const final = await backUp(reopened);
+        assert.equal(final.summary.incomplete, false);
+        const deep = check(final, null);
+        const other = await createStore();
+        const entire = await openClone(other, deep);
+        assert.equal(entire.head, next.hash);
+        assert.equal((await other.store.listCommits(0)).length, 4);
+        assert.equal((await backUp(other)).tip, saved.tip);
+        const single = await backUp(reopened, { currentOnly: true });
+        assert.equal(single.summary.symlinks, 0);
+        assert.deepEqual(single.summary.submodules, []);
+        assert.equal(single.summary.shallowGit, false);
+    });
+
+test('a shallow Grid merge tip keeps its signature and both parents across a failed then successful deepening',
+    { skip: !hasGit }, async (t) => {
+        const original = await sampleHistory();
+        const saved = await backUp(original);
+        const { folder, repo } = unpack(saved.bytes);
+        t.after(() => removeFixture(folder));
+        const short = path.join(folder, 'short');
+        git(folder, 'clone', '-q', '--no-local', '--depth=1', repo, short);
+        const local = await createStore();
+        const imported = await openClone(local, short);
+        assert.equal(imported.unsigned, 0);
+        assert.equal(await local.store.hasShallowAncestor(imported.head), true);
+        const added = await commit(local, 'Local continuation', [cube('sky')]);
+        const before = await backUp(local);
+        assert.equal(before.summary.shallowGit, true);
+        const storage = local.modules['core.storage'].api;
+        const write = storage.saveFile;
+        storage.saveFile = (name, data) => name === local.store.filename()
+            ? { error: 'Rejected depth update' } : write(name, data);
+        await assert.rejects(local.store.importRepository(saved.bytes), /Rejected depth update/);
+        storage.saveFile = write;
+        assert.equal((await backUp(local)).summary.shallowGit, true);
+        assert.equal((await local.store.listCommits(0)).length, 2);
+        const full = await local.store.importRepository(saved.bytes);
+        await local.store.discardIncoming(full.head);
+        const reopened = await createStore(local);
+        const after = await backUp(reopened);
+        assert.equal(after.tip, before.tip);
+        assert.equal(after.summary.shallowGit, false);
+        assert.equal(reopened.store.getLayerRefs(0).head, added.hash);
+        assert.equal(await reopened.store.hasShallowAncestor(added.hash), false);
+        const deep = unpack(after.bytes);
+        t.after(() => removeFixture(deep.folder));
+        assert.equal(git(deep.repo, 'rev-parse', 'HEAD^'), saved.tip);
+        assert.equal(git(deep.repo, 'rev-list', '--parents', 'HEAD^'), git(repo, 'rev-list', '--parents', 'HEAD'));
+        assert.equal(git(deep.repo, 'fsck', '--strict', '--full'), '');
+    });
+
+function extracted(t, backup) {
+    const { folder, repo } = unpack(backup.bytes);
+    t.after(() => removeFixture(folder));
+    return repo;
+}
+
+async function gardenRepo(t) {
+    const seed = await createStore();
+    await commit(seed, 'Garden', [cube('lamp')]);
+    return extracted(t, await backUp(seed));
+}
+
+test('detached HEAD stays detached, even at a shared tip, and a Grid edit leaves every branch in place',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        const branch = 'feature/éclairage+fog';
+        git(repo, 'branch', branch);
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'On main');
+        const before = git(repo, 'show-ref');
+        for (const rev of ['main', 'main^']) {
+            git(repo, 'switch', '-q', '--detach', rev);
+            const local = await createStore();
+            const imported = await local.store.importRepository(zipFolder(repo));
+            assert.equal(imported.detached, true);
+            await local.store.adoptHistory(0, { commit: imported.head, restored: true });
+            const reopened = await createStore(local);
+            assert.equal(reopened.store.getLayerRefs(0).branch, null);
+            await commit(reopened, 'Detached edit', [cube('desk')]);
+            const output = extracted(t, await reopened.store.exportRepository(0));
+            assert.equal(git(output, 'branch', '--show-current'), '');
+            assert.equal(git(output, 'show-ref'), before);
+            assert.equal(git(output, 'rev-parse', 'HEAD^'), git(repo, 'rev-parse', rev));
+            assert.equal(git(output, 'fsck', '--strict', '--full'), '');
+        }
+        git(repo, 'switch', '-q', branch);
+        const local = await createStore();
+        await openClone(local, repo);
+        const reopened = await createStore(local);
+        assert.equal(reopened.store.getLayerRefs(0).branch, branch);
+        await commit(reopened, 'On feature', [cube('desk')]);
+        const output = extracted(t, await reopened.store.exportRepository(0));
+        assert.equal(git(output, 'branch', '--show-current'), branch);
+        assert.equal(git(output, 'rev-parse', 'main'), git(repo, 'rev-parse', 'main'));
+    });
+
+test('remote tips, tag-only ancestry, nested annotated tags and notes survive packed refs, GC and reload',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        git(repo, 'notes', 'add', '-m', 'Review note');
+        git(repo, 'switch', '--detach', '-q');
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'Remote ahead');
+        git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+        git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+        git(repo, 'update-ref', 'refs/remotes/team/main', 'HEAD^');
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'Tag only');
+        git(repo, 'tag', 'light');
+        git(repo, 'tag', '-a', 'release/v1', '-m', 'Annotated tag');
+        git(repo, 'tag', '-a', 'nested', 'release/v1', '-m', 'Outer tag');
+        git(repo, 'switch', '-q', 'main');
+        git(repo, 'gc', '-q');
+        const expected = git(repo, 'show-ref', '-d');
+        const fresh = await createStore();
+        const read = await openClone(fresh, repo);
+        assert.deepEqual([read.remotes, read.tags, read.notes], [3, 3, 1]);
+        for (const hash of fresh.blobs.keys()) if (!fresh.store.retainedHashes().has(hash)) fresh.blobs.delete(hash);
+        const reopened = await createStore(fresh);
+        const output = extracted(t, await backUp(reopened));
+        assert.equal(git(output, 'show-ref', '-d'), expected);
+        assert.equal(git(output, 'notes', 'show'), 'Review note');
+        assert.equal(git(output, 'symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/remotes/origin/main');
+        assert.equal(git(output, 'fsck', '--strict', '--full'), '');
+        assert.equal(git(output, 'remote'), '');
+        const second = await createStore();
+        await openClone(second, output);
+        await commit(second, 'Local change', [cube('desk')]);
+        const edited = extracted(t, await backUp(second));
+        const others = (cwd) => git(cwd, 'for-each-ref', 'refs/tags', 'refs/remotes', 'refs/notes');
+        assert.equal(others(edited), others(repo));
+        const current = extracted(t, await backUp(second, { currentOnly: true }));
+        assert.equal(others(current), '');
+    });
+
+test('an asset edited under an old hash follows the new bytes without changing the older version',
+    { skip: !hasGit }, async (t) => {
+        const seed = await sampleHistory();
+        const repo = extracted(t, await backUp(seed));
+        const changed = Buffer.from('a new picture');
+        const hash = sha256(changed);
+        fs.writeFileSync(path.join(repo, 'assets', seed.picture + '.png'), changed);
+        git(repo, 'commit', '-qam', 'Replace image');
+        const local = await createStore();
+        const read = await openClone(local, repo);
+        assert.equal(read.changedAssets, 1);
+        const { snapshot, commit: tip } = await local.store.materialize(read.head);
+        const picture = (value) => value.entities.find((entity) => entity.data.name === 'photo').data.hash;
+        assert.equal(picture(snapshot), hash);
+        assert.equal(picture((await local.store.materialize(tip.parents[0])).snapshot), seed.picture);
+        assert.ok(local.blobs.get(hash).equals(changed));
+        assert.equal(local.store.getCommitSignature(read.head), null);
+        await commit(local, 'Unrelated', [...snapshot.entities, cube('desk')]);
+        const out = extracted(t, await backUp(local));
+        assert.equal(git(out, 'rev-parse', 'HEAD^'), git(repo, 'rev-parse', 'HEAD'));
+        assert.equal(git(out, 'show', 'HEAD:assets/' + hash), changed.toString());
+        assert.equal(git(out, 'ls-files', 'assets/' + seed.picture + '.png'), '');
+    });
+
+test('LFS pointers survive an ordinary edit and are never stored as the promised attachment',
+    { skip: !hasGit }, async (t) => {
+        const seed = await withMissingFile();
+        const repo = extracted(t, await backUp(seed));
+        const pointer = 'version https://git-lfs.github.com/spec/v1\noid sha256:' + seed.hash + '\nsize 27\n';
+        fs.mkdirSync(path.join(repo, 'assets'));
+        fs.writeFileSync(path.join(repo, 'assets', seed.hash), pointer);
+        git(repo, 'add', 'assets');
+        git(repo, 'commit', '-qm', 'LFS');
+        const local = await createStore();
+        const read = await openClone(local, repo);
+        assert.equal(read.lfsPointers, 1);
+        assert.ok(read.missingAssets.includes(seed.hash));
+        assert.equal(local.blobs.has(seed.hash), false);
+        local.blobs.set(seed.hash, LOST);
+        await commit(local, 'Add desk', [seed.photo, cube('desk')]);
+        const backup = await backUp(local);
+        assert.equal(backup.summary.allAssetBytesIncluded, false);
+        assert.match(JSON.stringify(describeBackup(backup.summary, backup.bytes.length)), /Git LFS/);
+        const out = extracted(t, backup);
+        assert.equal(git(out, 'show', 'HEAD:assets/' + seed.hash), pointer.trim());
+        assert.equal(git(out, 'rev-parse', 'HEAD^'), git(repo, 'rev-parse', 'HEAD'));
+        assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+    });
+
+test('a conflict outside Grid stops a merge before any ref or storage write', { skip: !hasGit }, async (t) => {
+    const repo = await gardenRepo(t);
+    git(repo, 'switch', '-qc', 'other');
+    fs.writeFileSync(path.join(repo, 'README.md'), 'Their edit');
+    git(repo, 'commit', '-qam', 'Theirs');
+    git(repo, 'switch', '-q', 'main');
+    fs.writeFileSync(path.join(repo, 'README.md'), 'My edit');
+    git(repo, 'commit', '-qam', 'Ours');
+    const local = await createStore();
+    await openClone(local, repo);
+    const refs = local.store.getLayerRefs(0);
+    const writes = local.writes.length;
+    const blobs = local.blobs.size;
+    await assert.rejects(local.store.preflightGitMerge(0, refs.branches.other), /README.md/);
+    await assert.rejects(local.store.commitMerge({
+        layerId: 0, ourHead: refs.head, theirHead: refs.branches.other, merged: {}
+    }), /README.md/);
+    assert.deepEqual(local.store.getLayerRefs(0), refs);
+    assert.deepEqual([local.blobs.size, local.writes.length], [blobs, writes]);
+    assert.equal((await backUp(local)).tip, git(repo, 'rev-parse', 'HEAD'));
+});
+
+test('portable paths reject device names and invalid components without changing Git identities', async () => {
+    const { checkGitPath, checkPortablePaths, validGitBranch } = await import('../src/modules/core/history/GitFormat.js');
+    for (const part of ['CON', 'aux.json', 'PrN.txt', 'NUL .bin', 'LPT³', 'CoM1.foo', 'CONOUT$',
+        'a?b', 'a|b', 'a*b', 'a"b', '<a>', 'x'.repeat(256), 'ø'.repeat(128)]) {
+        assert.throws(() => checkGitPath('a/' + part + '/item'), /Unsafe path/);
+        assert.equal(validGitBranch('feature/' + part), false);
+    }
+    for (const name of ['auxiliary', 'com10', 'null.txt', 'a b', 'ø'.repeat(127)]) checkGitPath(name);
+    for (const names of [['Art/a', 'art/b'], ['é/a', 'e\u0301/b']]) {
+        assert.throws(() => checkPortablePaths(names, 'Conflicting folders'), /Conflicting folders/);
+    }
+    checkPortablePaths(['e\u0301/a', 'e\u0301/b'], 'Conflicting folders');
+    const local = await createStore();
+    await commit(local, 'Garden', [cube('lamp')]);
+    const first = await local.store.exportRepository(0);
+    const backup = await local.store.exportRepository(0, { label: 'NUL.txt' });
+    assert.equal(backup.filename, 'grid-history-git.zip');
+    assert.deepEqual(backup.bytes, first.bytes);
+    const long = await local.store.exportRepository(0, { label: 'a'.repeat(47) + '.txt' });
+    assert.ok(Object.keys(unzipSync(long.bytes)).every(name => name.startsWith('a'.repeat(47) + '/')));
+});
+
+test('full backup limits and ref safety apply before producing an unreadable ZIP', async () => {
+    const local = await createStore();
+    await commit(local, 'Garden', [cube('lamp')]);
+    for (let i = 1; i < 32; i++) await local.store.createBranch(0, 'alias-' + i);
+    const fresh = await createStore();
+    const accepted = await fresh.store.importRepository((await local.store.exportRepository(0)).bytes);
+    assert.equal(accepted.branches.length, 32);
+    await local.store.createBranch(0, 'extra');
+    await assert.rejects(local.store.exportRepository(0), /32 local branches/);
+    const current = await local.store.exportRepository(0, { currentOnly: true });
+    assert.equal(current.summary.branches.length, 1);
+    const files = unzipSync(current.bytes);
+    const main = Object.keys(files).find((name) => name.endsWith('refs/heads/main'));
+    for (const bad of ['../hooks/pre-commit', 'constructor', 'MAIN', 'main/two', 'bad.lock']) {
+        const original = { ...files, [main.slice(0, -4) + bad]: files[main] };
+        await assert.rejects(fresh.store.importRepository(zipSync(original)), /Git ref/);
+    }
+});
+
+test('linked worktrees and missing promised objects fail before storing anything', { skip: !hasGit }, async (t) => {
+    const repo = await gardenRepo(t);
+    const linked = path.join(path.dirname(repo), 'worktree');
+    git(repo, 'worktree', 'add', '-q', '--detach', linked);
+    const local = await createStore();
+    await assert.rejects(local.store.importRepository(zipFolder(linked)), /linked worktree/);
+    git(repo, 'config', 'remote.origin.promisor', 'true');
+    const full = zipFolder(repo);
+    const files = unzipSync(full);
+    for (const name of Object.keys(files)) if (name.endsWith('.pack') || name.endsWith('.idx')) delete files[name];
+    await assert.rejects(local.store.importRepository(zipSync(files)), /partial clone/);
+    assert.equal(local.blobs.size, 0);
+    assert.equal((await local.store.importRepository(full)).partial, true);
+});
+
+test('staged, unstaged and untracked changes stay out of history and import warns about the boundary',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        fs.writeFileSync(path.join(repo, 'README.md'), 'Staged');
+        git(repo, 'add', 'README.md');
+        fs.appendFileSync(path.join(repo, 'README.md'), 'Unstaged');
+        fs.writeFileSync(path.join(repo, 'private.txt'), 'Local');
+        const local = await createStore();
+        const read = await openClone(local, repo);
+        assert.match(describeImport(read), /committed files only/);
+        const out = extracted(t, await backUp(local));
+        assert.equal(git(out, 'status', '--porcelain'), '');
+        assert.equal(git(out, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD'));
+        assert.equal(fs.existsSync(path.join(out, 'private.txt')), false);
+    });
+
+// Every provider must survive the same staged workflow. Add an example
+// here before a new owner starts writing durable history.
+const fileService = createHistoryService([fileHistoryProvider]);
+const fileRecord = (path, hash, id = 'stable-id') => ({ id, type: 'file', data: { path, hash } });
+for (const { kind, key, service, record } of [
+    { kind: 'world', key: 0, record: (name, hash) => cube('art', { name, hash }) },
+    { kind: 'prefab', key: 'chair', record: (name, hash) => ({
+        id: 'chair', type: 'prefab:definition', data: { name, revision: 1, data: { hash } }
+    }) },
+    { kind: 'files', key: 'library', service: fileService, record: fileRecord }
+]) {
+    test(kind + ' history preserves identity through a rename, Git edit, reload and fast-forward',
+        { skip: !hasGit }, async (t) => {
+            const profile = { kind, service };
+            const owner = await createStore(profile);
+            const save = async (local, name, bytes) => {
+                const hash = sha256(bytes);
+                local.blobs.set(hash, bytes);
+                return local.store.commit({
+                    layerId: key, authorPublicKey: local.key, snapshot: { entities: [record(name, hash)] }
+                });
+            };
+            const first = await save(owner, 'before.png', PNG);
+            const renamed = await save(owner, 'art/after.png', PNG);
+            assert.deepEqual(renamed.changes.changed, [record('', '').id]);
+            const repo = extracted(t, await owner.store.exportRepository(key));
+            git(repo, 'tag', '-a', 'before', '-m', 'Before rename', 'HEAD^');
+            fs.writeFileSync(path.join(repo, 'README.md'), 'From Git');
+            git(repo, 'commit', '-qam', 'Native');
+            const fresh = await createStore(profile);
+            const opened = await openClone(fresh, repo, key);
+            assert.equal(opened.unsigned, 1);
+            assert.equal(fresh.store.getCommitSignature(first.hash), owner.store.getCommitSignature(first.hash));
+            const local = await createStore({ ...fresh, ...profile });
+            await save(local, 'art/after.png', LOST);
+            assert.deepEqual((await local.store.materialize(first.hash)).snapshot.entities,
+                (await owner.store.materialize(first.hash)).snapshot.entities);
+            for (const bytes of [PNG, LOST]) assert.ok(local.store.collectForGC(new Set()).has(sha256(bytes)));
+            const full = extracted(t, await local.store.exportRepository(key));
+            assert.equal(git(full, 'fsck', '--strict', '--full'), '');
+            assert.equal(git(full, 'rev-parse', 'HEAD^'), git(repo, 'rev-parse', 'HEAD'));
+            assert.equal(git(full, 'rev-parse', 'before'), git(repo, 'rev-parse', 'before'));
+            assert.equal(git(full, 'show', 'HEAD:README.md'), 'From Git');
+            const remote = path.join(path.dirname(repo), 'origin.git');
+            git(repo, 'clone', '--bare', '-q', repo, remote);
+            git(remote, 'config', 'receive.denyNonFastForwards', 'true');
+            git(remote, 'config', 'receive.fsckObjects', 'true');
+            git(full, 'push', '-q', remote, 'main');
+            assert.equal(git(remote, 'rev-parse', 'main'), git(full, 'rev-parse', 'HEAD'));
+            const current = extracted(t, await local.store.exportRepository(key, { currentOnly: true }));
+            assert.equal(git(current, 'rev-list', '--all', '--count'), '1');
+            assert.equal(git(current, 'tag'), '');
+        });
+}
+
+test('an opt-in file provider validates stable IDs, paths and content on local and imported writes', async () => {
+    const local = await createStore({ service: fileService, kind: 'files' });
+    const file = fileRecord('folder/image.png', sha256(PNG));
+    for (const entities of [
+        [fileRecord('../outside', sha256(PNG))], [fileRecord('image', 'wrong')],
+        [file, fileRecord('other', sha256(PNG))], [file, fileRecord('Folder/Image.png', sha256(PNG), 'other')],
+        [file, fileRecord('folder', sha256(PNG), 'other')]
+    ]) {
+        await assert.rejects(local.store.commit({ layerId: 'library', snapshot: { entities } }), /file|path/i);
+    }
+    assert.equal(local.writes.length, 0);
+    const sender = await createStore({ service: fileService, kind: 'files' });
+    await sender.store.commit({ layerId: 'library', snapshot: { entities: [file] } });
+    const zip = unzipSync((await sender.store.exportRepository('library')).bytes);
+    const files = Object.fromEntries(Object.entries(zip).filter(([key]) => !key.includes('/.git/')));
+    const key = Object.keys(files).find((name) => name.includes('/objects/'));
+    files[key] = new TextEncoder().encode(JSON.stringify(fileRecord('/absolute', sha256(PNG))));
+    await assert.rejects(local.store.importRepository(zipSync(files)), /Unsafe path/);
+    assert.equal(local.blobs.size, 0);
+});
+
+test('one-sided Git file edits on divergent branches use the shared base during merge preview',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        git(repo, 'switch', '-qc', 'edit');
+        fs.writeFileSync(path.join(repo, 'README.md'), 'A change on one side');
+        git(repo, 'commit', '-qam', 'Edit');
+        git(repo, 'switch', '-q', 'main');
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'Unrelated');
+        const local = await createStore();
+        await openClone(local, repo);
+        const { head, branches } = local.store.getLayerRefs(0);
+        await local.store.commitMerge({
+            layerId: 0, ourHead: head, theirHead: branches.edit,
+            merged: await local.store.readTree((await local.store.readCommit(head)).tree)
+        });
+        const output = extracted(t, await backUp(local));
+        assert.equal(git(output, 'show', 'HEAD:README.md'), 'A change on one side');
+        assert.equal(git(output, 'fsck', '--strict', '--full'), '');
+    });
+
+test('a detached repository with no named refs still opens in Git', { skip: !hasGit }, async (t) => {
+    const repo = await gardenRepo(t);
+    git(repo, 'switch', '-q', '--detach');
+    git(repo, 'branch', '-D', 'main');
+    const local = await createStore();
+    const imported = await local.store.importRepository(zipFolder(repo));
+    await local.store.adoptHistory(0, { commit: imported.head, restored: true });
+    const output = extracted(t, await local.store.exportRepository(0));
+    assert.equal(git(output, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD'));
+    assert.equal(git(output, 'for-each-ref'), '');
+    assert.equal(git(output, 'fsck', '--strict', '--full'), '');
+});
+
+test('incoming notes and remote refs can fast-forward, but a moved tag stops the merge',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        git(repo, 'tag', 'v1');
+        git(repo, 'notes', 'add', '-m', 'One');
+        git(repo, 'update-ref', 'refs/remotes/team/main', 'HEAD');
+        const local = await createStore();
+        await openClone(local, repo);
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'Two');
+        git(repo, 'notes', 'add', '-m', 'Two');
+        git(repo, 'update-ref', 'refs/remotes/team/main', 'HEAD');
+        const next = await local.store.importRepository(zipFolder(repo));
+        const refs = local.store.getLayerRefs(0);
+        await local.store.commitMerge({
+            layerId: 0, ourHead: refs.head, theirHead: next.head,
+            merged: await local.store.readTree((await local.store.readCommit(next.head)).tree)
+        });
+        await local.store.discardIncoming(next.head);
+        const output = extracted(t, await backUp(local));
+        assert.equal(git(output, 'notes', 'show', 'HEAD^2'), 'Two');
+        assert.equal(git(output, 'rev-parse', 'refs/remotes/team/main'), git(repo, 'rev-parse', 'HEAD'));
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'Three');
+        git(repo, 'tag', '-f', 'v1');
+        const moved = await local.store.importRepository(zipFolder(repo));
+        await assert.rejects(local.store.preflightGitMerge(0, moved.head), /refs\/tags\/v1/);
+    });
+
+const { snapshotRepository, registerHistoryRepository } = await import('../electron/history-repository.js');
+const { lfsPath, pointerBytes } = await import('../shared/git-lfs.js');
+const hasLfs = hasGit && spawnSync('git', ['lfs', 'version']).status === 0;
+
+test('pending repositories survive queue pressure, shared heads, restart and selective dismissal',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        const local = await createStore();
+        git(repo, 'switch', '-qc', 'unique');
+        git(repo, 'commit', '-qm', 'only here', '--allow-empty');
+        git(repo, 'switch', '-q', 'main');
+        git(repo, 'tag', 'first-copy');
+        const first = await local.store.importRepository(zipFolder(repo));
+        const side = first.branches.find(entry => entry.branch === 'unique').hash;
+        git(repo, 'tag', '-d', 'first-copy');
+        git(repo, 'branch', '-D', 'unique');
+        for (let i = 1; i < 32; i++) git(repo, 'branch', 'copy-' + i);
+        const bytes = zipFolder(repo);
+        for (let i = 0; i < 8; i++) await local.store.importRepository(bytes);
+        const reopened = await createStore(local);
+        assert.equal(reopened.store.listIncoming().length, 258);
+        assert.ok(reopened.store.retainedHashes().has(side));
+        const before = reopened.writes.length;
+        await assert.rejects(reopened.store.importRepository(bytes), /queue is full/);
+        assert.equal(reopened.writes.length, before);
+        await reopened.store.adoptHistory(0, { commit: first.head, restored: true, importId: first.importId });
+        const out = extracted(t, await backUp(reopened));
+        assert.equal(git(out, 'tag'), 'first-copy');
+        assert.equal(git(out, 'branch', '--list', 'copy-1'), '');
+        await reopened.store.discardIncoming(first.head, first.importId);
+        assert.equal(reopened.store.listIncoming().length, 257);
+        assert.equal(await reopened.store.discardIncoming(first.head, first.importId), false);
+        const { importId } = reopened.store.listIncoming()[0];
+        await reopened.store.adoptHistory(1, { commit: first.head, restored: true, importId, importedBranch: 'copy-3' });
+        assert.equal(reopened.store.getLayerRefs(1).branch, 'copy-3');
+        await reopened.store.discardIncoming(first.head, importId, 'copy-3');
+        assert.equal(reopened.store.listIncoming().length, 256);
+    });
+
+test('current-only LFS exports use verified portable objects and keep tracking new Grid assets',
+    { skip: !hasGit }, async (t) => {
+        const seed = await withMissingFile();
+        seed.blobs.set(seed.hash, LOST);
+        await assert.rejects(seed.store.exportRepository(0, { lfs: true }), /current-only/);
+        const backup = await seed.store.exportRepository(0, { currentOnly: true, lfs: true });
+        assert.equal(backup.summary.allAssetBytesIncluded, true);
+        assert.equal(backup.summary.lfsBytes, LOST.length);
+        const repo = extracted(t, backup);
+        const native = git(repo, 'rev-parse', 'HEAD');
+        const payload = path.join(repo, '.git', lfsPath(seed.hash));
+        assert.deepEqual(fs.readFileSync(payload), LOST);
+        assert.match(git(repo, 'show', 'HEAD:assets/' + seed.hash), /oid sha256:/);
+        const fresh = await createStore();
+        fs.writeFileSync(payload, Buffer.alloc(LOST.length));
+        await assert.rejects(fresh.store.importRepository(zipFolder(repo)), /does not match/);
+        assert.equal(fresh.blobs.size, 0);
+        fs.writeFileSync(payload, LOST);
+        const read = await openClone(fresh, repo);
+        assert.deepEqual(read.missingLfs, []);
+        const reopened = await createStore(fresh);
+        assert.ok(reopened.store.retainedHashes().has(seed.hash));
+        const hash = sha256(PNG);
+        reopened.blobs.set(hash, PNG);
+        await commit(reopened, 'Replacement picture', [cube('photo', { hash })]);
+        const saved = await backUp(reopened);
+        const out = extracted(t, saved);
+        assert.equal(saved.summary.lfsPointers, 2);
+        assert.equal(git(out, 'rev-parse', 'HEAD^'), native);
+        assert.equal(git(out, 'show', 'HEAD:assets/' + hash + '.png'), Buffer.from(pointerBytes(hash, PNG.length)).toString().trim());
+        assert.deepEqual(fs.readFileSync(path.join(out, '.git', lfsPath(hash))), PNG);
+        assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+        if (hasLfs) {
+            git(out, 'lfs', 'install', '--local', '--skip-repo');
+            git(out, 'lfs', 'fsck', '--pointers');
+            git(out, 'lfs', 'fsck', '--objects');
+            git(out, 'lfs', 'checkout');
+            assert.deepEqual(fs.readFileSync(path.join(out, 'assets', hash + '.png')), PNG);
+            assert.equal(git(out, 'status', '--porcelain'), '');
+        }
+    });
+
+test('a tag-only LFS file outside assets is disclosed, repairable and retained offline',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        const hash = sha256(LOST);
+        git(repo, 'switch', '-qc', 'draft');
+        fs.writeFileSync(path.join(repo, 'model.psd'), pointerBytes(hash, LOST.length));
+        git(repo, 'add', 'model.psd');
+        git(repo, 'commit', '-qm', 'source');
+        git(repo, 'tag', '-am', 'Drawing', 'drawing');
+        git(repo, 'switch', '-q', 'main');
+        git(repo, 'branch', '-D', 'draft');
+        git(repo, 'notes', 'add', '-m', 'preserve');
+        const local = await createStore();
+        const read = await openClone(local, repo);
+        assert.deepEqual(read.missingLfs, [hash]);
+        assert.match(describeImport(read), /0 of 1 Git LFS/);
+        assert.equal((await backUp(local)).summary.allAssetBytesIncluded, false);
+        const file = path.join(repo, '.git', lfsPath(hash));
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, LOST);
+        const { bytes } = await snapshotRepository(repo);
+        const complete = await local.store.importRepository(bytes);
+        assert.deepEqual(complete.missingLfs, []);
+        await local.store.discardIncoming(complete.head, complete.importId);
+        const reopened = await createStore(local);
+        assert.ok(reopened.store.retainedHashes().has(hash));
+        const saved = await backUp(reopened);
+        assert.equal(saved.summary.allAssetBytesIncluded, true);
+        const out = extracted(t, saved);
+        assert.equal(git(out, 'show-ref'), git(repo, 'show-ref'));
+        assert.deepEqual(fs.readFileSync(path.join(out, '.git', lfsPath(hash))), LOST);
+    });
+
+test('tracking matches Git path rules and nested overrides without running arbitrary filters', async () => {
+    const { assetFilter } = await import('../src/modules/core/history/GitAttributes.js');
+    const rules = new Map([
+        ['.gitattributes', { bytes: Buffer.from('assets/** filter=lfs\n') }],
+        ['assets/.gitattributes', { bytes: Buffer.from('*.png -filter\n/a[0-9]?.png filter=lfs\n') }]
+    ]);
+    const match = assetFilter(rules);
+    assert.equal(match('assets/a2c.png'), true);
+    assert.equal(match('assets/still.png'), false);
+    assert.equal(match('assets/more/mesh.obj'), true);
+    assert.equal(match('other/mesh.obj'), false);
+    rules.set('.gitattributes', { bytes: Buffer.from('* filter=custom') });
+    assert.throws(() => assetFilter(rules)('assets/x.bin'), /custom Git filters/);
+});
+
+test('linked and sparse checkout imports use the selected HEAD and ignore the index and worktree',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        const linked = path.join(path.dirname(repo), 'second checkout');
+        git(repo, 'worktree', 'add', '-q', '-b', 'side', linked);
+        git(linked, 'commit', '-qm', 'Side', '--allow-empty');
+        git(linked, 'sparse-checkout', 'set', '--cone', 'missing');
+        fs.writeFileSync(path.join(linked, 'unsaved.txt'), 'never included');
+        git(linked, 'add', 'unsaved.txt');
+        const status = git(linked, 'status', '--porcelain');
+        await assert.rejects(snapshotRepository(linked), /not granted/);
+        const result = await snapshotRepository(linked, { allowShared: async folder => {
+            assert.equal(folder, fs.realpathSync(path.join(repo, '.git')));
+            return true;
+        } });
+        assert.equal(result.linked, true);
+        assert.deepEqual(result.occupied, ['main']);
+        const local = await createStore();
+        const read = await local.store.importRepository(result.bytes);
+        await local.store.adoptHistory(0, { commit: read.head, restored: true });
+        const out = extracted(t, await backUp(local));
+        assert.equal(git(out, 'show-ref'), git(repo, 'show-ref'));
+        assert.equal(git(out, 'branch', '--show-current'), 'side');
+        assert.equal(git(out, 'ls-files', 'unsaved.txt'), '');
+        assert.equal(git(linked, 'status', '--porcelain'), status);
+        assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+        fs.writeFileSync(path.join(linked, '.git'), 'gitdir: ' + path.join(fs.realpathSync(repo), '.git', 'worktrees', 'absent'));
+        await assert.rejects(snapshotRepository(linked, { allowShared: async () => true }), /incomplete/);
+    });
+
+test('a partial checkout fetches only with consent, detects concurrent updates and reopens offline',
+    { skip: !hasGit || process.platform === 'win32' }, async (t) => {
+        const repo = await gardenRepo(t);
+        const clone = path.join(path.dirname(repo), 'filtered');
+        git(repo, 'config', 'uploadpack.allowFilter', 'true');
+        git(repo, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+        git(repo, 'clone', '-q', '--filter=blob:none', '--no-checkout', pathToFileURL(repo).href, clone);
+        const packs = () => fs.readdirSync(path.join(clone, '.git/objects/pack')).sort();
+        const initial = packs();
+        await assert.rejects(snapshotRepository(clone), /needs more Git objects/);
+        await assert.rejects(snapshotRepository(clone, { allowFetch: async () => {
+            git(clone, 'branch', 'concurrent');
+            return true;
+        } }), /changed during import/);
+        const result = await snapshotRepository(clone, { allowFetch: async ({ kind, remote, count }) => {
+            assert.equal(kind, 'Git');
+            assert.equal(remote, pathToFileURL(fs.realpathSync(repo)).href);
+            assert.ok(count > 0);
+            return true;
+        } });
+        assert.equal(result.partial, true);
+        assert.deepEqual(result.fetched, ['Git']);
+        assert.deepEqual(packs(), initial);
+        const local = await createStore();
+        const read = await local.store.importRepository(result.bytes);
+        await local.store.adoptHistory(0, { commit: read.head, restored: true });
+        fs.renameSync(repo, repo + '-offline');
+        const out = extracted(t, await backUp(await createStore(local)));
+        assert.equal(git(out, 'show-ref'), git(clone, 'show-ref'));
+        assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+    });
+
+test('real Git LFS transfer to a local origin and back keeps Git commits and the source cache intact',
+    { skip: !hasLfs || process.platform === 'win32' }, async (t) => {
+        const seed = await withMissingFile();
+        const repo = extracted(t, await backUp(seed));
+        git(repo, 'lfs', 'install', '--local', '--skip-repo');
+        git(repo, 'lfs', 'track', 'assets/**');
+        fs.mkdirSync(path.join(repo, 'assets'));
+        fs.writeFileSync(path.join(repo, 'assets', seed.hash), LOST);
+        git(repo, 'add', 'assets', '.gitattributes');
+        git(repo, 'commit', '-qm', 'Start tracking');
+        const local = await createStore();
+        await openClone(local, repo);
+        const hash = sha256(PNG);
+        local.blobs.set(hash, PNG);
+        await commit(local, 'Add image', [cube('photo', { hash })]);
+        const out = extracted(t, await backUp(local));
+        git(out, 'lfs', 'install', '--local', '--skip-repo');
+        git(out, 'lfs', 'fsck', '--pointers');
+        const remote = path.join(path.dirname(repo), 'remote.git');
+        git(repo, 'init', '-q', '--bare', remote);
+        git(out, 'remote', 'add', 'origin', pathToFileURL(remote).href);
+        git(out, 'lfs', 'push', '--all', 'origin');
+        git(out, 'push', '-q', 'origin', 'main');
+        const file = path.join(out, '.git', lfsPath(hash));
+        fs.unlinkSync(file);
+        const offline = await snapshotRepository(out);
+        assert.deepEqual((await (await createStore()).store.importRepository(offline.bytes)).missingLfs, [hash]);
+        const result = await snapshotRepository(out, { allowFetch: async ({ kind, count }) => kind === 'Git LFS' && count === 1 });
+        assert.deepEqual(result.fetched, ['Git LFS']);
+        assert.equal(fs.existsSync(file), false);
+        const restored = await createStore();
+        const read = await restored.store.importRepository(result.bytes);
+        assert.deepEqual(read.missingLfs, []);
+        assert.deepEqual(restored.blobs.get(hash), PNG);
+        await restored.store.adoptHistory(0, { commit: read.head, restored: true });
+        const copy = extracted(t, await backUp(restored));
+        assert.equal(git(copy, 'rev-parse', 'HEAD'), git(remote, 'rev-parse', 'main'));
+        git(copy, 'lfs', 'fsck', '--objects');
+    });
+
+test('desktop selection is single-use, main-window-only and cancelled by navigation', async (t) => {
+    const { EventEmitter } = await import('node:events');
+    const win = { webContents: new EventEmitter(), isDestroyed: () => false };
+    let handle;
+    let finish;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grid-picker-'));
+    t.after(() => removeFixture(root));
+    registerHistoryRepository({
+        ipcMain: { handle(name, fn) { assert.equal(name, 'grid:history-repository'); handle = fn; } },
+        auth: event => event === win ? win : null, generation: () => 1,
+        home: os.homedir(), dataDir: fs.realpathSync(root),
+        dialog: { showOpenDialog: () => new Promise(resolve => { finish = resolve; }) }
+    });
+    await assert.rejects(handle({}), /unavailable/);
+    const pending = handle(win);
+    await assert.rejects(handle(win), /unavailable/);
+    win.webContents.emit('did-start-loading');
+    finish({ canceled: false, filePaths: [root] });
+    assert.equal(await pending, null);
+    assert.equal(win.webContents.listenerCount('destroyed'), 0);
+    const forbidden = handle(win);
+    finish({ canceled: false, filePaths: [root] });
+    await assert.rejects(forbidden, /outside Grid data/);
+});
+
+test('native snapshots reject redirected metadata, incomplete writes and incompatible formats',
+    { skip: !hasGit }, async (t) => {
+        const repo = await gardenRepo(t);
+        const dot = path.join(repo, '.git');
+        const lock = path.join(dot, 'refs/heads/main.lock');
+        fs.writeFileSync(lock, '');
+        await assert.rejects(snapshotRepository(repo), /updating refs/);
+        fs.unlinkSync(lock);
+        await assert.rejects(snapshotRepository(repo, { current: () => false }), /cancelled/);
+        const bundle = path.join(path.dirname(repo), 'archive.bundle');
+        git(repo, 'bundle', 'create', bundle, '--all');
+        await assert.rejects(snapshotRepository(bundle));
+        const sha = path.join(path.dirname(repo), 'sha');
+        if (spawnSync('git', ['init', '--object-format=sha256', sha]).status === 0) {
+            await assert.rejects(snapshotRepository(sha), /no readable HEAD/);
+        }
+        if (process.platform !== 'win32') {
+            fs.renameSync(path.join(dot, 'HEAD'), path.join(dot, 'original'));
+            fs.symlinkSync('original', path.join(dot, 'HEAD'));
+            await assert.rejects(snapshotRepository(repo), /Unexpected link/);
+        }
+    });
+
+test('a reftable checkout keeps symbolic and annotated refs when Git supports it', { skip: !hasGit }, async t => {
+    const repo = await gardenRepo(t);
+    git(repo, 'tag', '-am', 'tag', 'v1');
+    const clone = path.join(path.dirname(repo), 'reftable');
+    if (spawnSync('git', ['init', '--ref-format=reftable', clone]).status !== 0) return t.skip('requires reftable');
+    await removeFixture(clone);
+    git(repo, 'clone', '-q', '--ref-format=reftable', repo, clone);
+    const local = await createStore();
+    const result = await snapshotRepository(clone);
+    const read = await local.store.importRepository(result.bytes);
+    await local.store.adoptHistory(0, { commit: read.head, restored: true });
+    assert.equal(git(extracted(t, await backUp(local)), 'show-ref'), git(clone, 'show-ref'));
+});
+
+async function adoptArchive(bytes, options) {
+    const local = await createStore();
+    const read = await local.store.importRepository(bytes, options);
+    await local.store.adoptHistory(0, { commit: read.head, restored: true, importId: read.importId });
+    for (const entry of read.branches) await local.store.discardIncoming(entry.hash, read.importId);
+    return { local: await createStore(local), read };
+}
+
+for (const objectFormat of ['sha1', 'sha256']) {
+    test(objectFormat + ' packed and loose Git objects, tag targets, checked push and exact restore', { skip: !hasGit }, async t => {
+        const initial = await sampleHistory();
+        const archive = await initial.store.exportRepository(0, { objectFormat });
+        const repo = extracted(t, archive);
+        assert.equal(git(repo, 'rev-parse', '--show-object-format'), objectFormat);
+        assert.equal(git(repo, 'status', '--porcelain'), '');
+        git(repo, 'tag', '-am', 'Snapshot', 'tree', 'HEAD^{tree}');
+        git(repo, 'tag', 'blob', 'HEAD:grid.json');
+        git(repo, 'tag', '-am', 'Record', 'annotated', 'HEAD:world.json');
+        git(repo, 'notes', 'add', '-m', 'Keep the notes');
+        git(repo, 'commit', '-qm', 'Native', '--allow-empty');
+        const before = git(repo, 'show-ref');
+        const tip = git(repo, 'rev-parse', 'HEAD');
+        const remote = path.join(path.dirname(repo), 'origin.git');
+        git(repo, 'clone', '-q', '--bare', repo, remote);
+        git(remote, 'config', 'receive.denyNonFastForwards', 'true');
+        git(remote, 'config', 'receive.fsckObjects', 'true');
+        for (const packed of [false, true]) {
+            if (packed) git(repo, 'gc', '-q', '--aggressive');
+            const bytes = packed ? (await snapshotRepository(repo)).bytes : zipFolder(repo);
+            const { local, read } = await adoptArchive(bytes);
+            assert.equal(read.objectFormat, objectFormat);
+            assert.equal(git(extracted(t, await backUp(local)), 'show-ref'), before);
+            await assert.rejects(local.store.exportRepository(0, {
+                objectFormat: objectFormat === 'sha1' ? 'sha256' : 'sha1'
+            }), /Cannot combine/);
+            if (!packed) continue;
+            await commit(local, 'Grid', [cube('lamp')]);
+            const out = extracted(t, await backUp(local));
+            assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+            assert.equal(git(out, 'rev-parse', 'HEAD^'), tip);
+            git(out, 'push', '-q', remote, 'main');
+            assert.equal(git(remote, 'rev-parse', 'main'), git(out, 'rev-parse', 'main'));
+        }
+    });
+
+    test(objectFormat + ' full and incremental bundles interoperate with Git, including thin packs',
+        { skip: !hasGit }, async t => {
+            const seed = await createStore();
+            await commit(seed, 'Root', [cube('lamp')]);
+            const repo = extracted(t, await seed.store.exportRepository(0, { objectFormat }));
+            const file = path.join(path.dirname(repo), 'test.bundle');
+            const notes = path.join(repo, 'notes.txt');
+            fs.writeFileSync(notes, 'A long shared line of text.\n'.repeat(4000));
+            git(repo, 'add', 'notes.txt');
+            git(repo, 'commit', '-qm', 'Base');
+            const first = git(repo, 'rev-parse', 'HEAD');
+            git(repo, 'bundle', 'create', file, '--all');
+            const base = new Uint8Array(fs.readFileSync(file));
+            assert.equal(await isZipFile(new Blob([base])), true);
+            for (let i = 0; i < 4; i++) {
+                fs.appendFileSync(notes, 'line ' + i + '\n');
+                git(repo, 'commit', '-qam', 'Change ' + i);
+            }
+            const tip = git(repo, 'rev-parse', 'HEAD');
+            git(repo, 'bundle', 'create', file, first + '..main');
+            const delta = new Uint8Array(fs.readFileSync(file));
+            const untouched = await createStore();
+            await assert.rejects(untouched.store.importRepository(delta), /needs its base/);
+            const wrong = (await seed.store.exportRepository(0, { objectFormat })).bytes;
+            await assert.rejects(untouched.store.importRepository(delta, { base: wrong }), /prerequisite/);
+            assert.equal(untouched.blobs.size, 0);
+            const { local, read } = await adoptArchive(delta, { base });
+            assert.ok(read.bundle.incremental);
+            assert.equal(git(extracted(t, await backUp(local)), 'rev-parse', 'HEAD'), tip);
+            await commit(local, 'Grid edit', [cube('after')]);
+            for (const bundle of ['raw', 'portable']) {
+                for (const prior of [undefined, base]) {
+                    const options = { bundle, base: prior };
+                    const archive = await local.store.exportRepository(0, options);
+                    const raw = bundle === 'raw' ? archive.bytes : unzipSync(archive.bytes)['history.bundle'];
+                    fs.writeFileSync(file, raw);
+                    git(repo, 'bundle', 'verify', file);
+                    const copy = await adoptArchive(archive.bytes, options);
+                    const out = extracted(t, await backUp(copy.local));
+                    assert.equal(git(out, 'fsck', '--strict', '--full'), '');
+                    assert.equal(git(out, 'rev-parse', 'HEAD^'), tip);
+                    git(repo, 'fetch', '-q', file, 'main');
+                    assert.equal(git(repo, 'rev-parse', 'FETCH_HEAD'), git(out, 'rev-parse', 'HEAD'));
+                }
+            }
+        });
+
+    test(objectFormat + ' linked reftable stacks keep selected, occupied and detached HEADs separate',
+        { skip: !hasGit }, async t => {
+            const seed = await createStore();
+            await commit(seed, 'Root', [cube('desk')]);
+            const repo = extracted(t, await seed.store.exportRepository(0, { objectFormat }));
+            const table = path.join(path.dirname(repo), 'tables');
+            if (spawnSync('git', ['init', '--ref-format=reftable', table]).status !== 0) return t.skip('requires reftable');
+            await removeFixture(table);
+            git(repo, 'clone', '-q', '--ref-format=reftable', repo, table);
+            const link = path.join(path.dirname(repo), 'linked checkout');
+            git(table, 'worktree', 'add', '-q', '-b', 'side', link);
+            git(link, 'commit', '--allow-empty', '-qm', 'Side');
+            await assert.rejects(snapshotRepository(link), /not granted/);
+            assert.deepEqual((await snapshotRepository(table)).occupied, ['side']);
+            for (const detached of [false, true]) {
+                if (detached) git(link, 'switch', '-q', '--detach', 'HEAD^');
+                const snap = await snapshotRepository(link, { allowShared: async () => true });
+                assert.deepEqual(snap.occupied, ['main']);
+                const { local, read } = await adoptArchive(snap.bytes);
+                assert.equal(read.detached, detached);
+                const out = extracted(t, await backUp(local));
+                assert.equal(git(out, 'rev-parse', 'HEAD'), git(link, 'rev-parse', 'HEAD'));
+                assert.equal(git(out, 'branch', '--show-current'), detached ? '' : 'side');
+            }
+        });
+
+    test(objectFormat + ' pack, index and bundle corruption are rejected before writes', async () => {
+        const seed = await createStore();
+        await commit(seed, 'Garden', [cube('tree')]);
+        const fresh = await createStore();
+        const files = unzipSync((await seed.store.exportRepository(0, { objectFormat })).bytes);
+        for (const suffix of ['.pack', '.idx']) {
+            const key = Object.keys(files).find(name => name.endsWith(suffix));
+            const bytes = files[key].slice();
+            bytes[bytes.length - 1] ^= 1;
+            await assert.rejects(fresh.store.importRepository(zipSync({ ...files, [key]: bytes })), /checksum/);
+        }
+        const { bytes } = await seed.store.exportRepository(0, { objectFormat, bundle: 'raw' });
+        bytes[bytes.length - 1] ^= 1;
+        await assert.rejects(fresh.store.importRepository(bytes), /checksum/);
+        assert.equal(fresh.blobs.size, 0);
+        assert.equal(fresh.writes.length, 0);
+    });
+}
+
+test('portable bundles retain LFS payloads, active branch and symbolic refs that raw bundles omit',
+    { skip: !hasGit }, async t => {
+        const seed = await withMissingFile();
+        seed.blobs.set(seed.hash, LOST);
+        const repo = extracted(t, await seed.store.exportRepository(0, { currentOnly: true, lfs: true }));
+        git(repo, 'branch', 'another');
+        git(repo, 'update-ref', 'refs/remotes/team/main', 'HEAD');
+        git(repo, 'symbolic-ref', 'refs/remotes/team/HEAD', 'refs/remotes/team/main');
+        const local = await createStore();
+        await openClone(local, repo);
+        const raw = await local.store.exportRepository(0, { bundle: 'raw' });
+        assert.equal(raw.summary.allAssetBytesIncluded, false);
+        const plain = await adoptArchive(raw.bytes);
+        assert.deepEqual(plain.read.missingLfs, [seed.hash]);
+        assert.equal(plain.read.detached, true);
+        assert.ok(plain.read.bundle.ambiguous);
+        const saved = await local.store.exportRepository(0, { bundle: 'portable' });
+        const copy = await adoptArchive(saved.bytes);
+        assert.deepEqual(copy.read.missingLfs, []);
+        const out = extracted(t, await backUp(copy.local));
+        assert.equal(git(out, 'symbolic-ref', 'refs/remotes/team/HEAD'), 'refs/remotes/team/main');
+        assert.equal(git(out, 'branch', '--show-current'), 'main');
+        assert.deepEqual(fs.readFileSync(path.join(out, '.git', lfsPath(seed.hash))), LOST);
+    });
+
+test('declined and aborted archive reviews never publish refs or write blobs', async () => {
+    const seed = await createStore();
+    await commit(seed, 'Garden', [cube('tree')]);
+    const fresh = await createStore();
+    const options = { bundle: 'raw', objectFormat: 'sha256' };
+    const { bytes } = await seed.store.exportRepository(0, options);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    assert.equal(await fresh.store.importRepository(bytes, { review: info => {
+        assert.equal(info.objectFormat, 'sha256');
+        assert.equal(info.bundle.version, 3);
+        return false;
+    } }), null);
+    await assert.rejects(fresh.store.importRepository(bytes, { signal, review: () => {
+        controller.abort();
+        return true;
+    } }), /abort/i);
+    await assert.rejects(seed.store.exportRepository(0, { ...options, signal }), /abort/i);
+    assert.equal(fresh.blobs.size, 0);
+    assert.equal(fresh.store.listIncoming().length, 0);
+});
+
+test('sha256 selection persists after saving and cannot silently switch formats on merge', { skip: !hasGit }, async t => {
+    const local = await createStore();
+    await commit(local, 'Root', [cube('origin')]);
+    const sha1 = extracted(t, await local.store.exportRepository(0));
+    const initial = await local.store.exportRepository(0, { objectFormat: 'sha256' });
+    await initial.remember();
+    const reopened = await createStore(local);
+    await commit(reopened, 'Next', [cube('next')]);
+    const next = extracted(t, await backUp(reopened));
+    assert.equal(git(next, 'rev-parse', 'HEAD^'), git(extracted(t, initial), 'rev-parse', 'HEAD'));
+    git(sha1, 'commit', '-qm', 'Other', '--allow-empty');
+    const proposal = await reopened.store.importRepository(zipFolder(sha1));
+    const before = reopened.store.getLayerRefs(0);
+    await assert.rejects(reopened.store.preflightGitMerge(0, proposal.head, proposal.importId), /Cannot combine/);
+    assert.deepEqual(reopened.store.getLayerRefs(0), before);
+});
+
+test('sha256 desktop preflight detects damaged source packs before repacking', { skip: !hasGit }, async t => {
+    const seed = await createStore();
+    await commit(seed, 'Source', [cube('lamp')]);
+    const repo = extracted(t, await seed.store.exportRepository(0, { objectFormat: 'sha256' }));
+    const packs = path.join(repo, '.git/objects/pack');
+    const file = path.join(packs, fs.readdirSync(packs).find(entry => entry.endsWith('.pack')));
+    const data = fs.readFileSync(file);
+    data[data.length - 1] ^= 1;
+    fs.writeFileSync(file, data);
+    await assert.rejects(snapshotRepository(repo), /could not read/);
+});
+
+test('sha1 filtered bundles and missing prerequisites fail without publishing a proposal', async () => {
+    const seed = await createStore();
+    await commit(seed, 'Root', [cube('lamp')]);
+    const { bytes } = await seed.store.exportRepository(0, { bundle: 'raw' });
+    const fresh = await createStore();
+    for (const cap of ['@filter=blob:none', '@unknown']) {
+        const filtered = Buffer.concat([Buffer.from('# v3 git bundle\n' + cap + '\n'), bytes.subarray(16)]);
+        await assert.rejects(fresh.store.importRepository(filtered), /capability/);
+    }
+    assert.equal(fresh.store.listIncoming().length, 0);
+    assert.equal(fresh.blobs.size, 0);
 });

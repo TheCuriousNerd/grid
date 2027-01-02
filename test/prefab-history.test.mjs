@@ -1047,3 +1047,22 @@ test('a rejected library write rolls back imported and replaced Prefabs', async 
     const reloaded = await createManager(harness);
     assert.equal(reloaded.manager.get(created.id).name, 'Changed');
 });
+
+test('replacing a Prefab from an import keeps the incoming parent after the review is discarded', async () => {
+    const author = await createManager();
+    const made = await author.manager.createFromEntity(sourceEntity());
+    const first = await author.history.exportRepository(made.id);
+    const local = await createManager();
+    const initial = await local.history.importFile(new Blob([first.bytes]));
+    await local.history.adoptImported(initial.head);
+    await local.history.discardIncoming(initial.head);
+    await author.manager.rename(made.id, 'Changed elsewhere');
+    const next = await author.history.exportRepository(made.id);
+    const incoming = await local.history.importFile(new Blob([next.bytes]));
+    assert.equal(await local.history.revert(made.id, incoming.head, { incoming: true }), true);
+    await local.history.discardIncoming(incoming.head);
+    const head = local.history.getRefs(made.id).head;
+    assert.deepEqual((await local.history.readCommit(head)).parents, [initial.head, incoming.head]);
+    assert.equal(local.manager.get(made.id).name, 'Changed elsewhere');
+    assert.equal((await local.history.exportRepository(made.id)).summary.preservesGit, true);
+});

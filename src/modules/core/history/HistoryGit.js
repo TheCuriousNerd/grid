@@ -11,8 +11,34 @@ import {
     missingHistoryFeatures,
     treeObject
 } from './History.js';
+import { captureGitOrigins, gitFormatFor, gitReplay, inheritGitFiles, readGitOrigins, MAX_GIT_REFS } from './GitOrigins.js';
+import { assetFilter } from './GitAttributes.js';
+import { lfsPath, lfsPointer, pointerBytes } from '../../../../shared/git-lfs.js';
 import { BackupLog } from './HistoryBackups.js';
-import { GitReader, GitWriter, bytesText, readZip, textBytes, zipRepository } from './GitFormat.js';
+import { GITLINK, SYMLINK, GitReader, GitWriter, bytesText, checkGitRefs, isDeviceName, textBytes } from './GitFormat.js';
+import { isBundle, runArchiveTask } from './GitBundle.js';
+
+async function archiveTask(task, signal) {
+    signal?.throwIfAborted();
+    if (typeof Worker === 'undefined') return runArchiveTask(task);
+    const { default: ArchiveWorker } = await import('./GitArchiveWorker.js?worker&inline');
+    signal?.throwIfAborted();
+    const worker = new ArchiveWorker();
+    let cancel;
+    try {
+        return await new Promise((resolve, reject) => {
+            cancel = () => reject(signal.reason);
+            signal?.addEventListener('abort', cancel, { once: true });
+            worker.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data.result);
+            worker.onerror = () => reject(new Error('Git archive worker failed'));
+            worker.onmessageerror = () => reject(new Error('Could not receive the Git archive'));
+            worker.postMessage(task);
+        });
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+        worker.terminate();
+    }
+}
 
 /**
  * Grid history as an ordinary Git repository, and back.
@@ -51,15 +77,40 @@ export const GIT_IMPORT_MAX_BYTES = 512 * 1024 * 1024;
 const GIT_UNPACKED_MAX_BYTES = 1024 * 1024 * 1024;
 const GIT_OBJECT_MAX_BYTES = 128 * 1024 * 1024;
 const GIT_IMPORT_MAX_VERSIONS = 5000;
-const GIT_IMPORT_MAX_BRANCHES = 32;
+export const GIT_IMPORT_MAX_BRANCHES = 32;
+
+function checkBranchCount(count) {
+    if (count > GIT_IMPORT_MAX_BRANCHES) throw new Error('Too many Git branches to preserve. Use at most 32 local branches');
+}
+
+function checkBudget() {
+    let commits = 0;
+    let bytes = 0;
+    return (type, size) => {
+        if (type === 'commit' && ++commits > GIT_IMPORT_MAX_VERSIONS) {
+            throw new Error('This repository has too many versions to reopen in Grid');
+        }
+        if (type === 'tree') return;
+        bytes += size;
+        if (size > GIT_ASSET_MAX_BYTES || bytes > GIT_ASSETS_MAX_BYTES) {
+            throw new Error('The committed Git contents would be too large to reopen in Grid');
+        }
+    };
+}
+
+function refSummary(names) {
+    const all = [...names];
+    const count = (prefix) => all.filter((name) => name.startsWith('refs/' + prefix + '/')).length;
+    return { tags: count('tags'), notes: count('notes'), remotes: count('remotes') };
+}
 
 // Refuses an oversized zip before its bytes are read.
 export async function isZipFile(file) {
     if (typeof file?.slice !== 'function') return false;
-    const start = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    const start = new Uint8Array(await file.slice(0, 16).arrayBuffer());
     const zip = start[0] === 0x50 && start[1] === 0x4b && start[2] === 3 && start[3] === 4;
-    if (zip && file.size > GIT_IMPORT_MAX_BYTES) throw new Error('This backup is too large to read');
-    return zip;
+    if ((zip || isBundle(start)) && file.size > GIT_IMPORT_MAX_BYTES) throw new Error('This backup is too large to read');
+    return zip || isBundle(start);
 }
 
 const NO_MESSAGE = '(no message)';
@@ -82,6 +133,69 @@ const CONSTANT_FILES = {
 };
 const INFO_FILES = { [HISTORY_KIND_WORLD]: 'world.json', [HISTORY_KIND_PREFAB]: 'prefab.json' };
 const infoFile = (kind) => INFO_FILES[kind] || 'info.json';
+
+// Special entries are opaque repository metadata. They may never stand
+// in for a Grid document or be followed to find attachment bytes.
+function gridPath(path, kind) {
+    return path === 'grid.json' || path === infoFile(kind)
+        || /^objects\/.*\.json$/.test(path)
+        || /^assets\/[0-9a-f]{64}(?:\.[a-z0-9]+)?$/.test(path);
+}
+
+// Project only paths that follow a Grid edit. Keep LFS pointers opaque
+// while their referenced content is in use, even if a local blob exists.
+function repositoryFiles(files, kind) {
+    const extras = new Map();
+    for (const [path, file] of files) {
+        if (!gridPath(path, kind)) extras.set(path, file);
+        else if (file.lfs && path.startsWith('assets/')) {
+            extras.set(path.replace(/^assets\/[a-f0-9]{64}/, 'assets/' + file.lfs), file);
+        }
+    }
+    return extras;
+}
+
+// Run the same three-way decision as export, using content hashes instead
+// of loading the actual file bytes. Do this before touching the live world.
+export async function checkGitMerge(roots, parents, { read, mergeBase, kind }) {
+    if (!roots.length) return;
+    const { records, trees, byVersion } = await readGitOrigins(roots, read);
+    const files = new Map();
+    const base = await mergeBase(...parents);
+    const pending = base ? [...parents, base] : [...parents];
+    while (pending.length) {
+        const version = pending.at(-1);
+        if (!files.has(version)) {
+            const original = records.get(byVersion.get(version));
+            if (original) {
+                const entries = trees.get(original.tree).map(([path, mode, id, lfs]) => [path, { mode, id, lfs }]);
+                files.set(version, repositoryFiles(entries, kind));
+            } else {
+                const ancestors = (await read(version))?.parents || [];
+                const waiting = ancestors.filter((parent) => !files.has(parent));
+                if (waiting.length) {
+                    pending.push(...waiting);
+                    continue;
+                }
+                files.set(version, await inheritGitFiles(ancestors, files, mergeBase));
+            }
+        }
+        pending.pop();
+    }
+    await inheritGitFiles(parents, files, () => base);
+}
+
+function linkSummary(files, git) {
+    const submodules = [];
+    let symlinks = 0;
+    for (const [path, { mode, id }] of files) {
+        if (mode === SYMLINK) symlinks++;
+        if (mode === GITLINK) {
+            submodules.push({ path, commit: id, checkout: git?.submoduleCheckout(path, id) ?? 'missing' });
+        }
+    }
+    return { symlinks, submodules };
+}
 
 function sorted(value) {
     if (Array.isArray(value)) return value.map(sorted);
@@ -129,13 +243,6 @@ function sniffedEnding(bytes) {
     return '';
 }
 
-// Grid's branch names are looser than Git's.
-function gitBranchName(name) {
-    return name.split('/')
-        .map((part) => part.replace(/\.{2,}/g, '.').replace(/^\.+|\.+$/g, '').replace(/\.lock$/i, '-lock'))
-        .filter(Boolean).join('/') || 'branch';
-}
-
 function commitMessage(hash, commit, signature) {
     const { message = '', ...meta } = commit;
     // Tidied the way Git itself does when a commit is amended or rebased. What
@@ -169,8 +276,9 @@ function parseMessage(raw) {
 }
 
 function folderName(label) {
-    return String(label || '').normalize('NFKD').replace(/[^A-Za-z0-9._-]+/g, '-')
-        .replace(/^[.-]+|[.-]+$/g, '').slice(0, 48) || 'grid-history';
+    const name = String(label || '').normalize('NFKD').replace(/[^A-Za-z0-9._-]+/g, '-')
+        .replace(/^[.-]+/, '').slice(0, 48).replace(/[.-]+$/, '');
+    return name && !isDeviceName(name) ? name : 'grid-history';
 }
 
 /**
@@ -184,9 +292,23 @@ function folderName(label) {
  * backup's repository.
  */
 export async function exportHistoryToGit(source, {
-    label = '', kind = HISTORY_KIND_WORLD, currentOnly = false
+    label = '', kind = HISTORY_KIND_WORLD, currentOnly = false, lfs = false, objectFormat, bundle, base, signal, onProgress
 } = {}) {
-    const writer = new GitWriter();
+    signal?.throwIfAborted();
+    if (bundle && !['raw', 'portable'].includes(bundle)) throw new Error('Unknown Git bundle format');
+    if (base && !bundle) throw new Error('A base requires a Git bundle');
+    const tips = Object.entries(source.branches);
+    checkBranchCount(tips.length);
+    checkGitRefs(tips.map(([name]) => 'refs/heads/' + name));
+    const detached = source.detached === true;
+    const headTip = detached ? source.head : source.branches[source.head];
+    if (!headTip) throw new Error('There is no recorded history to back up');
+    if (detached) tips.unshift([null, headTip]);
+    const format = await gitFormatFor([...(source.gitOrigins || []), ...(source.gitRefs || [])], source.readObject, objectFormat);
+    const writer = new GitWriter(checkBudget(), format);
+    if (lfs && !currentOnly) throw new Error('Start LFS tracking with a current-only copy or commit .gitattributes in Git');
+    const { refs, replay, lfsObjects } = await gitReplay({ ...source, hashBytes: assetHash }, writer);
+    const inherited = new Map();
     const objectBlobs = new Map();
     const assetBlobs = new Map();
     const assetFiles = new Map();
@@ -203,19 +325,24 @@ export async function exportHistoryToGit(source, {
     const messages = [];
     const authors = new Set();
     let assetBytes = 0;
+    let lfsBytes = 0;
     let boundaries = 0;
     let tipFiles = null;
     let tipObjects = 0;
     let laterAssets = [];
 
-    const addFile = async (bytes) => ({ id: await writer.add('blob', bytes), bytes });
+    // Delay writing until the representation is known. A replayed commit
+    // must not leave reconstructed files dangling in the pack.
+    const addFile = (bytes) => ({ bytes });
     const constants = {
         'grid.json': prettyJson({ format: 'grid-history', kind, version: GIT_LAYOUT_VERSION })
     };
     for (const [path, text] of Object.entries(CONSTANT_FILES)) constants[path] = textBytes(text);
+    if (lfs) constants['.gitattributes'] = textBytes(CONSTANT_FILES['.gitattributes']
+        + 'assets/** filter=lfs diff=lfs merge=lfs -text\n');
     const constantFiles = [];
     for (const [path, bytes] of Object.entries(constants)) {
-        constantFiles.push([path, await addFile(bytes)]);
+        constantFiles.push([path, addFile(bytes)]);
     }
 
     // Only its place in the repository is kept, not the bytes.
@@ -228,7 +355,7 @@ export async function exportHistoryToGit(source, {
 
     // The file, the note in its place, or null, for one version. What an
     // earlier backup did with that version comes first; see HistoryBackups.
-    const addAsset = async (hash, version, commit, ending) => {
+    const addAsset = async (hash, version, commit, ending, tracked) => {
         const keptFile = () => {
             const { sniffed, file } = assetFiles.get(hash);
             return [`assets/${hash}${ending ?? sniffed}`, file];
@@ -239,23 +366,40 @@ export async function exportHistoryToGit(source, {
             log.add(version, commit, hash, state, details);
             return entry;
         };
-        const note = async (size) => {
+        const note = (size) => {
             if (!assetNotes.has(hash)) {
                 const text = textBytes(leftOutNote(hash, size));
-                assetNotes.set(hash, { size, entry: [`assets/${hash}`, await addFile(text)] });
+                assetNotes.set(hash, { size, entry: [`assets/${hash}`, addFile(text)] });
             }
             return done('noted', assetNotes.get(hash).entry, { size });
         };
+        let loaded;
+        if (tracked) {
+            const bytes = loaded = assetFiles.get(hash)?.file.bytes || lfsObjects.get(hash) || await loadAsset(hash);
+            const path = 'assets/' + hash + (ending ?? (bytes ? sniffedEnding(bytes) : ''));
+            if (tracked(path)) {
+                if (decided?.state === 'missing') return done('missing', null);
+                if (!bytes) throw new Error('A Git LFS asset is missing. Restore its contents before creating a new pointer');
+                if (!bytes.length) return done('kept', [path, addFile(bytes)]);
+                if (!lfsObjects.get(hash)) {
+                    lfsBytes += bytes.length;
+                    if (lfsBytes > GIT_IMPORT_MAX_BYTES) throw new Error('Git LFS contents exceed the portable backup limit');
+                }
+                lfsObjects.set(hash, bytes);
+                return done('kept', [path, addFile(pointerBytes(hash, bytes.length))]);
+            }
+            if (bytes && !assetFiles.has(hash) && !assetNotes.has(hash)) assetBlobs.set(hash, true);
+        }
         if (decided?.state === 'missing') {
             if (!assetBlobs.has(hash)) await loadAsset(hash);
             if (!assetBlobs.get(hash)) missingAssets.add(hash);
             return done('missing', null);
         }
-        if (decided?.state === 'noted') return await note(decided.size);
+        if (decided?.state === 'noted') return note(decided.size);
         if (assetFiles.has(hash)) return done('kept', keptFile());
-        if (!decided && assetNotes.has(hash)) return await note(assetNotes.get(hash).size);
+        if (!decided && assetNotes.has(hash)) return note(assetNotes.get(hash).size);
 
-        const bytes = assetBlobs.get(hash) === false ? null : await loadAsset(hash);
+        const bytes = assetBlobs.get(hash) === false ? null : loaded ?? await loadAsset(hash);
         if (!bytes) {
             missingAssets.add(hash);
             if (decided) lostAssets.add(hash);
@@ -263,10 +407,10 @@ export async function exportHistoryToGit(source, {
         }
         if (!decided && (bytes.length > GIT_ASSET_MAX_BYTES
             || assetBytes + bytes.length > GIT_ASSETS_MAX_BYTES)) {
-            return await note(bytes.length);
+            return note(bytes.length);
         }
         assetBytes += bytes.length;
-        assetFiles.set(hash, { sniffed: sniffedEnding(bytes), file: await addFile(bytes) });
+        assetFiles.set(hash, { sniffed: sniffedEnding(bytes), file: addFile(bytes) });
         return done('kept', keptFile());
     };
 
@@ -283,7 +427,7 @@ export async function exportHistoryToGit(source, {
                 external.add(JSON.stringify([kind, id]));
             }
             objectBlobs.set(hash, {
-                file: [await objectPath(object.id), await addFile(prettyJson(object))],
+                file: [await objectPath(object.id), addFile(prettyJson(object))],
                 assets: collectAssetHashes(object, new Set()),
                 endings: collectEndings(object)
             });
@@ -304,7 +448,7 @@ export async function exportHistoryToGit(source, {
         coordinated ||= !!commit.changeSet;
         const { entities, version, ...info } = tree;
         const files = new Map(constantFiles);
-        files.set(infoFile(kind), await addFile(prettyJson(info)));
+        files.set(infoFile(kind), addFile(prettyJson(info)));
         const assets = collectAssetHashes(tree.components ?? [], new Set());
         const endings = collectEndings(tree.components ?? []);
         for (const [id, objectHash] of Object.entries(entities)) {
@@ -316,9 +460,34 @@ export async function exportHistoryToGit(source, {
                 if (!(endings.get(asset) <= ending)) endings.set(asset, ending);
             }
         }
+        const original = currentOnly ? null : await replay(hash);
+        const extras = original ? repositoryFiles(original.files, kind)
+            : await inheritGitFiles(commit.parents || [], inherited, source.mergeBase);
+        const pointers = new Set();
+        if (extras) {
+            for (const path of Object.keys(CONSTANT_FILES)) files.delete(path);
+            const kept = new Map();
+            for (const [path, file] of extras) {
+                if (file.lfs && gridPath(path, kind)) {
+                    if (!original && !assets.has(file.lfs)) continue;
+                    pointers.add(file.lfs);
+                }
+                kept.set(path, file);
+                files.set(path, file);
+            }
+            inherited.set(hash, kept);
+        }
+        const tracked = !original && (extras || lfs) ? assetFilter(files) : null;
+        if (tracked && [...files.keys()].some(path => gridPath(path, kind) && !path.startsWith('assets/') && tracked(path))) {
+            throw new Error('Grid JSON records cannot be Git LFS pointers. Narrow the filter rules to assets');
+        }
         const later = [];
         for (const asset of assets) {
-            const file = await addAsset(asset, hash, commit, endings.get(asset));
+            if (pointers.has(asset)) {
+                log.add(hash, commit, asset, lfsObjects.get(asset) ? 'kept' : 'missing');
+                continue;
+            }
+            const file = await addAsset(asset, hash, commit, endings.get(asset), tracked);
             if (file) files.set(...file);
             else if (assetBlobs.get(asset)) later.push(asset);
         }
@@ -332,11 +501,19 @@ export async function exportHistoryToGit(source, {
         authors.add(key);
         for (const author of Object.keys(commit.authors || {})) authors.add(author);
         if (commit.message) messages.push(commit.message);
+        if (original) {
+            commits.set(hash, original.id);
+            return { files: original.files, objects: Object.keys(entities).length, later };
+        }
+        if (!currentOnly && commit.source?.gitCommit && !commit.parents?.some((id) => source.shallow?.has(id))) {
+            throw new Error('Missing original Git commit. Import the full repository again');
+        }
+        for (const file of files.values()) file.id ??= await writer.add('blob', file.bytes);
         const who = `Grid user <${key.slice(0, 16).replace(/[^A-Za-z0-9]/g, '') || 'unknown'}@grid.invalid> `
             + `${Math.max(0, Math.floor((commit.committedAt || 0) / 1000))} +0000`;
         const { hash: ignored, ...stored } = commit;
         commits.set(hash, await writer.add('commit', textBytes(
-            `tree ${await writer.addTree(new Map([...files].map(([path, { id }]) => [path, id])))}\n`
+            `tree ${await writer.addTree(files)}\n`
             + parents.map((id) => `parent ${id}\n`).join('')
             + `author ${who}\ncommitter ${who}\n\n`
             + commitMessage(hash, stored, source.getSignature(hash))
@@ -345,18 +522,6 @@ export async function exportHistoryToGit(source, {
     };
 
     const branches = {};
-    const used = new Set();
-    const tips = Object.entries(source.branches);
-    let headBranch = null;
-    if (!source.branches[source.head] && isHistoryHash(source.head)
-        && !tips.some(([, hash]) => hash === source.head)) {
-        tips.push(['current', source.head]);
-    }
-    if (!tips.length) throw new Error('There is no recorded history to back up');
-    const headName = source.branches[source.head]
-        ? source.head
-        : tips.find(([, hash]) => hash === source.head)?.[0] || tips[0][0];
-
     let lastPause = performance.now();
     for (const [name, tip] of tips) {
         // Parents first, without recursion: histories are long chains.
@@ -367,6 +532,7 @@ export async function exportHistoryToGit(source, {
                 pending.pop();
                 continue;
             }
+            signal?.throwIfAborted();
             const commit = await source.readCommit(hash);
             if (!commit) throw new Error(`Version ${hash.slice(0, 8)} is missing or unreadable`);
             const waiting = [];
@@ -378,40 +544,49 @@ export async function exportHistoryToGit(source, {
                 continue;
             }
             const converted = await convert(hash, commit);
-            if (hash === source.branches[headName] || hash === source.head) {
+            if (hash === headTip) {
                 tipFiles = converted.files;
                 tipObjects = converted.objects;
                 laterAssets = converted.later;
             }
             pending.pop();
             if (performance.now() - lastPause > 30) {
+                onProgress?.(commits.size);
                 await new Promise((resolve) => setTimeout(resolve, 0));
                 lastPause = performance.now();
             }
         }
-        let gitName = gitBranchName(name);
-        // Git keeps branches as files, so `a` and `a/b`, or two names that
-        // differ only in case, cannot both exist.
-        const clashes = (candidate) => [...used].some((other) => {
-            const [a, b] = [other.toLowerCase(), candidate.toLowerCase()];
-            return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-        });
-        for (let n = 2; clashes(gitName); n++) gitName = `${gitBranchName(name).replaceAll('/', '-')}-${n}`;
-        used.add(gitName);
-        branches[gitName] = commits.get(tip);
-        if (name === headName) headBranch = gitName;
+        if (name !== null) branches[name] = commits.get(tip);
     }
 
     const folder = `${folderName(label)}${currentOnly ? '-current' : ''}`;
+    const missingLfs = [...lfsObjects].filter(([, bytes]) => !bytes).map(([oid]) => oid);
+    const bytes = await archiveTask({
+        folder, format, objects: writer.objects, shallow: writer.shallow, hasSymlinks: writer.hasSymlinks,
+        bundle, base, portable: bundle === 'portable',
+        branches, head: source.head, detached: detached && commits.get(headTip),
+        files: tipFiles, refs, lfsObjects, maxBytes: GIT_UNPACKED_MAX_BYTES
+    }, signal);
+    if (bytes.length > GIT_IMPORT_MAX_BYTES) throw new Error('This backup would be too large to reopen');
     return {
-        bytes: await zipRepository({ folder, writer, branches, head: headBranch, files: tipFiles }),
-        filename: `${folder}-git${GIT_EXPORT_EXTENSION}`,
+        bytes,
+        filename: folder + (bundle === 'raw' ? '.bundle' : bundle ? '-bundle.zip' : '-git' + GIT_EXPORT_EXTENSION),
         summary: {
+            objectFormat: format,
+            bundle, incremental: !!base,
             versions: commits.size,
+            detached,
+            lfsPointers: lfsObjects.size,
+            missingLfs,
+            lfsBytes: bundle === 'raw' ? 0 : [...lfsObjects.values()].reduce((sum, bytes) => sum + (bytes?.length || 0), 0),
+            ...refSummary(refs.keys()),
+            preservesGit: inherited.size > 0,
+            shallowGit: writer.shallow.size > 0,
+            ...linkSummary(tipFiles),
             externalDependencies: external.size,
             assisted,
             coordinated,
-            allAssetBytesIncluded: !omittedBytes,
+            allAssetBytesIncluded: !omittedBytes && !missingLfs.length && !(bundle === 'raw' && lfsObjects.size),
             branches: Object.keys(branches),
             objects: tipObjects,
             deletedObjects: everObjects.size - tipObjects,
@@ -425,7 +600,7 @@ export async function exportHistoryToGit(source, {
             laterAssets,
             // In an earlier backup but gone since, so this one cannot continue it.
             lostAssets: [...lostAssets],
-            incomplete: boundaries > 0
+            incomplete: boundaries > 0 || writer.shallow.size > 0
         },
         log
     };
@@ -442,9 +617,9 @@ export async function exportHistoryToGit(source, {
  * `info` is `{ original, signed }`. `verifySignature(hash, signature, key)`
  * decides `signed`.
  */
-export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verifySignature }) {
+export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verifySignature, validateSnapshot, base, signal, onProgress }) {
     if (zipBytes.length > GIT_IMPORT_MAX_BYTES) throw new Error('This backup is too large to read');
-    const archive = readZip(zipBytes, { maxBytes: GIT_UNPACKED_MAX_BYTES });
+    const { archive, objects: unpacked, bundle } = await archiveTask({ bytes: zipBytes, base }, signal);
     const gitFolder = GitReader.locate(archive);
 
     const objects = new Map();
@@ -456,8 +631,14 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
     const boundaries = new Set();
     const skipped = [];
     const parsedObjects = new Map();
+    const inspectedAssets = new Map();
+    const changedAssets = new Set();
+    const lfsPointers = new Set();
+    let tracksLfs = false;
     let kind = null;
     let newer = false;
+    let shallowGit = false;
+    let links = {};
 
     const keep = async (value) => {
         const encoded = await encodeHistoryObject(value);
@@ -470,7 +651,8 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         const json = async (path) => {
             try {
                 return JSON.parse(bytesText(await read(files.get(path))));
-            } catch {
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
                 throw new Error(`${path} is not valid JSON`);
             }
         };
@@ -489,11 +671,35 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         const entities = {};
         const values = [];
         const assets = new Map();
+        const replacements = new Map();
         for (const [path, key] of files) {
             if (path.startsWith('assets/')) {
                 const hash = path.match(/^assets\/([0-9a-f]{64})(?:\.[a-z0-9]+)?$/)?.[1];
                 if (!hash) continue;
+                if (assets.has(hash)) throw new Error('Multiple files claim the same Grid asset');
                 assets.set(hash, key);
+                if (!inspectedAssets.has(key)) {
+                    const bytes = await read(key);
+                    const pointer = lfsPointer(bytes);
+                    if (pointer?.extended) throw new Error('Grid cannot decode Git LFS extensions on assets');
+                    const lfs = pointer?.oid;
+                    const text = bytes.length < 1000 ? bytesText(bytes) : '';
+                    const size = Number(text.match(/\nsize (\d+)\n$/)?.[1]);
+                    const actual = lfs || await assetHash(bytes);
+                    inspectedAssets.set(key, { actual, lfs, text, size });
+                }
+                const { actual, lfs, text, size } = inspectedAssets.get(key);
+                if (lfs) lfsPointers.add(lfs);
+                if (actual !== hash && text !== leftOutNote(hash, size)) {
+                    changedAssets.add(key);
+                    if (gitFolder) {
+                        replacements.set(hash, actual);
+                        if (!lfs) {
+                            if (!assetBlobs.has(actual)) assetBlobs.set(actual, new Map());
+                            assetBlobs.get(actual).set(key, () => read(key));
+                        }
+                    }
+                }
                 // One version can hold a note where another has the file.
                 if (!assetBlobs.has(hash)) assetBlobs.set(hash, new Map());
                 assetBlobs.get(hash).set(key, () => read(key));
@@ -514,6 +720,19 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             entities[parsed.id] = parsed.hash;
             values.push(parsed);
         }
+        if (replacements.size) {
+            // Only the unsigned Grid projection changes. Never patch a cached
+            // entity, an earlier version, or the original Git object.
+            const remap = (value) => JSON.parse(JSON.stringify(value, (key, child) =>
+                key === 'hash' && typeof child === 'string' ? replacements.get(child.toLowerCase()) || child : child));
+            if (info.components) info.components = remap(info.components);
+            for (const [i, parsed] of values.entries()) {
+                const value = remap(parsed.value);
+                values[i] = { id: parsed.id, value, ...(await encodeHistoryObject(value)) };
+                entities[parsed.id] = values[i].hash;
+            }
+        }
+        validateSnapshot?.({ entities: values.map(({ value }) => value), components: info.components });
         return {
             info, entities, values, assets,
             newerLayout: about.version !== GIT_LAYOUT_VERSION || !!about.needs,
@@ -545,13 +764,25 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         }, values);
         const hash = await keep({
             ...commitObject({ kind, tree, ...details }),
-            source: { type: 'git', author: String(details.authorName || '').slice(0, 80) }
+            source: {
+                type: 'git', author: String(details.authorName || '').slice(0, 80),
+                ...(details.gitCommit ? { gitCommit: details.gitCommit, gitParents: details.gitParents } : {})
+            }
         });
         commits.set(hash, { original: false, signed: false });
         return hash;
     };
 
     const heads = [];
+    const gitRoots = new Map();
+    const gitRefs = [];
+    let refCounts = {};
+    let detached = false;
+    let partial = false;
+    let objectFormat = null;
+    const archiveGit = captureGitOrigins({
+        keep, hashBytes: assetHash, readLfs: oid => archive.get(gitFolder + lfsPath(oid)), maxBytes: GIT_ASSETS_MAX_BYTES, maxFileBytes: GIT_ASSET_MAX_BYTES
+    });
     let label = '';
     if (!gitFolder) {
         const about = [...archive.keys()].filter((path) => /(^|\/)grid\.json$/.test(path))
@@ -574,14 +805,22 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         });
     } else {
         const git = new GitReader(archive, gitFolder, { maxObjectBytes: GIT_OBJECT_MAX_BYTES });
-        const { head, branch: currentBranch, branches, shallow } = git.refs();
+        git.unpacked = unpacked;
+        await git.verifyPacks();
+        objectFormat = git.format;
+        const { head, branch: currentBranch, branches, other, shallow } = git.refs();
+        detached = currentBranch === null;
+        partial = git.partial;
+        refCounts = refSummary(other.keys());
+        checkBranchCount(Object.keys(branches).length);
+        if (other.size > MAX_GIT_REFS) throw new Error('Too many Git refs to preserve');
+        shallowGit = shallow.size > 0;
         const tips = Object.entries(branches)
             .sort(([a, idA], [b, idB]) => (idB === head) - (idA === head)
                 || (b === currentBranch) - (a === currentBranch) || (a < b ? -1 : 1));
-        if (head && !tips.some(([, id]) => id === head)) tips.unshift([null, head]);
-        if (!tips.length) throw new Error('This Git repository has no commits');
+        if (detached) tips.unshift([null, head]);
 
-        // Git commit → the Grid versions that stand for it.
+        // Git commit → its Grid version, if readable.
         const mapped = new Map();
         const readBlob = async (id) => {
             const blob = await git.read(id);
@@ -589,10 +828,8 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
             return blob.body;
         };
         let name = '';
-        const convert = async (id, commit) => {
-            const parents = [...new Set(commit.parents.flatMap((parent) => mapped.get(parent) || []))];
+        const convert = async (id, commit, files) => {
             const { message, meta, version: named, signature } = parseMessage(commit.message);
-            const files = await git.listFiles(commit.tree);
             const version = await readVersion(files, readBlob);
             name = version.info.layerInfo?.name || '';
 
@@ -617,71 +854,112 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
                     }
                     versionAssets.push({ version: named, commit: meta, needed, files: version.assets });
                     for (const parent of meta.parents || []) boundaries.add(parent);
-                    return [named];
+                    return named;
                 }
             }
             if (version.newerLayout || version.newer
                 || (meta && missingHistoryFeatures(meta).length)) {
                 throw new Error('it was made by a newer version of Grid');
             }
-            return [await adopt(version, {
+            return adopt(version, {
                 history: meta?.history || null,
-                parents,
+                // The same native commit must map to the same unsigned Grid
+                // version at every clone depth. Resolve the timeline from its
+                // Git parents at read time (see GitOrigins.gitAncestry).
+                gitCommit: id,
+                gitParents: commit.parents,
                 committedAt: commit.authoredAt,
                 authorName: commit.authorName,
                 message: message.slice(0, 500)
-            })];
+            });
         };
 
-        for (const [branch, tip] of tips.slice(0, GIT_IMPORT_MAX_BRANCHES)) {
+        const walk = async (tip, auxiliary = false) => {
             const pending = [tip];
             while (pending.length) {
                 const id = pending.at(-1);
-                if (mapped.has(id)) {
+                if (archiveGit.origins.has(id)) {
                     pending.pop();
                     continue;
                 }
-                if (mapped.size >= GIT_IMPORT_MAX_VERSIONS) {
+                if (archiveGit.origins.size >= GIT_IMPORT_MAX_VERSIONS) {
                     throw new Error('This repository has too many versions to import');
                 }
+                signal?.throwIfAborted();
                 const commit = await git.readCommit(id);
                 if (!commit) throw new Error(`Git commit ${id.slice(0, 8)} is missing or damaged`);
-                const waiting = shallow.has(id) ? [] : commit.parents.filter((parent) => !mapped.has(parent));
+                const waiting = shallow.has(id) ? [] : commit.parents.filter((parent) => !archiveGit.origins.has(parent));
                 if (waiting.length) {
                     pending.push(...waiting);
                     continue;
                 }
+                const modes = new Map();
+                const files = await git.listFiles(commit.tree, modes);
+                if (auxiliary) {
+                    await archiveGit.capture(id, commit, null, files, modes, readBlob, shallow.has(id));
+                    pending.pop();
+                    continue;
+                }
+                for (const [path, mode] of modes) {
+                    if ((mode === GITLINK || mode === SYMLINK)
+                        && (gridPath(path, expectedKind) || path === 'assets' || path === 'objects')) {
+                        throw new Error('Grid records and assets must be regular files');
+                    }
+                }
+                if (id === tips[0][1]) {
+                    for (const path of ['.gitattributes', 'assets/.gitattributes']) {
+                        if (files.has(path) && /filter=lfs/.test(bytesText(await readBlob(files.get(path))))) tracksLfs = true;
+                    }
+                    links = linkSummary([...modes].map(([path, mode]) => [path, { mode, id: files.get(path) }]), git);
+                }
+                let version = null;
                 try {
-                    mapped.set(id, await convert(id, commit));
+                    version = await convert(id, commit, files);
+                    mapped.set(id, version);
                 } catch (error) {
-                    if (id === tip) {
-                        // Other branches may still be fine; the main one has to be.
-                        if (id === tips[0][1]) {
-                            throw new Error(`The latest version cannot be read: ${error.message}`);
-                        }
+                    if (tips.some(([, tipId]) => tipId === id)) {
+                        throw new Error(`The latest version cannot be read: ${error.message}`);
                     }
                     // A broken step in between (a half-resolved merge, a first
                     // commit without Grid files) is left out, and what follows
                     // it continues from what came before.
                     skipped.push({ id, reason: error.message });
-                    mapped.set(id, commit.parents.flatMap((parent) => mapped.get(parent) || []));
                 }
+                await archiveGit.capture(id, commit, version, files, modes, readBlob, shallow.has(id));
+                if (archiveGit.origins.size % 100 === 0) onProgress?.(archiveGit.origins.size);
                 pending.pop();
             }
+        };
+        for (const [branch, tip] of tips) {
+            await walk(tip);
             // The name the layer has now, not the one it started with.
             label ||= name;
-            const hash = skipped.some(({ id }) => id === tip) ? null : mapped.get(tip)[0];
-            if (hash) heads.push({ hash, branch });
+            const hash = mapped.get(tip);
+            const same = heads.find((entry) => entry.hash === hash);
+            if (same && gitRoots.get(same.branch) !== archiveGit.origins.get(tip)) {
+                throw new Error('Two Git tips represent the same Grid version with different commits. Import each branch separately');
+            }
+            heads.push({ hash, branch });
+            gitRoots.set(branch, archiveGit.origins.get(tip));
+        }
+        for (const [ref, target] of other) {
+            gitRefs.push(await archiveGit.captureRef(ref, target, git, (id) => walk(id, true)));
         }
     }
 
     const assets = new Map();
+    for (const [oid, { available }] of archiveGit.lfs) {
+        lfsPointers.add(oid);
+        if (available) assets.set(oid, archiveGit.data.get(oid));
+    }
+    const missingLfs = [...lfsPointers].filter(oid => !assets.has(oid));
     const missingAssets = [];
     const notes = new Map();
     for (const hash of neededAssets) {
         for (const [key, read] of assetBlobs.get(hash) || []) {
             const bytes = await read();
-            const actual = bytes && await assetHash(bytes);
+            if (inspectedAssets.get(key)?.lfs) continue;
+            const actual = inspectedAssets.get(key)?.actual;
             if (actual === hash) assets.set(hash, bytes);
             else if (bytes?.length < 1000) {
                 // The note left in place of a large file, or an altered one.
@@ -695,15 +973,30 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
     for (const { version, commit, needed, files } of versionAssets) {
         for (const hash of needed) {
             const key = files.get(hash);
-            if (key === undefined) log.add(version, commit, hash, 'missing');
+            if (key === undefined || (inspectedAssets.get(key)?.lfs && !assets.has(hash))) log.add(version, commit, hash, 'missing');
             else if (notes.has(key)) log.add(version, commit, hash, 'noted', { size: notes.get(key) });
             else log.add(version, commit, hash, 'kept');
         }
     }
+    const absentParents = [...boundaries].filter((hash) => !commits.has(hash));
+    // Current-only copies are intentionally separate roots, even if they
+    // identify a Grid version whose complete ancestry is already here.
+    if (!bundle && objectFormat === 'sha1' && !gitRefs.length && !tracksLfs && !lfsPointers.size && !detached && !shallowGit && absentParents.length && commits.size === 1 && !skipped.length) gitRoots.clear();
     return {
         kind,
         label,
         heads,
+        gitRoots,
+        gitRefs,
+        detached,
+        partial,
+        objectFormat,
+        bundle,
+        ...refCounts,
+        lfsPointers: lfsPointers.size,
+        missingLfs,
+        changedAssets: changedAssets.size,
+        gitData: gitRoots.size ? archiveGit.data : new Map(),
         commits,
         objects,
         signatures,
@@ -711,8 +1004,10 @@ export async function importHistoryFromGit(zipBytes, { kind: expectedKind, verif
         missingAssets,
         skipped,
         historyIncluded: !!gitFolder,
+        shallowGit,
+        ...links,
         newer,
         log,
-        boundaries: [...boundaries].filter((hash) => !commits.has(hash))
+        boundaries: absentParents
     };
 }

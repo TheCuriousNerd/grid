@@ -367,8 +367,8 @@ export default {
             return await this.prefabHistory?.exportRepository(prefabId, options);
         },
 
-        async importPrefabBackupFile(file) {
-            return await this.prefabHistory?.importFile(file);
+        async importPrefabBackupFile(file, options) {
+            return await this.prefabHistory?.importFile(file, options);
         },
 
         listIncomingPrefabs() {

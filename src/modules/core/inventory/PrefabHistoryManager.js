@@ -71,7 +71,7 @@ export class PrefabHistoryManager {
      * failure here is logged rather than thrown: history is additive, and
      * losing a commit must never fail the edit that produced it.
      */
-    async record(definition, message = '') {
+    async record(definition, message = '', incomingHead = null, importId) {
         if (!definition?.id) return null;
         try {
             const record = prefabHistoryRecord(definition);
@@ -81,6 +81,7 @@ export class PrefabHistoryManager {
                 layerInfo: { name: definition.name || null, spaceId: null },
                 authorPublicKey: definition.authorPublicKey || this._currentPublicKey(),
                 message,
+                incomingHead, importId,
                 worldRevision: definition.revision || 1
             });
         } catch (error) {
@@ -122,8 +123,8 @@ export class PrefabHistoryManager {
         return this.store.listIncoming();
     }
 
-    discardIncoming(head) {
-        return this.store.discardIncoming(head);
+    discardIncoming(head, importId) {
+        return this.store.discardIncoming(head, importId);
     }
 
     /** The definition snapshot a commit recorded. */
@@ -142,6 +143,9 @@ export class PrefabHistoryManager {
         const parentHash = baseHash === undefined
             ? (Array.isArray(commit.parents) ? commit.parents[0] : null)
             : baseHash;
+        if ((baseHash === undefined && commit.shallowGit) || this.store.isMissingParent(parentHash)) {
+            return { shallow: true, commit: commitHash, base: parentHash, nodes: [], meta: [] };
+        }
         const before = parentHash ? await this.definitionAt(parentHash) : null;
         return { commit: commitHash, base: parentHash || null, ...await this._diff(before, after) };
     }
@@ -241,7 +245,7 @@ export class PrefabHistoryManager {
      * revision on top of the current one, so nothing recorded is rewritten and
      * linked instances reconcile through their ordinary path.
      */
-    async revert(definitionId, commitHash) {
+    async revert(definitionId, commitHash, { incoming = false, importId } = {}) {
         const definition = this.templates?.get?.(definitionId);
         if (!definition) throw new Error('That Prefab is no longer available');
         if (!this.store.writable || (await this.store.inspectAccess(commitHash)).level !== 'full') {
@@ -252,7 +256,8 @@ export class PrefabHistoryManager {
         return await this._replaceDefinition(
             definition,
             restored,
-            `Reverted to ${commitHash.slice(0, 8)}`
+            incoming ? `Imported ${commitHash.slice(0, 8)}` : `Reverted to ${commitHash.slice(0, 8)}`,
+            incoming ? commitHash : null, importId
         );
     }
 
@@ -332,18 +337,19 @@ export class PrefabHistoryManager {
     // --- share ---------------------------------------------------------------
 
     /** The Prefab's history as a zipped Git repository, with a summary. */
-    async exportRepository(definitionId, { currentOnly = false } = {}) {
+    async exportRepository(definitionId, { currentOnly = false, lfs = false, ...options } = {}) {
         const definition = this.templates?.get?.(definitionId);
         return await this.store.exportRepository(definitionId, {
-            currentOnly,
+            ...options, currentOnly, lfs,
             label: definition?.name || definitionId
         });
     }
 
     /** Read a zipped Git backup for review. */
-    async importFile(file) {
-        if (!await isZipFile(file)) throw new Error('This is not a Prefab backup. Choose the .zip file');
-        const result = await this.store.importRepository(new Uint8Array(await file.arrayBuffer()));
+    async importFile(file, options) {
+        if (!await isZipFile(file)) throw new Error('This is not a Prefab backup. Choose a .zip or .bundle file');
+        const result = await this.store.importRepository(new Uint8Array(await file.arrayBuffer()), options);
+        if (!result) return null;
         this.grid.modules.emit('prefabs:history-imported', {
             head: result.head,
             commits: result.commits.length,
@@ -360,7 +366,7 @@ export class PrefabHistoryManager {
      * someone else, and "make an editable copy" is a fork that keeps the
      * lineage so later upstream revisions can still be merged in.
      */
-    async adoptImported(commitHash, { editable = false, name = '' } = {}) {
+    async adoptImported(commitHash, { editable = false, name = '', importId } = {}) {
         const stored = await this.definitionAt(commitHash);
         if (!stored) throw new Error('That published Prefab is missing or unreadable');
         const commit = await this.readCommit(commitHash);
@@ -428,7 +434,7 @@ export class PrefabHistoryManager {
             await this.store.setLineage(normalized.id, { upstream });
         } else {
             await this.store.adoptHistory(normalized.id, {
-                commit: commitHash, upstream, restored: true
+                commit: commitHash, upstream, restored: true, importId
             });
         }
 
@@ -441,8 +447,9 @@ export class PrefabHistoryManager {
     // Normalization is the gate: a merged graph that is no longer a legal
     // Prefab is rejected here rather than stored. Both the version-1 legacy
     // shape and the version-2 graph are accepted, because a library holds both.
-    async _replaceDefinition(definition, next, message) {
+    async _replaceDefinition(definition, next, message, incomingHead = null, importId) {
         if (!this.store.writable) throw new Error('This Prefab history is read-only');
+        if (incomingHead) await this.store.preflightGitMerge(definition.id, incomingHead, importId);
         const index = this.templates.templates.indexOf(definition);
         if (index < 0) return false;
         // The version-1 shape names no author, so it is always this profile's.
@@ -486,8 +493,11 @@ export class PrefabHistoryManager {
             }
         });
         this.templates._notifyChanged();
-        await this.record(replacement, message);
+        const recorded = await this.record(replacement, message, incomingHead, importId);
         await this.templates.reconcileDefinitionInstances(replacement.id);
+        if (incomingHead && !recorded?.committed) {
+            throw new Error('The Prefab changed but its Git history could not be recorded. Keep the original backup.');
+        }
         return true;
     }
 }

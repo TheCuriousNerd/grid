@@ -25,7 +25,13 @@ export const LAYER_HISTORY_VERSION = 1;
 // one that adds an optional field lists nothing. Older builds then know the
 // difference between "open it and keep the extra field" and "show that this
 // version exists, but do not pretend to read it". Never remove a name.
-export const SUPPORTED_HISTORY_FEATURES = Object.freeze([]);
+export const GIT_ORIGINS_FEATURE = 'git-origins-v1';
+export const GIT_REFS_FEATURE = 'git-refs-v1';
+export const GIT_IMPORT_FEATURE = 'git-imports-v2';
+export const GIT_OBJECTS_FEATURE = 'git-object-formats-v1';
+export const SUPPORTED_HISTORY_FEATURES = Object.freeze([
+    GIT_ORIGINS_FEATURE, GIT_REFS_FEATURE, GIT_IMPORT_FEATURE, GIT_OBJECTS_FEATURE
+]);
 
 // Version kinds. A kind this build does not know still lists in a timeline.
 export const HISTORY_KIND_WORLD = 'world';

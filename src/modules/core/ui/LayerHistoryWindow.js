@@ -4,7 +4,7 @@ import {
 } from '../history/HistoryDiff.js';
 import { describeConflict } from '../history/HistoryMerge.js';
 import {
-    chooseHistoryFile,
+    importHistoryBackup,
     describeImport,
     HISTORY_PREVIEW_NOTE,
     saveHistoryBackup
@@ -20,6 +20,8 @@ const MERGE_FAILURES = Object.freeze({
     'no-history': 'This layer has no history to merge into',
     'id-collision': 'Some of those objects are loaded in another layer',
     'malformed-merge': 'The merged world was not valid',
+    'git-conflict': 'Resolve conflicting files or refs in Git before merging',
+    'shallow-history': 'Import a deeper clone to find the common version before merging',
     'unreadable-base': 'The commit both sides share could not be read',
     'newer-version': 'Part of that history needs a newer Grid. Open it as a new layer instead',
     'restore-failed': 'The merged world could not be applied'
@@ -540,6 +542,9 @@ export class LayerHistoryWindow {
         }
         if (refs.canRevert) {
             bar.appendChild(this._smallButton('Import…', () => this._importBackup()));
+            if (globalThis.gridDesktop?.importHistoryRepository) {
+                bar.appendChild(this._smallButton('Open Git…', () => this._importBackup(true)));
+            }
         }
         return section;
     }
@@ -613,20 +618,23 @@ export class LayerHistoryWindow {
 
     async _backUp(root, layerId) {
         const signal = root._glhAbort?.signal || this._lifecycle.signal;
-        const saved = await saveHistoryBackup(
-            this.grid,
-            (options) => this.spaces?.api?.exportLayerHistoryRepository?.(layerId, options),
-            signal,
-            { onPreparing: () => this._notify('Preparing the backup…') }
-        );
-        if (saved && !this._destroyed) this._notify(`Saved ${saved}`);
+        try {
+            const saved = await saveHistoryBackup(
+                this.grid,
+                (options) => this.spaces?.api?.exportLayerHistoryRepository?.(layerId, options),
+                signal,
+                { onPreparing: () => this._notify('Preparing the backup…') }
+            );
+            if (saved && !this._destroyed) this._notify(`Saved ${saved}`);
+        } catch (error) {
+            if (!signal.aborted) this._notify(error?.message || 'Could not save this backup');
+        }
     }
 
-    async _importBackup() {
-        const file = await chooseHistoryFile(this._lifecycle.signal);
-        if (!file || this._destroyed) return;
+    async _importBackup(repository = false) {
         try {
-            const result = await this.spaces?.api?.importLayerHistoryFile?.(file);
+            const result = await importHistoryBackup(this.grid, this._lifecycle.signal, repository,
+                (file, options) => this.spaces?.api?.importLayerHistoryFile?.(file, options));
             if (result) this._notify(describeImport(result));
         } catch (error) {
             console.warn('[UI] Could not import layer history:', error);
@@ -637,8 +645,8 @@ export class LayerHistoryWindow {
 
     // Leaves this layer alone, so it is the way to open a version that cannot
     // replace it, and to restore a backup.
-    async _openAsNewLayer(sourceLayerId, commitHash) {
-        const layerId = await this.spaces?.api?.forkLayer?.(sourceLayerId, { commit: commitHash });
+    async _openAsNewLayer(sourceLayerId, commitHash, importId, importedBranch) {
+        const layerId = await this.spaces?.api?.forkLayer?.(sourceLayerId, { commit: commitHash, importId, importedBranch });
         const opened = Number.isSafeInteger(layerId) && layerId >= 0;
         this._notify(opened
             ? `Opened as “${this.spaces?.api?.getLayerInfo?.(layerId)?.name || `Layer ${layerId}`}”`
@@ -674,7 +682,7 @@ export class LayerHistoryWindow {
             const from = document.createElement('div');
             from.className = 'glh-commit-sub';
             from.textContent = [
-                'Git backup', entry.branch, shortHash(entry.head)
+                'Git backup', entry.detached ? 'Detached HEAD' : entry.branch, shortHash(entry.head)
             ].filter(Boolean).join(' · ');
             row.append(label, from);
 
@@ -686,10 +694,10 @@ export class LayerHistoryWindow {
                     root._glhSelected = new Set();
                     this._render(root);
                 }),
-                this._smallButton('Open as new layer', () => this._openAsNewLayer(null, entry.head)),
-                this._smallButton('Merge', () => this._merge(root, layerId, entry.head)),
+                this._smallButton('Open as new layer', () => this._openAsNewLayer(null, entry.head, entry.importId, entry.branch)),
+                this._smallButton('Merge', () => this._merge(root, layerId, entry.head, entry.importId)),
                 this._smallButton('Discard', async () => {
-                    await this.spaces?.api?.discardIncomingHistory?.(entry.head);
+                    await this.spaces?.api?.discardIncomingHistory?.(entry.head, entry.importId, entry.branch);
                     this._refreshAll();
                 })
             );
@@ -723,7 +731,8 @@ export class LayerHistoryWindow {
         return section;
     }
 
-    async _merge(root, layerId, theirCommit) {
+    async _merge(root, layerId, theirCommit, importId) {
+        const scope = importId ? { importId } : {};
         const status = root.querySelector('.glh-status');
         const setStatus = (text) => {
             const target = [...root.querySelectorAll('.glh-status')]
@@ -740,7 +749,7 @@ export class LayerHistoryWindow {
         let result = null;
         try {
             let allowUnrelated = false;
-            result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, {});
+            result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, scope);
             if (result?.reason === 'unrelated') {
                 const count = result.adds === 1 ? 'its 1 object' : `its ${result.adds} objects`;
                 if (!await this._confirmChange(layerId, theirCommit,
@@ -751,7 +760,7 @@ export class LayerHistoryWindow {
                     return;
                 }
                 allowUnrelated = true;
-                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { allowUnrelated });
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { allowUnrelated, ...scope });
             }
             if (result?.reason === 'conflicts') {
                 const before = await this._changeState(layerId, theirCommit);
@@ -761,7 +770,7 @@ export class LayerHistoryWindow {
                     return;
                 }
                 if (!await this._stateStillCurrent(before, layerId, theirCommit, root)) return;
-                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions, allowUnrelated });
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions, allowUnrelated, ...scope });
             }
         } catch (error) {
             // A merge can reject rather than resolve — a failed refs write, for
@@ -773,7 +782,7 @@ export class LayerHistoryWindow {
         }
 
         if (!result?.ok) {
-            setStatus(MERGE_FAILURES[result?.reason] || 'Could not merge this history');
+            setStatus(result?.detail || MERGE_FAILURES[result?.reason] || 'Could not merge this history');
             return;
         }
         this._notify(`Merged ${shortHash(theirCommit)}`);
@@ -992,6 +1001,10 @@ export class LayerHistoryWindow {
         if (this._destroyed || generation !== root._glhGeneration || !target.isConnected) return;
 
         target.innerHTML = '';
+        if (diff?.shallow) {
+            target.textContent = 'Import a deeper clone to compare this version with its parent.';
+            return;
+        }
         if (!diff) {
             const error = document.createElement('div');
             error.className = 'glh-empty glh-error';
@@ -1225,7 +1238,9 @@ export class LayerHistoryWindow {
             target.textContent = 'Changes unavailable';
             return;
         }
-        target.textContent = summarizeChanges(summary) || 'no object changes';
+        target.textContent = summary.shallow
+            ? 'Parent unavailable · import more history to compare'
+            : summarizeChanges(summary) || 'no object changes';
     }
 
     _buildRevertButton(layerId, commit, root) {

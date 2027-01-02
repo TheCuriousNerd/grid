@@ -1,6 +1,7 @@
 // Internal to the core image. Only immutable provider definitions are shared.
 // The owning module keeps the store, write queue, profile and reload lifetime.
-import { HISTORY_KIND_WORLD, HISTORY_KIND_PREFAB } from './History.js';
+import { checkGitPath, checkPortablePaths } from './GitFormat.js';
+import { HISTORY_KIND_WORLD, HISTORY_KIND_PREFAB, isHistoryHash } from './History.js';
 import { HistoryStore } from './HistoryStore.js';
 
 const stringKey = (id) => typeof id === 'string' && id && !Object.hasOwn(Object.prototype, id) ? id : null;
@@ -50,6 +51,30 @@ const prefab = {
         }
     }
 };
+
+// Opt-in contract for a future file owner. A store key identifies a library
+// or an independent history. The file ID survives moves and content edits.
+// A path is authored metadata, never authority to open a host file.
+export const fileHistoryProvider = Object.freeze({
+    kind: 'files',
+    filePrefix: 'file_versions_',
+    validateSnapshot({ entities, components = [] }) {
+        if (!Array.isArray(entities) || !Array.isArray(components) || components.length) {
+            throw new Error('Invalid file history snapshot');
+        }
+        const ids = new Set();
+        const paths = [];
+        for (const file of entities) {
+            const { id, type, data } = file || {};
+            if (!stringKey(id) || ids.has(id) || type !== 'file' || !isHistoryHash(data?.hash)
+                || typeof data.path !== 'string') throw new Error('Invalid file history record');
+            checkGitPath(data.path);
+            ids.add(id);
+            paths.push(data.path);
+        }
+        checkPortablePaths(paths, 'Conflicting file paths');
+    }
+});
 
 // Keep registration private until there is a permissions model for third parties.
 // A provider supplies data rules. Only the owner may apply a version to live state.

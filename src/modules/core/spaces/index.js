@@ -1072,8 +1072,8 @@ export default {
         },
 
         // Reads such a zip into the list of imported history. Changes no world.
-        async importLayerHistoryFile(file) {
-            return await this.manager.importLayerHistoryFile(file);
+        async importLayerHistoryFile(file, options) {
+            return await this.manager.importLayerHistoryFile(file, options);
         },
 
         // Three-way merge against the commit both sides descend from. Preview
@@ -1091,8 +1091,8 @@ export default {
             return this.manager.listIncomingHistory();
         },
 
-        async discardIncomingHistory(head) {
-            return await this.manager.discardIncomingHistory(head);
+        async discardIncomingHistory(head, importId, branch) {
+            return await this.manager.discardIncomingHistory(head, importId, branch);
         },
 
         // Enter another user's layer

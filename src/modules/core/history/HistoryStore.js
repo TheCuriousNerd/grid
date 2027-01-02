@@ -1,4 +1,8 @@
 import {
+    GIT_IMPORT_FEATURE,
+    GIT_OBJECTS_FEATURE,
+    GIT_ORIGINS_FEATURE,
+    GIT_REFS_FEATURE,
     collectAssetHashes,
     commitObject,
     compareTrees,
@@ -13,8 +17,10 @@ import {
 } from './History.js';
 import { captureContext, dependenciesOf } from './HistoryMetadata.js';
 import { originalEntityId } from './HistoryMerge.js';
+import { validGitBranch } from './GitFormat.js';
+import { combineGitRefs, gitFormatFor, deepenGitOrigins, gitAncestry, readGitOrigins } from './GitOrigins.js';
 import { HistoryBackups } from './HistoryBackups.js';
-import { exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
+import { checkGitMerge, GIT_IMPORT_MAX_BRANCHES, exportHistoryToGit, importHistoryFromGit } from './HistoryGit.js';
 import {
     HISTORY_INDEX_FORMAT,
     HISTORY_INDEX_VERSION,
@@ -32,7 +38,8 @@ const DEFAULT_BRANCH = 'main';
 const BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 const MESSAGE_MAX_LENGTH = 512;
 const OBJECT_CACHE_LIMIT = 512;
-const INCOMING_LIMIT = 32;
+// Keep whole imports until review. Never evict individual branches to fit.
+const INCOMING_LIMIT = 8 * (GIT_IMPORT_MAX_BRANCHES + 1);
 // Automatic checkpoints are thinned back to the first number once they pass
 // the second. Thinning walks all of history, so it is done in batches.
 const AUTOMATIC_CHECKPOINTS_KEPT = 20;
@@ -258,7 +265,6 @@ export class HistoryStore {
                 ...unknownFields(entry, INCOMING_FIELDS)
             });
         }
-        refs.incoming = refs.incoming.slice(0, INCOMING_LIMIT);
         refs.shallow = (Array.isArray(stored.shallow) ? stored.shallow : [])
             .filter((hash) => isHistoryHash(hash));
         return refs;
@@ -286,7 +292,7 @@ export class HistoryStore {
 
         const branches = {};
         for (const [name, hash] of Object.entries(entry.branches || {})) {
-            if (BRANCH_NAME_RE.test(name) && isHistoryHash(hash)) branches[name] = hash;
+            if ((BRANCH_NAME_RE.test(name) || validGitBranch(name)) && isHistoryHash(hash)) branches[name] = hash;
         }
         // A detached head is represented explicitly rather than inferred, so a
         // reader never has to guess whether `branch` is stale or absent.
@@ -298,7 +304,7 @@ export class HistoryStore {
             checkpoints,
             upstream: this._normalizeUpstream(entry.upstream)
         };
-        if (!detached && !BRANCH_NAME_RE.test(branch)) {
+        if (!detached && !BRANCH_NAME_RE.test(branch) && !validGitBranch(branch)) {
             return { head, branch: null, detached: true, branches, ...lineage };
         }
         if (!detached && !branches[branch]) branches[branch] = head;
@@ -495,6 +501,7 @@ export class HistoryStore {
      * of recording one.
      */
     async buildTree(snapshot, layerInfo = null) {
+        this.provider.validateSnapshot?.(snapshot);
         const entities = {};
         const assetHashes = new Set();
         const pendingWrites = [];
@@ -572,6 +579,8 @@ export class HistoryStore {
         checkpoint = false,
         committedAt = Date.now(),
         context,
+        incomingHead = null,
+        importId,
         allowEmpty = false
     } = {}) {
         if (this.normalizeKey(layerId) === null) {
@@ -588,7 +597,13 @@ export class HistoryStore {
         const lastCheckpoint = checkpoint && previous?.checkpoints[0]
             ? await this.readObject(previous.checkpoints[0].commit)
             : null;
-        if (!allowEmpty && !context.changeSet && (parentCommit?.tree === treeEncoded.hash
+        const incoming = incomingHead && this.refs.incoming.find(entry => entry.head === incomingHead
+            && (!importId || entry.importId === importId));
+        if (incomingHead && (!incoming || checkpoint || !await this.readCommit(incomingHead))) {
+            throw new Error('This imported history is no longer available');
+        }
+        const gitRefs = incoming && await this.preflightGitMerge(layerId, incomingHead, importId);
+        if (!incoming && !allowEmpty && !context.changeSet && (parentCommit?.tree === treeEncoded.hash
             || lastCheckpoint?.tree === treeEncoded.hash)) {
             return {
                 committed: false,
@@ -602,7 +617,7 @@ export class HistoryStore {
         const commit = commitObject({
             kind: this.kind,
             history: historyId,
-            parents: previous?.head ? [previous.head] : [],
+            parents: [...new Set([previous?.head, incomingHead].filter(Boolean))],
             tree: treeEncoded.hash,
             authorPublicKey,
             committedAt,
@@ -633,6 +648,10 @@ export class HistoryStore {
         const previousRetain = this._retain;
         this.refs.layers[layerId] = {
             ...previousEntry,
+            ...(gitRefs?.length ? { gitRefs } : {}),
+            ...(incoming?.gitRoot ? {
+                gitOrigins: [...new Set([...(previousEntry?.gitOrigins || []), incoming.gitRoot])]
+            } : {}),
             id: historyId,
             head: checkpoint ? previous?.head || null : commitEncoded.hash,
             branch,
@@ -727,10 +746,26 @@ export class HistoryStore {
 
     async _persistRefs() {
         this._assertWritable();
+        const needs = [];
+        if (this._originRoots().length) needs.push(GIT_ORIGINS_FEATURE);
+        // Earlier readers truncate long queues and don't retain LFS payloads.
+        if (this.refs.incoming.length > GIT_IMPORT_MAX_BRANCHES + 1 || needs.includes(GIT_ORIGINS_FEATURE)) {
+            needs.push(GIT_IMPORT_FEATURE);
+        }
+        const entries = Object.values(this.refs.layers);
+        if (needs.includes(GIT_ORIGINS_FEATURE) || entries.some(entry => entry.gitFormat === 'sha256')) {
+            needs.push(GIT_OBJECTS_FEATURE);
+        }
+        if ([...entries, ...this.refs.incoming].some((entry) => entry.gitRefs?.length || entry.detached && entry.gitRoot)
+            || entries.some(({ branches }) => Object.keys(branches).some((name) => !BRANCH_NAME_RE.test(name)))) {
+            needs.push(GIT_REFS_FEATURE);
+        }
         await this.index.save({
             ...this.refs.extra,
             format: HISTORY_INDEX_FORMAT,
             version: HISTORY_INDEX_VERSION,
+            // Earlier readers must not rebuild retention without Git objects.
+            ...(needs.length ? { needs } : {}),
             layers: this.refs.layers,
             incoming: this.refs.incoming || [],
             // Plain strings, not `{ hash }` records: these name objects this
@@ -820,7 +855,7 @@ export class HistoryStore {
         let hash = entry.head;
         while (hash && commits.length < limit && !seen.has(hash)) {
             seen.add(hash);
-            const commit = await this.readObject(hash);
+            const commit = await this._timelineCommit(hash);
             if (!commit) break;
             commits.push(await this._describeCommit({ hash, ...commit }));
             hash = Array.isArray(commit.parents) ? commit.parents[0] : null;
@@ -877,8 +912,41 @@ export class HistoryStore {
         };
     }
 
-    async readCommit(hash) {
+    _originRoots(entries = Object.values(this.refs.layers), incoming = this.refs.incoming) {
+        return [...new Set([
+            ...entries.flatMap((entry) => entry.gitOrigins || []),
+            ...incoming.map((entry) => entry.gitRoot).filter(Boolean),
+            ...[...entries, ...incoming].flatMap((entry) => entry.gitRefs || [])
+        ])];
+    }
+
+    async _originLinks() {
+        const roots = this._originRoots();
+        const key = roots.join(',');
+        if (this._gitLinks?.key !== key) {
+            const graph = await readGitOrigins(roots, (id) => this.readObject(id));
+            this._gitLinks = { key, links: gitAncestry(graph) };
+        }
+        return this._gitLinks.links;
+    }
+
+    // Native Git parents are content-addressed in Git. Their Grid version
+    // hashes become knowable as deeper history arrives. Never change the
+    // stored commit or reconstruct a signature from this timeline view.
+    async _timelineCommit(hash, links) {
+        // A failed deepening may have written blobs before the ref update
+        // was rejected. Only a committed import can remove a boundary.
+        if (this.isMissingParent(hash)) return null;
         const commit = await this.readObject(hash);
+        if (!commit?.source?.gitParents || commit.source.type !== 'git') return commit;
+        links ??= await this._originLinks();
+        const link = links.get(hash);
+        if (!link || link.id !== commit.source.gitCommit) return commit;
+        return { ...commit, parents: link.parents, ...(link.shallow ? { shallowGit: true } : {}) };
+    }
+
+    async readCommit(hash) {
+        const commit = await this._timelineCommit(hash);
         return commit && typeof commit === 'object' && isHistoryHash(commit.tree)
             ? { ...structuredClone(commit), hash }
             : null;
@@ -892,6 +960,7 @@ export class HistoryStore {
         const tree = await this.readTree(commit.tree);
         if (!tree) return null;
         const parentHash = Array.isArray(commit.parents) ? commit.parents[0] : null;
+        if (commit.shallowGit || this.isMissingParent(parentHash)) return { shallow: true };
         const parentCommit = parentHash ? await this.readObject(parentHash) : null;
         const parentTree = parentCommit?.tree ? await this.readTree(parentCommit.tree) : null;
         return compareTrees(parentTree, tree);
@@ -970,6 +1039,9 @@ export class HistoryStore {
         const parentHash = baseHash === undefined
             ? (Array.isArray(commit.parents) ? commit.parents[0] : null)
             : baseHash;
+        if ((baseHash === undefined && commit.shallowGit) || this.isMissingParent(parentHash)) {
+            return { shallow: true, commit: commitHash, base: parentHash, objects: [], spaceComponents: [], layerInfo: [] };
+        }
         const parentCommit = parentHash ? await this.readCommit(parentHash) : null;
         if (parentCommit && this._missingCommitFeatures(parentCommit).length) return null;
         const baseTree = parentCommit ? await this.readTree(parentCommit.tree) : null;
@@ -1024,6 +1096,7 @@ export class HistoryStore {
             entities.push({ id: object.id, type: object.type, data: object.data ?? {} });
         }
 
+        this.provider.validateSnapshot?.({ entities, components: tree.components });
         // Restore and schema migration may mutate the working copy. Never let
         // them change the cached originals used for comparisons and Git export.
         return {
@@ -1070,7 +1143,7 @@ export class HistoryStore {
     // --- branches ---------------------------------------------------------
 
     static isValidBranchName(name) {
-        return typeof name === 'string' && BRANCH_NAME_RE.test(name);
+        return validGitBranch(name);
     }
 
     // Every ref mutation goes through the same write queue as commits, so a
@@ -1084,13 +1157,49 @@ export class HistoryStore {
         return this._enqueueWrite(run);
     }
 
-    async _mutateRefs(layerId, mutate) {
+    // Attach Git data only when a proposal is used. Merely previewing an
+    // amended copy of a signed Grid version cannot change a local backup.
+    async _gitRootsFor(entry, heads, tips = [], importId) {
+        const roots = new Set(entry.gitOrigins);
+        for (const head of heads) {
+            const proposal = this.refs.incoming.find((item) => item.head === head && (!importId || item.importId === importId));
+            if (proposal?.gitRoot) roots.add(proposal.gitRoot);
+            else {
+                for (const [key, owner] of Object.entries(this.refs.layers)) {
+                    if (owner.gitOrigins && await this.holdsVersion(key, head)) {
+                        for (const root of owner.gitOrigins) roots.add(root);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!roots.size) return [];
+        // Narrow to the first imported commit along each reachable path.
+        // Deleting a branch or forking an ancestor must release unrelated files.
+        const { byVersion } = await readGitOrigins(roots, (hash) => this.readObject(hash));
+        const selected = new Set();
+        const seen = new Set();
+        const pending = [...tips, entry.head, ...Object.values(entry.branches), ...entry.checkpoints.map((c) => c.commit)];
+        while (pending.length) {
+            const hash = pending.pop();
+            if (!hash || seen.has(hash)) continue;
+            seen.add(hash);
+            if (byVersion.has(hash)) selected.add(byVersion.get(hash));
+            else pending.push(...(await this.readObject(hash))?.parents || []);
+        }
+        return [...selected];
+    }
+
+    async _mutateRefs(layerId, mutate, importedHeads = [], importId) {
         const previousEntry = this.refs.layers[layerId];
         const previousRetain = this._retain;
         const previousSignatures = this._signatures;
         const next = mutate(previousEntry ? { ...previousEntry } : null);
         if (!next) return false;
 
+        const roots = await this._gitRootsFor(next, importedHeads, [], importId);
+        if (roots.length) next.gitOrigins = roots;
+        else delete next.gitOrigins;
         this.refs.layers[layerId] = next;
         try {
             // A ref that no longer points at a commit is what makes objects
@@ -1126,7 +1235,7 @@ export class HistoryStore {
             return await this._mutateRefs(layerId, (current) => ({
                 ...current,
                 branches: { ...current.branches, [name]: target }
-            }));
+            }), fromCommit ? [target] : []);
         });
     }
 
@@ -1158,7 +1267,7 @@ export class HistoryStore {
                 const branches = { ...current.branches };
                 if (branch) branches[branch] = commit;
                 return { ...current, head: commit, branch, detached: branch === null, branches };
-            });
+            }, [commit]);
         });
     }
 
@@ -1174,11 +1283,28 @@ export class HistoryStore {
     // keeps its id, so versions recorded on either computer still belong
     // together, unless another layer here is using it: then this is a second copy.
     adoptHistory(layerId, {
-        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null, restored = false
+        commit, branch = DEFAULT_BRANCH, branches = {}, upstream = null, restored = false, importId, importedBranch
     }) {
         return this._queueRefMutation(async () => {
             if (!await this.readCommit(commit)) {
                 throw new Error(`Commit ${commit} is missing or unreadable`);
+            }
+            const selected = restored && this.refs.incoming.find((entry) => entry.head === commit
+                && (importedBranch === undefined || entry.branch === importedBranch)
+                && (!importId || entry.importId === importId));
+            if (importId && !selected) throw new Error('This import is no longer pending');
+            if (selected?.importId) {
+                if (!Object.keys(branches).length) {
+                    branch = selected.branch || DEFAULT_BRANCH;
+                    branches = Object.fromEntries(this.refs.incoming
+                        .filter((entry) => entry.importId === selected.importId
+                            && HistoryStore.isValidBranchName(entry.branch))
+                        .map((entry) => [entry.branch, entry.head]));
+                }
+                if (selected.detached) branch = null;
+            }
+            if ((branch !== null && !validGitBranch(branch)) || Object.keys(branches).some((name) => !validGitBranch(name))) {
+                throw new Error('Cannot restore an unsupported branch name');
             }
             const recordedId = restored ? await this.historyIdOf(commit) : null;
             const taken = Object.entries(this.refs.layers).some(([key, { id }]) => (
@@ -1188,11 +1314,12 @@ export class HistoryStore {
                 id: recordedId && !taken ? recordedId : newHistoryId(),
                 head: commit,
                 branch,
-                detached: false,
-                branches: { ...branches, [branch]: commit },
+                detached: branch === null,
+                branches: branch ? { ...branches, [branch]: commit } : { ...branches },
+                ...(selected?.gitRefs ? { gitRefs: selected.gitRefs } : {}),
                 checkpoints: current?.checkpoints || [],
                 upstream: this._normalizeUpstream(upstream)
-            }));
+            }), [commit, ...Object.values(branches)], selected?.importId);
         });
     }
 
@@ -1210,7 +1337,7 @@ export class HistoryStore {
             const known = distances.get(hash);
             if (known !== undefined && known <= distance) continue;
             distances.set(hash, distance);
-            const commit = await this.readObject(hash);
+            const commit = await this._timelineCommit(hash);
             for (const parent of Array.isArray(commit?.parents) ? commit.parents : []) {
                 queue.push([parent, distance + 1]);
             }
@@ -1241,6 +1368,30 @@ export class HistoryStore {
             }
         }
         return best?.hash || null;
+    }
+
+    isMissingParent(hash) {
+        return this.refs.shallow.includes(hash);
+    }
+
+    // A standalone Grid snapshot is still mergeable as a fork. Only an
+    // actual Git traversal boundary calls for deepening the clone.
+    async hasShallowAncestor(head) {
+        const links = await this._originLinks();
+        const visited = new Set();
+        const pending = [head];
+        const absent = new Set(this.refs.shallow);
+        while (pending.length) {
+            const hash = pending.pop();
+            if (visited.has(hash)) continue;
+            visited.add(hash);
+            if (absent.has(hash)) continue;
+            const commit = await this._timelineCommit(hash, links);
+            if (commit?.shallowGit || (links.get(hash)?.shallow
+                && commit?.parents?.some((parent) => absent.has(parent)))) return true;
+            pending.push(...commit?.parents || []);
+        }
+        return false;
     }
 
     async isAncestor(candidate, descendant) {
@@ -1309,7 +1460,7 @@ export class HistoryStore {
         const seen = new Set();
         for (let hash = commitHash; isHistoryHash(hash) && !seen.has(hash);) {
             seen.add(hash);
-            const commit = await this.readObject(hash);
+            const commit = await this._timelineCommit(hash);
             if (typeof commit?.history === 'string' && commit.history) return commit.history;
             hash = commit?.parents?.[0];
         }
@@ -1327,21 +1478,34 @@ export class HistoryStore {
         const seen = new Set();
         for (let hash = head; isHistoryHash(hash) && !seen.has(hash);) {
             seen.add(hash);
-            const commit = await this.readObject(hash);
+            const commit = await this._timelineCommit(hash);
             if (!commit) return null;
+            if (commit.shallowGit) return null;
             if (!commit.parents?.length) return { hash, commit };
             [hash] = commit.parents;
         }
         return null;
     }
 
-    /**
-     * Record a merge: a commit with two parents whose tree is the merged one.
-     *
-     * The merged tree names entity blobs both sides already stored, so nothing
-     * about the objects themselves is new — only the tree that selects them,
-     * and any entities an ID-space translation had to rewrite.
-     */
+    async preflightGitMerge(layerId, theirHead, importId) {
+        const entry = this.refs.layers[layerId];
+        const proposal = this.refs.incoming.find((item) => item.head === theirHead
+            && (!importId || item.importId === importId));
+        if (importId && !proposal) throw new Error('This import is no longer pending');
+        const read = (hash) => this.readObject(hash);
+        await gitFormatFor([...(entry?.gitOrigins || []), ...(proposal?.gitRoot ? [proposal.gitRoot] : [])], read, entry?.gitFormat);
+        const gitRefs = await combineGitRefs(entry?.gitRefs, proposal?.gitRefs, read);
+        if (entry?.head && entry.head !== theirHead) {
+            const parents = [entry.head, theirHead];
+            const roots = await this._gitRootsFor(entry, [theirHead], [theirHead], importId);
+            await checkGitMerge(roots, parents, {
+                kind: this.kind, read, mergeBase: (a, b) => this.findMergeBase(a, b)
+            });
+        }
+        return gitRefs;
+    }
+
+    // The merged tree may reference entities written here for an ID translation.
     commitMerge(options) {
         return this._queueRefMutation(() => this._commitMergeNow(options));
     }
@@ -1350,6 +1514,7 @@ export class HistoryStore {
         layerId,
         ourHead,
         theirHead,
+        importId,
         merged,
         pendingWrites = [],
         authorPublicKey = null,
@@ -1358,6 +1523,8 @@ export class HistoryStore {
         authors = {},
         committedAt = Date.now()
     }) {
+        if (this.refs.layers[layerId]?.head !== ourHead) throw new Error('The current version changed before merging');
+        const gitRefs = await this.preflightGitMerge(layerId, theirHead, importId);
         const tree = treeObject({
             layerInfo: merged.layerInfo,
             components: merged.components,
@@ -1378,6 +1545,7 @@ export class HistoryStore {
         const translated = unstoredObjects(pendingWrites);
         const records = await Promise.all(Object.values(merged.entities).map((hash) =>
             translated.get(hash) ?? this.readObject(hash)));
+        this.provider.validateSnapshot?.({ entities: records, components: merged.components });
         await this._recordDependencies(commit, records);
         const commitEncoded = await encodeHistoryObject(commit);
 
@@ -1392,8 +1560,8 @@ export class HistoryStore {
             if (!current) return null;
             const branches = { ...current.branches };
             if (!current.detached && current.branch) branches[current.branch] = commitEncoded.hash;
-            return { ...current, head: commitEncoded.hash, branches };
-        });
+            return { ...current, head: commitEncoded.hash, branches, ...(gitRefs.length ? { gitRefs } : {}) };
+        }, [theirHead], importId);
         if (!applied) {
             this._signatures.delete(commitEncoded.hash);
             throw new Error('Could not advance this layer to the merge commit');
@@ -1408,19 +1576,38 @@ export class HistoryStore {
     // keeps the imported objects reachable so blob GC cannot collect a proposal
     // before it is reviewed, and it is the list the review UI reads.
     async _recordIncomingNow(entries) {
-        const heads = new Set(entries.map(({ head }) => head));
-        const incoming = (this.refs.incoming || []).filter(({ head }) => !heads.has(head));
+        const incoming = [...this.refs.incoming];
         incoming.unshift(...entries.map((entry) => ({
             head: entry.head,
             label: String(entry.label || '').slice(0, 80),
             importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
             importId: entry.importId,
-            branch: entry.branch ?? null
+            branch: entry.branch ?? null,
+            ...(entry.detached ? { detached: true } : {}),
+            ...(entry.gitRefs?.length ? { gitRefs: entry.gitRefs } : {}),
+            ...(entry.gitRoot ? { gitRoot: entry.gitRoot } : {})
         })));
         const previous = this.refs.incoming;
+        const previousLayers = this.refs.layers;
+        const replacements = await deepenGitOrigins(
+            [...this._originRoots(), ...this._originRoots([], entries)],
+            (hash) => this.readObject(hash),
+            (encoded) => this._storeEncoded(encoded)
+        );
+        if (replacements.size) {
+            const replace = (hash) => replacements.get(hash) || hash;
+            const deepen = (entry) => ({
+                ...entry,
+                ...(entry.gitRoot ? { gitRoot: replace(entry.gitRoot) } : {}),
+                ...(entry.gitOrigins ? { gitOrigins: entry.gitOrigins.map(replace) } : {}),
+                ...(entry.gitRefs ? { gitRefs: entry.gitRefs.map(replace) } : {})
+            });
+            this.refs.layers = Object.fromEntries(Object.entries(previousLayers).map(([key, layer]) => [key, deepen(layer)]));
+            for (const [i, entry] of incoming.entries()) incoming[i] = deepen(entry);
+        }
         const previousRetain = this._retain;
         const previousShallow = this.refs.shallow;
-        this.refs.incoming = incoming.slice(0, INCOMING_LIMIT);
+        this.refs.incoming = incoming;
         // A shortened backup stops at an ancestor it deliberately left
         // out. Recording those boundaries is what lets the retention walk
         // tell "absent by design" from "missing", which it otherwise has
@@ -1436,6 +1623,7 @@ export class HistoryStore {
             await this._persistRefs();
         } catch (error) {
             this.refs.incoming = previous;
+            this.refs.layers = previousLayers;
             this.refs.shallow = previousShallow;
             this._retain = previousRetain;
             throw error;
@@ -1453,10 +1641,15 @@ export class HistoryStore {
         return (this.refs.incoming || []).map((entry) => ({ ...entry }));
     }
 
-    discardIncoming(head) {
+    discardIncoming(head, importId, branch) {
         return this._queueRefMutation(async () => {
-            const incoming = (this.refs.incoming || []).filter((entry) => entry.head !== head);
-            if (incoming.length === (this.refs.incoming || []).length) return false;
+            const selected = this.refs.incoming.find((entry) => entry.head === head
+                && (branch === undefined || entry.branch === branch)
+                && (!importId || entry.importId === importId));
+            if (!selected) return false;
+            const incoming = this.refs.incoming.filter((entry) => branch === undefined
+                ? entry.head !== head || entry.importId !== selected.importId
+                : entry !== selected);
             const previous = this.refs.incoming;
             const previousRetain = this._retain;
             const previousSignatures = this._signatures;
@@ -1489,18 +1682,27 @@ export class HistoryStore {
      * and can merge changes made to it elsewhere. As a Git commit it has no
      * parents, so it cannot continue any other backup.
      */
-    async exportRepository(layerId, { label = '', currentOnly = false } = {}) {
+    async exportRepository(layerId, { label = '', currentOnly = false, lfs = false, ...options } = {}) {
         const refs = this.getLayerRefs(layerId);
         if (!refs?.head) throw new Error('There is no recorded history to back up');
         const storage = this._storage();
         const current = currentOnly ? await this.readCommit(refs.head) : null;
+        const savedFormat = !currentOnly && this.refs.layers[layerId].gitFormat;
+        if (savedFormat && options.objectFormat && options.objectFormat !== savedFormat) {
+            throw new Error('Cannot combine SHA-1 and SHA-256 Git histories');
+        }
+        if (savedFormat) options.objectFormat = savedFormat;
         const { log, ...result } = await exportHistoryToGit({
             // A copy that stands alone has nothing to continue.
             backups: currentOnly ? null : await this._readBackups(),
+            mergeBase: (ours, theirs) => this.findMergeBase(ours, theirs),
+            gitOrigins: currentOnly ? [] : this.refs.layers[layerId].gitOrigins,
             branches: currentOnly ? { [refs.branch || DEFAULT_BRANCH]: refs.head } : refs.branches,
-            head: refs.branch || refs.head,
+            gitRefs: currentOnly ? [] : this.refs.layers[layerId].gitRefs,
+            detached: !currentOnly && refs.detached,
+            head: refs.branch || (currentOnly ? DEFAULT_BRANCH : refs.head),
             shallow: new Set([...(this.refs.shallow || []), ...(current?.parents || [])]),
-            readCommit: (hash) => this.readObject(hash),
+            readCommit: (hash) => currentOnly ? this.readObject(hash) : this._timelineCommit(hash),
             readObject: (hash) => this.readObject(hash),
             readTreeParts: (hash) => this._readTreeParts(hash),
             dependencies: (record) => dependenciesOf(this.provider, [record]),
@@ -1513,10 +1715,19 @@ export class HistoryStore {
                     return null;
                 }
             }
-        }, { label, kind: this.kind, currentOnly });
+        }, { ...options, label, kind: this.kind, currentOnly, lfs });
         return {
             ...result,
-            remember: () => (currentOnly ? Promise.resolve() : this._enqueueWrite(() => this._rememberBackup(log))),
+            remember: () => (currentOnly ? Promise.resolve() : this._queueRefMutation(async () => {
+                const layer = this.refs.layers[layerId];
+                if (!layer || layer.id !== refs.id) throw new Error('This history changed. Prepare the backup again');
+                const format = result.summary.objectFormat;
+                if (layer.gitFormat && layer.gitFormat !== format) throw new Error('The Git object format changed');
+                if (!layer.gitFormat && !layer.gitOrigins?.length) {
+                    await this._mutateRefs(layerId, entry => ({ ...entry, gitFormat: format }));
+                }
+                await this._rememberBackup(log);
+            })),
             summary: {
                 ...result.summary,
                 checkpoints: refs.checkpoints.length,
@@ -1551,21 +1762,40 @@ export class HistoryStore {
      * their hash, and their author only when the signature checks out; others
      * are new versions without one.
      */
-    async importRepository(bytes) {
+    async importRepository(bytes, { base, signal, onProgress, review } = {}) {
         const read = await importHistoryFromGit(bytes, {
+            base, signal, onProgress,
             kind: this.kind,
+            validateSnapshot: this.provider.validateSnapshot,
             verifySignature: (hash, signature, author) => (
                 this.verifyCommitSignature(hash, signature, author)
             )
         });
+        signal?.throwIfAborted();
+        if (review && !await review({
+            objectFormat: read.objectFormat, bundle: read.bundle, branches: read.heads.length,
+            versions: read.commits.size, missingAssets: read.missingAssets.length, skipped: read.skipped.length,
+            missingLfs: read.missingLfs.length, lfsPointers: read.lfsPointers,
+            shallow: read.shallowGit, detached: read.detached, partial: read.partial
+        })) return null;
         const importId = newHistoryId();
         return await this._queueRefMutation(async () => {
+            signal?.throwIfAborted();
+            if (this.refs.incoming.length + read.heads.length > INCOMING_LIMIT) {
+                throw new Error('The review queue is full. Review or discard pending imports before opening another backup');
+            }
             for (const [hash, text] of read.objects) {
                 await this._storeEncoded({ hash, text, value: JSON.parse(text) });
             }
-            for (const [hash, asset] of read.assets) {
-                if (!await this._storeAssetBytes({ hash, data: asset })) read.missingAssets.push(hash);
+            for (const [hash, data] of read.gitData) {
+                if (!await this._storeAssetBytes({ hash, data })) {
+                    throw new Error('Could not store the complete Git history');
+                }
             }
+            for (const [hash, asset] of read.assets) {
+                if (!read.gitData.has(hash) && !await this._storeAssetBytes({ hash, data: asset })) read.missingAssets.push(hash);
+            }
+            signal?.throwIfAborted();
             const added = [];
             for (const [hash, signature] of read.signatures) {
                 if (this._signatures.has(hash)) continue;
@@ -1578,6 +1808,9 @@ export class HistoryStore {
             try {
                 await this._recordIncomingNow(read.heads.map(({ hash, branch }) => ({
                     head: hash,
+                    gitRoot: read.gitRoots.get(branch),
+                    gitRefs: read.gitRefs,
+                    detached: read.detached && branch === null,
                     branch,
                     importId,
                     label: read.label,
@@ -1608,6 +1841,20 @@ export class HistoryStore {
                 edited: versions.filter(({ original }) => !original).length,
                 skipped: read.skipped,
                 missingAssets: read.missingAssets,
+                preservesGit: !!read.gitRoots.size,
+                detached: read.detached,
+                tags: read.tags || 0,
+                notes: read.notes || 0,
+                remotes: read.remotes || 0,
+                partial: read.partial,
+                objectFormat: read.objectFormat,
+                bundle: read.bundle,
+                changedAssets: read.changedAssets,
+                lfsPointers: read.lfsPointers,
+                missingLfs: read.missingLfs,
+                shallowGit: read.shallowGit,
+                symlinks: read.symlinks || 0,
+                submodules: read.submodules || [],
                 historyIncluded: read.historyIncluded
             };
         });
@@ -1756,6 +2003,8 @@ export class HistoryStore {
         incoming = this.refs.incoming || []
     ) {
         const retain = new Set();
+        const roots = this._originRoots(entries, incoming);
+        const links = gitAncestry(await readGitOrigins(roots, (hash) => this.readObject(hash), retain));
         const pending = [];
         for (const entry of entries) {
             if (isHistoryHash(entry?.head)) pending.push(entry.head);
@@ -1782,7 +2031,7 @@ export class HistoryStore {
             if (visited.has(commitHash) || shallow.has(commitHash)) continue;
             visited.add(commitHash);
 
-            const commit = await this.readObject(commitHash);
+            const commit = await this._timelineCommit(commitHash, links);
             if (!commit || !isHistoryHash(commit.tree)) {
                 throw new Error(`Layer history object ${commitHash} is missing or unreadable`);
             }

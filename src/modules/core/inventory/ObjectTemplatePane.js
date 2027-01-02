@@ -5,7 +5,7 @@ import {
 } from '../ui/ListSelection.js';
 import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
 import { planBatchPlacement } from '../entities/BatchPlacement.js';
-import { chooseHistoryFile, describeImport, saveHistoryBackup } from '../ui/HistoryBackup.js';
+import { importHistoryBackup, describeImport, saveHistoryBackup } from '../ui/HistoryBackup.js';
 import { renderIconValue } from '../ui/icons/GridIcon.js';
 
 function templateIcon(type) {
@@ -218,7 +218,10 @@ export class ObjectTemplatePane {
                 icon: 'grid:download',
                 action: () => this._backUp(template)
             }] : []),
-            { label: 'Import Backup…', icon: 'grid:upload', action: () => this._importBackup() }
+            { label: 'Import Backup…', icon: 'grid:upload', action: () => this._importBackup() },
+            ...(globalThis.gridDesktop?.importHistoryRepository ? [{
+                label: 'Open Git Checkout…', icon: 'grid:upload', action: () => this._importBackup(true)
+            }] : [])
         ];
     }
 
@@ -694,15 +697,16 @@ export class ObjectTemplatePane {
 
     // Shows what arrived, then adds it, or records it as the newest version of
     // the same Prefab when that is already here.
-    async _importBackup() {
+    async _importBackup(repository = false) {
         const { signal } = this._confirmationLifetime;
         const ui = () => this.grid.modules.get('core.ui')?.api;
         const history = this.manager.history;
-        const file = await chooseHistoryFile(signal);
-        if (!file || !history) return;
+        if (!history) return;
         let result = null;
         try {
-            result = await history.importFile(file);
+            result = await importHistoryBackup(this.grid, signal, repository,
+                (file, options) => history.importFile(file, options));
+            if (!result || signal.aborted) return;
             const stored = await history.definitionAt(result.head);
             if (!stored) throw new Error('This backup holds no Prefab this version of Grid can open');
             const access = await history.store.inspectAccess(result.head);
@@ -726,9 +730,11 @@ export class ObjectTemplatePane {
                     throw new Error('That Prefab changed while you were deciding. Import it again.');
                 }
                 if (existing) {
-                    if (!await history.revert(stored.id, result.head)) throw new Error('Could not replace that Prefab');
+                    if (!await history.revert(stored.id, result.head, { incoming: true, importId: result.importId })) {
+                        throw new Error('Could not replace that Prefab');
+                    }
                 } else {
-                    const added = await history.adoptImported(result.head);
+                    const added = await history.adoptImported(result.head, { importId: result.importId });
                     if (!added.ok) throw new Error(added.reason === 'invalid-dependencies'
                         ? `${added.message}. Check the base and nested Prefabs before importing again.`
                         : 'This Prefab could not be added here');
@@ -740,8 +746,8 @@ export class ObjectTemplatePane {
         } finally {
             // Nothing else lists these, so a declined import must not linger.
             for (const { head, importId } of history.listIncoming()) {
-                if (result && (head === result.head || (importId && importId === result.importId))) {
-                    await history.discardIncoming(head).catch(() => {});
+                if (result && (result.importId ? importId === result.importId : head === result.head)) {
+                    await history.discardIncoming(head, importId).catch(() => {});
                 }
             }
         }
