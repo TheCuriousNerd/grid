@@ -223,6 +223,8 @@ export class FileManager {
         this._localIngestDraining = false;
         this.autoDownloadQueue = new Map(); // fileId -> compact queued transfer state
         this._autoDownloadDraining = false;
+        this._fetchWindows = new Map();
+        this._fetchWake = null;
         this._providerWaits = new Map(); // hash -> download parked until a provider connects
         this.eventListeners = new Map();
         this.policy = { ...DEFAULT_FILE_DATA_POLICY };
@@ -533,6 +535,9 @@ export class FileManager {
             this.localIngests.clear();
             this._disposePendingDirectorySpawns();
         }
+        clearTimeout(this._fetchWake);
+        this._fetchWindows.clear();
+        for (const queued of this.autoDownloadQueue.values()) queued.admission?.resolve({ ok: false });
         this.autoDownloadQueue.clear();
         this._providerWaits.clear();
         if (this._dropHandlers) {
@@ -1909,6 +1914,9 @@ export class FileManager {
     unregisterAssetReference(referenceId) {
         if (typeof referenceId !== 'string' || !referenceId) return false;
         const removed = this.assetReferences.delete(referenceId);
+        if (this.autoDownloadQueue.get(referenceId)?.admission) {
+            void this.cancelTransfer(referenceId);
+        }
         const tracked = this.files.get(referenceId);
         if (tracked?.assetReference === true && tracked.referenceId === referenceId) {
             this.files.delete(referenceId);
@@ -2726,6 +2734,9 @@ export class FileManager {
         const custodySpace = this._validatedRequiredCustodyBinding(
             fileId, hash, sourceSpace, requestedCustody);
         const requiredCustody = !!custodySpace;
+        const queued = this.autoDownloadQueue.get(fileId);
+        if (queued?.admission && automatic) return queued.admission.promise;
+        queued?.admission?.resolve({ ok: false, reason: 'superseded' });
         this.autoDownloadQueue.delete(fileId);
 
         if (!this._isValidHash(hash)) {
@@ -2749,6 +2760,15 @@ export class FileManager {
             }
             entity?.updateVisualState?.('transferring');
             return { ok: true, requestId: existing.requestId, shared: true };
+        }
+        // Component runtimes resolve assets concurrently on space entry.
+        // Keep their scoped references alive until admission, so teardown can
+        // cancel queued work and a later start still has the right manifest.
+        if (automatic && fileData?.assetReference && !options.admitted && !avatar) {
+            const admission = Promise.withResolvers();
+            this._enqueueDownload(fileId, hash, provider, finiteNonNegative(fileData.size, 0),
+                requiredCustody, entity, admission);
+            return admission.promise;
         }
         // AvatarEntity retries missing bytes at a bounded interval while it is
         // visible; it yields to active file transfers instead of growing a queue
@@ -2881,28 +2901,9 @@ export class FileManager {
             return { ok: false, reason: policyResult.reason };
         }
 
-        // The recorded uploader is the preferred source, but it is only one of
-        // the peers holding this content: a file placed by a visitor who has
-        // since left, or a space restored from a save another identity authored,
-        // still lives in the host's layer. Walk the candidates in preference
-        // order rather than dead-ending on the first one that is offline.
-        // Blocking that uploader still blocks the file — a stand-in must never
-        // become a way around the block.
-        const isBlocked = (key) => this._isBlockedTransferPeer(
-            network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
-        const blocked = !!provider && isBlocked(provider);
         const locallyOwned = !!provider && provider === currentUserKey;
-        // `options.providers` carries the peers a previous attempt has not tried
-        // yet, so walking the list never restarts from a peer that just declined.
-        const candidates = blocked
-            ? []
-            : (avatar ? [provider] : Array.isArray(options?.providers)
-                ? options.providers
-                : this._transferProviderCandidates(provider, sourceSpace)
-            ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
-        const reachable = candidates
-            .map((key) => ({ key, peer: network?.api?.getPeerByPublicKey?.(key) }))
-            .filter(({ key, peer }) => !!peer?.id && peer.publicKey === key);
+        const { blocked, candidates, reachable } = this._resolveTransferProviders(
+            provider, sourceSpace, avatar, options.providers);
         const swarmWidth = this._swarmWidthForSize(
             finiteNonNegative(partial?.size, size),
             Number.isSafeInteger(partial?.total) ? partial.total : null);
@@ -3197,6 +3198,7 @@ export class FileManager {
         const autoQueued = this.autoDownloadQueue.get(fileId);
         if (autoQueued) {
             this.autoDownloadQueue.delete(fileId);
+            autoQueued.admission?.resolve({ ok: false, reason: 'cancelled' });
             autoQueued.state = 'cancelled';
             autoQueued.updatedAt = Date.now();
             this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.updateVisualState?.('remote');
@@ -3377,12 +3379,17 @@ export class FileManager {
             entity?.updateVisualState?.('unavailable');
             return false;
         }
+        return this._enqueueDownload(fileId, hash, data?.owner, size, requiredCustody, entity);
+    }
+
+    _enqueueDownload(fileId, hash, provider, size, requiredCustody, entity, admission = null) {
         const total = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_BYTES));
         this.autoDownloadQueue.set(fileId, {
+            admission,
             fileId,
             fileIds: [fileId],
             hash,
-            provider: data?.owner || null,
+            provider: provider || null,
             automatic: true,
             requiredCustody,
             state: 'queued',
@@ -3464,6 +3471,28 @@ export class FileManager {
             : [transfer?.fileId].filter(Boolean);
     }
 
+    // Mirror the provider's rolling request budget. A burst of small models
+    // can otherwise exhaust all retries before the window opens again.
+    _fetchWindowFull(provider) {
+        const recent = this._fetchWindows.get(provider);
+        if (!recent) return false;
+        const now = Date.now();
+        // Leave a little room for differences in request transit time.
+        const windowMs = FILE_FETCH_RATE_WINDOW_MS + 50;
+        while (recent.length && now - recent[0] >= windowMs) recent.shift();
+        if (recent.length < MAX_FILE_FETCH_REQUESTS_PER_WINDOW) return false;
+        const wake = recent[0] + windowMs;
+        if (!this._fetchWake || wake < this._fetchWakeAt) {
+            clearTimeout(this._fetchWake);
+            this._fetchWakeAt = wake;
+            this._fetchWake = setTimeout(() => {
+                this._fetchWake = null;
+                void this._drainAutoDownloadQueue();
+            }, wake - now);
+        }
+        return true;
+    }
+
     // The layer the user is standing in is the one they are waiting on, so it
     // drains first; a background layer's files take only the slots the
     // foreground is not using. Insertion order still separates equal ranks.
@@ -3471,6 +3500,13 @@ export class FileManager {
         const backgroundAllowed = this._backgroundDownloadSlotFree();
         let background = null;
         for (const [fileId, queued] of this.autoDownloadQueue) {
+            // Keep the recorded owner for authorization, but charge the window
+            // of the peer that will receive the request, including a fallback.
+            if (this._fetchWindows.size) {
+                const { reachable } = this._resolveTransferProviders(
+                    queued.provider, this._transferSpaceBindingForFile(fileId));
+                if (this._fetchWindowFull(reachable[0]?.key ?? queued.provider)) continue;
+            }
             const rank = this._downloadLayerRank(
                 queued.fileIds?.length ? queued.fileIds : [fileId]);
             if (rank === 0) return { fileId, queued };
@@ -3537,10 +3573,25 @@ export class FileManager {
                 // terminal transfer re-runs this drain, so it resumes there.
                 if (!next) break;
                 this.autoDownloadQueue.delete(next.fileId);
-                await this.requestTransfer(next.fileId, next.queued.provider, {
-                    automatic: true,
-                    requiredCustody: next.queued.requiredCustody === true
-                });
+                try {
+                    const result = await this.requestTransfer(next.fileId, next.queued.provider, {
+                        automatic: true, admitted: true,
+                        requiredCustody: next.queued.requiredCustody === true
+                    });
+                    next.queued.admission?.resolve(result);
+                    // Each component has its own disposable reference, but all
+                    // are refreshed by the same hash completion event.
+                    if (next.queued.admission && result.ok) {
+                        for (const [id, other] of this.autoDownloadQueue) {
+                            if (!other.admission || other.hash !== next.queued.hash) continue;
+                            this.autoDownloadQueue.delete(id);
+                            other.admission.resolve({ ...result, shared: true });
+                        }
+                    }
+                } catch (error) {
+                    if (!next.queued.admission) throw error;
+                    next.queued.admission.reject(error);
+                }
             }
         } finally {
             this._autoDownloadDraining = false;
@@ -4161,6 +4212,32 @@ export class FileManager {
         return { type: 'personal', ownerPublicKey, layerId };
     }
 
+    _resolveTransferProviders(provider, sourceSpace, avatar = null, providers = null) {
+        const network = this.grid.modules.get('core.network');
+        // The recorded uploader is the preferred source, but it is only one of
+        // the peers holding this content: a file placed by a visitor who has
+        // since left, or a space restored from a save another identity authored,
+        // still lives in the host's layer. Walk the candidates in preference
+        // order rather than dead-ending on the first one that is offline.
+        // Blocking that uploader still blocks the file — a stand-in must never
+        // become a way around the block.
+        const isBlocked = (key) => this._isBlockedTransferPeer(
+            network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
+        const blocked = !!provider && isBlocked(provider);
+        // `providers` carries the peers a previous attempt has not tried
+        // yet, so walking the list never restarts from a peer that just declined.
+        const candidates = blocked
+            ? []
+            : (avatar ? [provider] : Array.isArray(providers)
+                ? providers
+                : this._transferProviderCandidates(provider, sourceSpace)
+            ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
+        const reachable = candidates
+            .map((key) => ({ key, peer: network?.api?.getPeerByPublicKey?.(key) }))
+            .filter(({ key, peer }) => !!peer?.id && peer.publicKey === key);
+        return { blocked, candidates, reachable };
+    }
+
     // Peers worth asking for a hash, most likely to hold it first: the manifest
     // owner uploaded it; the host of the space we are standing in serves that
     // space's content; anyone else in this space may have downloaded it already
@@ -4266,6 +4343,17 @@ export class FileManager {
             transfer.providerPeerId = peer.id;
         }
 
+        if (this._fetchWindows.size > 256) {
+            for (const [key, times] of this._fetchWindows) {
+                if (!times.length || Date.now() - times.at(-1) >= FILE_FETCH_RATE_WINDOW_MS) {
+                    this._fetchWindows.delete(key);
+                }
+            }
+        }
+        const recent = this._fetchWindows.get(provider) || [];
+        recent.push(Date.now());
+        if (recent.length > MAX_FILE_FETCH_REQUESTS_PER_WINDOW) recent.shift();
+        this._fetchWindows.set(provider, recent);
         let sent = false;
         try {
             sent = await this.grid.modules.get('core.network')?.api?.sendSignedToPeer?.(
@@ -5624,6 +5712,7 @@ export class FileManager {
         if (this.policy.autoDownload === 'never') {
             for (const [fileId, queued] of this.autoDownloadQueue) {
                 this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.updateVisualState?.('remote');
+                queued.admission?.resolve({ ok: false, reason: 'cancelled' });
                 queued.state = 'cancelled';
             }
             this.autoDownloadQueue.clear();
@@ -6546,7 +6635,10 @@ export class FileManager {
         this.transfersByHash.delete(hash);
 
         for (const [fileId, queued] of this.autoDownloadQueue) {
-            if (queued?.hash === hash) this.autoDownloadQueue.delete(fileId);
+            if (queued?.hash === hash) {
+                queued.admission?.resolve({ ok: false, reason: 'cancelled' });
+                this.autoDownloadQueue.delete(fileId);
+            }
         }
 
         this.persistedPartialsByHash.delete(hash);

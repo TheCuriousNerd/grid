@@ -102,7 +102,7 @@ test('identity proof excludes private fields and local-only profile metadata', a
     assert.doesNotMatch(JSON.stringify(sent), /Secret/);
 });
 
-test('presence restricts friends, pose, gaze, voice and layer details per verified recipient', async t => {
+test('presence restricts friends, pose, gaze, voice and layer details per verified recipient', async () => {
     const { net, policy, grid, packets, modules } = fixture();
     const pm = new PresenceManager(grid);
     pm.localPresence = { publicKey: 'self' };
@@ -112,11 +112,14 @@ test('presence restricts friends, pose, gaze, voice and layer details per verifi
     const payload = { name:'Alice', publicKey:'self', bio:'Private', avatarModel:{ hash:'model' },
         position:{ x:10 }, rotation:{ y:1 }, gaze:{ pitch:1 }, speaking:true, audioLevel:0.8,
         activity:{context:'plaza'}, editing:'secret' };
+    // The room hint is computed asynchronously. A busy runner can take
+    // longer than one timer tick to finish it.
+    const hintReady = Promise.withResolvers();
+    pm._markAppearanceChanged = () => hintReady.resolve(pm._hint);
     const send = () => pm._sendPresence(modules['core.network'], payload, true);
     send();
     assert.equal(packets.length, 0);
-    // The asynchronous room digest gates shared pose and gaze.
-    await t.waitFor(() => assert.ok(pm._roomHint()), { timeout: 5000 });
+    assert.ok(await hintReady.promise);
     net.discoverable = true;
     pm._matches.set('friend','room');
     pm.remotePresences.set('friend',{roomHint:'room'});
