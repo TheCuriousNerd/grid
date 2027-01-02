@@ -213,6 +213,8 @@ test('only drawings whose ink or fill really meets are lifted', async () => {
         'an edge shared within rounding');
     assert.equal(await lifted([block(0, 5, 5, 0), 1, region], [[[0, 2], [3, 3], [3, 1]], 2, region]), true,
         'a bucket fill inside another that starts on its edge');
+    assert.equal(await lifted([block(0, 5, 5, 0), 1, region], [block(2, 0, 7, 5), 2, region]), true,
+        'bucket fills overlapping along aligned edges');
 });
 
 test('stacking follows a drawing that is moved or filled after it was measured', async () => {

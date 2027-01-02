@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
+import Clipper from 'clipper-lib';
 
 /** Saved creation rank of a drawing. Older drawings have none and read as 0. */
 export function strokeOrder(value) {
@@ -93,7 +94,7 @@ export class FlatlandDrawingOrder {
         return a.shape.segments.some(segment => this._overlaps(segment.box, b.box)
                 && near.some(other => this._overlaps(segment.box, other.box)
                     && segmentDistance(segment, other) < reach))
-            || this._covers(a, b) || this._covers(b, a);
+            || this._covers(a, b) || this._covers(b, a) || fillsOverlap(a.shape, b.shape);
     }
 
     /** Whether a's visible fill reaches ink that never crosses its edge. */
@@ -132,6 +133,30 @@ function drawnShape(entity) {
         max: { x: Math.max(from.x, to.x) + radius, z: Math.max(from.z, to.z) + radius }
     } }));
     return { radius, segments, points: paths.flat(), rings: isFilled(entity) ? paths : [] };
+}
+
+/**
+ * Whether two fills share painted area. Edges alone cannot tell: fills snapped
+ * to the same lines overlap without one edge crossing or one corner inside.
+ */
+function fillsOverlap(a, b) {
+    if (!a.rings.length || !b.rings.length) return false;
+    const scale = 10000;
+    const { ctIntersection } = Clipper.ClipType, { ptSubject, ptClip } = Clipper.PolyType;
+    const { pftEvenOdd } = Clipper.PolyFillType;
+    const clipper = new Clipper.Clipper();
+    for (const [{ rings }, type] of [[a, ptSubject], [b, ptClip]]) {
+        clipper.AddPaths(rings.map(ring => ring.map(({ x, z }) =>
+            ({ X: Math.round(x * scale), Y: Math.round(z * scale) }))), type, true);
+    }
+    const shared = [];
+    clipper.Execute(ctIntersection, shared, pftEvenOdd, pftEvenOdd);
+    // Holes come back with the opposite sign and subtract themselves.
+    const area = Math.abs(shared.reduce((sum, path) => sum + Clipper.Clipper.Area(path), 0)) / scale ** 2;
+    // Rounding along a shared edge leaves a sliver; allow for its whole length.
+    const edge = ({ segments }) => segments.reduce((sum, { from, to }) =>
+        sum + Math.hypot(to.x - from.x, to.z - from.z), 0);
+    return area > TOUCH_SLACK * Math.min(edge(a), edge(b));
 }
 
 /** Even-odd test, so the holes of a composite fill stay empty. */
