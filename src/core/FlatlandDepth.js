@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
+import { FlatlandDrawingOrder, strokeOrder } from './FlatlandDrawingOrder.js';
 
 // A decoder or UI event may finish between render and restore. Let owners
 // update the persistent material without copying depth overrides back to it.
@@ -15,9 +16,10 @@ export function flatlandOrder(value) {
     return value === 1 || value === -1 ? value : 0;
 }
 
-// North is -Z. Later IDs cover earlier IDs at exactly equal world Z.
+// North is -Z. At exactly equal world Z the newer drawing wins, then the later ID.
 export function compareFlatlandAnchors(a, b) {
-    return flatlandOrder(a.order) - flatlandOrder(b.order) || a.z - b.z || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    return flatlandOrder(a.order) - flatlandOrder(b.order) || a.z - b.z
+        || (a.drawn || 0) - (b.drawn || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 /**
@@ -31,6 +33,7 @@ export class FlatlandDepthManager {
         this.records = [];
         this.materials = new Map();
         this.ranks = new Map();
+        this.drawings = new FlatlandDrawingOrder();
         this._anchor = new THREE.Vector3();
         this._bounds = new THREE.Box3();
         this._center = new THREE.Vector3();
@@ -40,11 +43,15 @@ export class FlatlandDepthManager {
     apply(entities, camera, ground = new Set()) {
         this.restore();
         const roots = new Set(entities.map(entity => entity?.mesh).filter(Boolean));
-        const ordered = entities.filter(entity => entity?.mesh).map(entity => {
+        const records = entities.filter(entity => entity?.mesh).map(entity => {
             entity.mesh.updateWorldMatrix(true, false);
             this._anchor.setFromMatrixPosition(entity.mesh.matrixWorld);
-            return { entity, id: String(entity.id || entity.mesh.uuid), z: ground.has(entity) ? -Infinity : this._anchor.z, order: entity.data?.flatlandOrder };
-        }).sort(compareFlatlandAnchors);
+            return { entity, id: String(entity.id || entity.mesh.uuid), z: ground.has(entity) ? -Infinity : this._anchor.z,
+                order: flatlandOrder(entity.data?.flatlandOrder),
+                drawn: entity.type === 'core:stroke' ? strokeOrder(entity.data?.strokeOrder) : 0 };
+        });
+        this.drawings.apply(records);
+        const ordered = records.sort(compareFlatlandAnchors);
         const liveMaterials = new Set();
         this.ranks.clear();
         const sharedCount = ground.size ? ordered.filter(({entity}) => ground.has(entity)).length : 0;

@@ -2,6 +2,24 @@
 import * as THREE from 'three';
 import { fitCanvasTextSign } from '../components/builtins/TextSignComponent.js';
 
+export const canvasTextName = text => text.slice(0, 48);
+
+// Sizes measured before a web font loads differ a little from later ones.
+const SIZE_TOLERANCE = 0.15;
+
+/**
+ * New properties for a sign whose words changed. Canvas text keeps its letter
+ * size and grows or shrinks around them; a sign sized by hand keeps its size.
+ */
+export function rewrittenTextProperties(properties, text) {
+    const context = document.createElement('canvas').getContext('2d');
+    const old = fitCanvasTextSign(context, String(properties.text ?? ''), 1);
+    const em = properties.height / old.height;
+    const fitted = properties.autoSize !== true && em > 0
+        && Math.abs(em * old.width / properties.width - 1) <= SIZE_TOLERANCE;
+    return fitted ? { text, ...fitCanvasTextSign(context, text, em) } : { text };
+}
+
 // Match the centered Text Sign raster and keep the apparent type size
 // independent of the zoom at which the user placed it.
 export function canvasTextData(session, text) {
@@ -13,18 +31,19 @@ export function canvasTextData(session, text) {
     const em = projected.unproject(camera).distanceTo(position);
     const context = document.createElement('canvas').getContext('2d');
     return {
-        name:text.slice(0,48), position:{...position}, rotation:{x,y,z},
+        name:canvasTextName(text), position:{...position}, rotation:{x,y,z},
         components:[{id:crypto.randomUUID(), type:'text-sign', version:1, enabled:true,
             properties:{text, color:preferences.color, offsetY:0, backgroundOpacity:0,
                 ...fitCanvasTextSign(context, text, em)}}]
     };
 }
 
-export function openCanvasText(session, done) {
+export function openCanvasText(session, done, initial = '') {
     const editor = document.createElement('textarea');
     editor.setAttribute('aria-label', 'Canvas text');
     editor.placeholder = 'Type here';
-    editor.maxLength = 240;
+    editor.maxLength = Math.max(240, initial.length);
+    editor.value = initial;
     editor.wrap = 'off';
     editor.style.cssText = `
         position:fixed;z-index:10000;left:${session.x}px;top:${session.y}px;transform:translate(-50%,-50%);
@@ -57,5 +76,6 @@ export function openCanvasText(session, done) {
     editor.addEventListener('input', keepOnScreen);
     keepOnScreen();
     editor.focus();
+    if (initial) editor.select();
     return finish;
 }

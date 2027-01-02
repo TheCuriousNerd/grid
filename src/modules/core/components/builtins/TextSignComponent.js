@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
+import { TEXT_DEPTH } from '../../../../core/surfaceDepth.js';
 import { splitSerializedColor } from '../../../../core/color.js';
 
 const CANVAS_WIDTH = 1024;
@@ -175,7 +176,8 @@ export class TextSignComponentRuntime {
             map: this.texture,
             transparent: true,
             side: THREE.DoubleSide,
-            toneMapped: false
+            toneMapped: false,
+            ...TEXT_DEPTH
         });
         this.mesh = new THREE.Mesh(this.geometry, this.material);
         this.mesh.name = `grid-text-sign:${component.id}`;

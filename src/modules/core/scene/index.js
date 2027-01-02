@@ -144,6 +144,27 @@ export function updateFlatlandCameraProjection(camera, viewHeight, aspect = 1) {
     return true;
 }
 
+/** Wheel travel in pixels, bounded so one event cannot jump the view. */
+function wheelPixels(event) {
+    const rawDelta = Number(event?.deltaY);
+    if (!Number.isFinite(rawDelta)) return 0;
+    const modeScale = event.deltaMode === 1
+        ? 16
+        : event.deltaMode === 2
+            ? Math.max(1, globalThis.window?.innerHeight || 800)
+            : 1;
+    return THREE.MathUtils.clamp(rawDelta * modeScale, -240, 240);
+}
+
+function wheelZoomFlatland(scene, delta, clientX, clientY) {
+    scene._zoomFlatlandAt(normalizeFlatlandViewHeight(
+        scene.flatlandViewHeight * Math.exp(delta * FLATLAND_WHEEL_ZOOM_RATE),
+        scene.flatlandViewHeight
+    ), clientX, clientY);
+    scene._scheduleFlatlandViewHeightPersist();
+    return true;
+}
+
 export function flatlandPlacementScaleMultiplier(viewHeight) {
     return THREE.MathUtils.clamp(
         normalizeFlatlandViewHeight(viewHeight) * FLATLAND_PLACEMENT_SCREEN_FRACTION,
@@ -4530,27 +4551,22 @@ export default {
             : setTimeout(persist, 160);
     },
 
+    // An object held over the canvas owns the wheel event, but there is no
+    // distance to change in an overhead view: zoom under the cursor instead.
+    zoomCanvasDuringCarry(event) {
+        const delta = wheelPixels(event);
+        return delta !== 0 && wheelZoomFlatland(this, delta, event.clientX, event.clientY);
+    },
+
     onCanvasWheel(event) {
         if (event?.defaultPrevented) return false;
         if (this.grid.modules.get('core.ui')?.worldInteractions?.dragState) return false;
 
-        const rawDelta = Number(event?.deltaY);
-        if (!Number.isFinite(rawDelta) || rawDelta === 0) return false;
-        const modeScale = event.deltaMode === 1
-            ? 16
-            : event.deltaMode === 2
-                ? Math.max(1, globalThis.window?.innerHeight || 800)
-                : 1;
-        const delta = THREE.MathUtils.clamp(rawDelta * modeScale, -240, 240);
+        const delta = wheelPixels(event);
+        if (delta === 0) return false;
         if (this.viewMode === 'flatland') {
-            const viewHeight = normalizeFlatlandViewHeight(
-                this.flatlandViewHeight * Math.exp(delta * FLATLAND_WHEEL_ZOOM_RATE),
-                this.flatlandViewHeight
-            );
             event.preventDefault?.();
-            this._zoomFlatlandAt(viewHeight, event.clientX, event.clientY);
-            this._scheduleFlatlandViewHeightPersist();
-            return true;
+            return wheelZoomFlatland(this, delta, event.clientX, event.clientY);
         }
         const next = { ...this.thirdPersonPositionOffset };
         if (event.ctrlKey) {
