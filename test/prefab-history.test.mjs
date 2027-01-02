@@ -1241,3 +1241,28 @@ test('linked Prefab comparisons require readable snapshots at both revisions', a
         }
     }
 });
+
+test('Prefab creation preserves revision one when an edit overlaps its first save', async () => {
+    const { harness, manager, history } = await createManager();
+    const storage = harness.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    let edit;
+    storage.saveFile = async (name, value) => {
+        if (name.startsWith('object_templates_') && !edit) {
+            edit = promoteToGraph(manager, value.prefabs[0].id, 'Later');
+        }
+        return save(name, value);
+    };
+    const live = installWorld(harness);
+    const selection = [sourceEntity(), sourceEntity({ id: 'object-2', data: { id: 'object-2', name: 'Shade' } })];
+    for (const entity of selection) live.set(entity.id, entity);
+    const { id } = await manager.createFromEntity(selection);
+    await edit;
+    const [later, created] = await history.listCommits(id);
+    assert.ok(created, 'expected a separate creation commit');
+    assert.equal(created.message, 'Created');
+    assert.equal(created.worldRevision, 1);
+    assert.equal((await history.definitionAt(created.hash)).nodes[0].data.name, 'Lamp');
+    assert.equal(later.worldRevision, 2);
+    assert.equal((await history.definitionAt(later.hash)).nodes[0].data.name, 'Later');
+});

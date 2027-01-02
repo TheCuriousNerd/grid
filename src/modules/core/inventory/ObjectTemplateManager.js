@@ -998,6 +998,8 @@ export class ObjectTemplateManager {
         const thumbnail = await this._captureThumbnail(included);
         assertCurrent();
         if (thumbnail) template.thumbnail = thumbnail;
+        // Listeners can revise the live definition as soon as it is inserted.
+        const initialDefinition = cloneJSON(template);
         const removeCapture = () => {
             const index = this.templates.indexOf(template);
             if (index < 0) return;
@@ -1020,9 +1022,9 @@ export class ObjectTemplateManager {
             removeCapture();
             throw error;
         }
-        // Capture only after the guarded library save succeeds. A cancelled
+        // Record only after the guarded library save succeeds. A cancelled
         // capture must leave neither a definition nor a history commit behind.
-        if (current()) await this.history?.record?.(cloneJSON(template), 'Created');
+        if (current()) await this.history?.record?.(initialDefinition, 'Created');
         return cloneJSON(template);
     }
 
