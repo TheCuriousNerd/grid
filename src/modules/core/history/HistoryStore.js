@@ -1704,9 +1704,10 @@ export class HistoryStore {
             throw new Error('Cannot combine SHA-1 and SHA-256 Git histories');
         }
         if (savedFormat) options.objectFormat = savedFormat;
+        const prepared = currentOnly ? null : await this._readBackups();
         const { log, ...result } = await exportHistoryToGit({
             // A copy that stands alone has nothing to continue.
-            backups: currentOnly ? null : await this._readBackups(),
+            backups: prepared,
             mergeBase: (ours, theirs) => this.findMergeBase(ours, theirs),
             gitOrigins: currentOnly ? [] : this.refs.layers[layerId].gitOrigins,
             branches: currentOnly ? { [refs.branch || DEFAULT_BRANCH]: refs.head } : refs.branches,
@@ -1738,7 +1739,7 @@ export class HistoryStore {
                 if (!layer.gitFormat && !layer.gitOrigins?.length) {
                     await this._mutateRefs(layerId, entry => ({ ...entry, gitFormat: format }));
                 }
-                await this._rememberBackup(log);
+                await this._rememberBackup(log, { prepared });
             })),
             summary: {
                 ...result.summary,
@@ -1762,9 +1763,20 @@ export class HistoryStore {
         if (!log.assets.size) return;
         this._assertOpen();
         const backups = await this._readBackups();
+        if (options?.prepared) {
+            // Other windows may have saved a backup during the preview.
+            // Never replace their decisions with stale Git object identities.
+            const earlier = options.prepared.document().assets;
+            const latest = backups.document().assets;
+            for (const asset of log.assets.keys()) {
+                if (JSON.stringify(earlier[asset]) !== JSON.stringify(latest[asset])) {
+                    throw new Error('A backup changed the attachment history. Prepare the backup again');
+                }
+            }
+        }
         await backups.merge(log, options);
         const result = await this._storage().saveFile(this._backupsFilename(), backups.document());
-        if (result?.error) throw new Error(result.error);
+        if (!result || result.error || result.success === false) throw new Error(result?.error || 'Could not save backup decisions');
     }
 
     /**

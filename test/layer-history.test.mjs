@@ -110,10 +110,10 @@ function createHarness({
             get: (id) => entities.get(id) || null,
             getAll: () => [...entities.values()],
             getTypes: () => [...knownTypes],
-            async spawn(type, data = {}, { replaceExisting = false } = {}) {
+            async spawn(type, data = {}, { replaceExisting = false, canCommit } = {}) {
                 if (!knownTypes.has(type)) return null;
                 data = await grid.hooks.filter('entity:spawn', data);
-                if (data === null) return null;
+                if (data === null || canCommit?.() === false) return null;
                 const id = data.id || `generated-${entities.size + 1}`;
                 if (entities.has(id)) {
                     if (!replaceExisting) return null;
@@ -3673,4 +3673,27 @@ test('missing entity bytes cannot turn a deletion, addition or edit into an empt
     assert.equal(await store.diffCommit(first.hash, second.hash), null);
     assert.equal(await harness.manager.diffLayerAgainstCommit(LAYER, second.hash), null);
     assert.equal((await store.diffCommit(first.hash)).objects[0].status, 'added');
+});
+
+test('a component restore cancels if the outgoing object changes during construction', async () => {
+    const harness = createHarness();
+    const { manager, grid } = harness;
+    await manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', {
+        components: [{ id: 'c1', type: 'core:light', properties: { intensity: 1 } }]
+    }));
+    const first = await manager.commitLayer(LAYER, { message: 'first' });
+    cube.data.components[0].properties.intensity = 9;
+    const sent = harness.signedBroadcasts.length;
+    grid.hooks.filter = async (name, data) => {
+        cube.position.y = 7;
+        cube.data.name = 'New title';
+        return data;
+    };
+    assert.equal(await manager.restoreLayerObjectComponent(LAYER, first.hash, cube.id, 'c1'), false);
+    assert.equal(harness.entities.get(cube.id), cube);
+    assert.equal(cube.data.name, 'New title');
+    assert.equal(cube.position.y, 7);
+    assert.equal(manager.getLayerHistory(LAYER).head, first.hash);
+    assert.equal(harness.signedBroadcasts.length, sent);
 });

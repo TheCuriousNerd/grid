@@ -2380,3 +2380,17 @@ test('Windows file origins require an explicit drive and ordinary directory name
         'file:///C:/dir%20', 'file:///C:/repo?x', 'file:///C:/repo#x', 'file:///C:/%zz'
     ]) assert.equal(windowsFileOrigin(url), null, url);
 });
+
+test('outstanding exports cannot change a saved attachment decision in either order', async () => {
+    for (const missingFirst of [true, false]) {
+        const local = await withMissingFile();
+        const missing = await backUp(local, { keep: false });
+        local.blobs.set(local.hash, LOST);
+        const available = await backUp(local, { keep: false });
+        assert.notEqual(missing.tip, available.tip);
+        const [first, stale] = missingFirst ? [missing, available] : [available, missing];
+        await first.remember();
+        await assert.rejects(stale.remember(), /prepare the backup again/i);
+        assert.equal((await backUp(await createStore(local))).tip, first.tip);
+    }
+});

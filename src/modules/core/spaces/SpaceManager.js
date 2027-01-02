@@ -5790,6 +5790,14 @@ export class SpaceManager {
                     // has it; the owner's signed echo is still authoritative.
                     applied = this.layerEntities.get(layerId)?.has(delta.entity.id) === true;
                 } else {
+                    // Construction can yield to hooks and providers. The entity
+                    // manager checks canCommit again immediately before swapping.
+                    const outgoing = replaceExisting && JSON.stringify(this._serializedLayerEntity(layerId, delta.entity.id));
+                    const canCommit = replaceExisting ? () => this.canRevertLayerToCommit(layerId)
+                        && this.grid.modules.get('core.entities') === entitiesModule
+                        && entitiesModule.api.get(delta.entity.id) === existing
+                        && JSON.stringify(this._serializedLayerEntity(layerId, delta.entity.id)) === outgoing
+                        : undefined;
                     const entity = await entitiesModule.api.spawn(delta.entity.type, {
                         ...(delta.entity.data || {}),
                         id: delta.entity.id
@@ -5797,6 +5805,7 @@ export class SpaceManager {
                         allowUnavailableType: true,
                         preserveSerializedData: true,
                         requiredId: delta.entity.id,
+                        canCommit,
                         replaceExisting
                     });
                     if (entity?.id === delta.entity.id) {
