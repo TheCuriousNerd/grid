@@ -202,6 +202,17 @@ test('only drawings whose ink or fill really meets are lifted', async () => {
     const inner = [[4, 9.98], [9.98, 9.98], [9.98, 0.02], [0.02, 0.02], [0.02, 9.98]];
     assert.equal(await lifted([box(0, 10, 10, 0), 1], [inner.map(([x, z]) => [x, z]), 2, { strokeRegion: true }]), false,
         'a bucket fill that only shares an edge with its outline');
+
+    const region = { strokeRegion: true, strokeBreaks: [] };
+    const block = (left, top, right, bottom) => box(left, top, right, bottom).slice(0, 4);
+    assert.equal(await lifted([block(-5, 1, 5, -1), 1, region], [block(-1, -5, 1, 5), 2, region]), true,
+        'two bucket fills crossing with no corner inside each other');
+    assert.equal(await lifted([block(0, 5, 5, 0), 1, region], [block(5, 0, 10, 5), 2, region]), false,
+        'two bucket fills side by side');
+    assert.equal(await lifted([block(0, 5, 5, 0), 1, region], [block(4.9999, 0, 10, 5), 2, region]), false,
+        'an edge shared within rounding');
+    assert.equal(await lifted([block(0, 5, 5, 0), 1, region], [[[0, 2], [3, 3], [3, 1]], 2, region]), true,
+        'a bucket fill inside another that starts on its edge');
 });
 
 test('stacking follows a drawing that is moved or filled after it was measured', async () => {

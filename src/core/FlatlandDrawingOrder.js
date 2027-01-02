@@ -84,8 +84,16 @@ export class FlatlandDrawingOrder {
         return a.shape.segments.some(segment => this._overlaps(segment.box, b.box)
                 && near.some(other => this._overlaps(segment.box, other.box)
                     && segmentDistance(segment, other) < reach))
-            || b.shape.starts.some(point => contains(a.shape.rings, point))
-            || a.shape.starts.some(point => contains(b.shape.rings, point));
+            || this._covers(a, b) || this._covers(b, a);
+    }
+
+    /** Whether a's visible fill reaches ink that never crosses its edge. */
+    _covers(a, b) {
+        if (!a.shape.rings.length) return false;
+        const { min, max } = a.box;
+        return b.shape.points.some(point => point.x >= min.x && point.x <= max.x
+            && point.z >= min.z && point.z <= max.z && contains(a.shape.rings, point)
+            && a.shape.segments.every(segment => pointDistance(point, segment) > TOUCH_SLACK));
     }
 }
 
@@ -114,7 +122,7 @@ function drawnShape(entity) {
         min: { x: Math.min(from.x, to.x) - radius, z: Math.min(from.z, to.z) - radius },
         max: { x: Math.max(from.x, to.x) + radius, z: Math.max(from.z, to.z) + radius }
     } }));
-    return { radius, segments, starts: paths.map(path => path[0]), rings: isFilled(entity) ? paths : [] };
+    return { radius, segments, points: paths.flat(), rings: isFilled(entity) ? paths : [] };
 }
 
 /** Even-odd test, so the holes of a composite fill stay empty. */
@@ -129,7 +137,15 @@ function contains(rings, { x, z }) {
     return inside;
 }
 
-const side = (a, b, p) => (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x);
+/** True when a's ends lie clearly on opposite sides of b's line. */
+function straddles(a, b) {
+    const dx = b.to.x - b.from.x, dz = b.to.z - b.from.z;
+    const length = Math.hypot(dx, dz);
+    if (!length) return false;
+    const offset = point => (dx * (point.z - b.from.z) - dz * (point.x - b.from.x)) / length;
+    const from = offset(a.from), to = offset(a.to);
+    return Math.min(from, to) < -TOUCH_SLACK && Math.max(from, to) > TOUCH_SLACK;
+}
 
 function pointDistance(p, { from, to }) {
     const dx = to.x - from.x, dz = to.z - from.z;
@@ -138,9 +154,10 @@ function pointDistance(p, { from, to }) {
     return Math.hypot(p.x - from.x - t * dx, p.z - from.z - t * dz);
 }
 
+// A real crossing counts even for two bucket fills, whose edges have no width
+// and so leave no reach to compare a distance with.
 function segmentDistance(a, b) {
-    if (side(a.from, a.to, b.from) * side(a.from, a.to, b.to) < 0
-        && side(b.from, b.to, a.from) * side(b.from, b.to, a.to) < 0) return 0;
+    if (straddles(a, b) && straddles(b, a)) return -Infinity;
     return Math.min(pointDistance(a.from, b), pointDistance(a.to, b),
         pointDistance(b.from, a), pointDistance(b.to, a));
 }
