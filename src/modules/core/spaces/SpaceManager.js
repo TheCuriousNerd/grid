@@ -3254,7 +3254,7 @@ export class SpaceManager {
 
         const scope = { context: 'layer', ownerPublicKey, layerId };
         const applied = this.layerEntities.has(layerId)
-            ? await this._applyDeltaLive({ action, ...payload }, layerId, { replaceExisting })
+            ? await this._applyDeltaLive({ action, ...payload }, layerId, { replaceExisting, historyRestore: true })
             : this._applyDeltaCold({ action, ...payload }, layerId);
         if (!applied) return false;
 
@@ -5765,7 +5765,7 @@ export class SpaceManager {
     }
 
     // Apply a spawn/remove/move delta to a layer that is loaded in memory.
-    async _applyDeltaLive(delta, layerId, { replaceExisting = false } = {}) {
+    async _applyDeltaLive(delta, layerId, { replaceExisting = false, historyRestore = false } = {}) {
         if (delta.action === 'preview') return this.transformPreview.receive(delta.preview,layerId);
         if (delta.action === 'space-components') {
             if (layerId === PLAZA_LAYER) return false;
@@ -5793,10 +5793,11 @@ export class SpaceManager {
                     // Construction can yield to hooks and providers. The entity
                     // manager checks canCommit again immediately before swapping.
                     const outgoing = replaceExisting && JSON.stringify(this._serializedLayerEntity(layerId, delta.entity.id));
-                    const canCommit = replaceExisting ? () => this.canRevertLayerToCommit(layerId)
+                    const canCommit = historyRestore ? () => this._acceptingWorldSaveOperations
+                        && this.canRevertLayerToCommit(layerId)
                         && this.grid.modules.get('core.entities') === entitiesModule
                         && entitiesModule.api.get(delta.entity.id) === existing
-                        && JSON.stringify(this._serializedLayerEntity(layerId, delta.entity.id)) === outgoing
+                        && (!replaceExisting || JSON.stringify(this._serializedLayerEntity(layerId, delta.entity.id)) === outgoing)
                         : undefined;
                     const entity = await entitiesModule.api.spawn(delta.entity.type, {
                         ...(delta.entity.data || {}),

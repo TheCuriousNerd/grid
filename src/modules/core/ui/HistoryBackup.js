@@ -213,10 +213,14 @@ export async function saveHistoryBackup(grid, exportBackup, signal, { onPreparin
         signal
     });
     if (accepted !== true || signal?.aborted) return null;
-    await result.remember?.();
-    if (signal?.aborted) return null;
-    downloadFile(new Blob([bytes], { type: summary.bundle === 'raw' ? 'application/octet-stream' : 'application/zip' }), filename);
-    return filename;
+    const startDownload = () => {
+        if (signal?.aborted) return false;
+        const type = summary.bundle === 'raw' ? 'application/octet-stream' : 'application/zip';
+        downloadFile(new Blob([bytes], { type }), filename);
+        return true;
+    };
+    const started = result.remember ? await result.remember(startDownload) : startDownload();
+    return started ? filename : null;
 }
 
 function downloadFile(blob, filename) {

@@ -2394,3 +2394,23 @@ test('outstanding exports cannot change a saved attachment decision in either or
         assert.equal((await backUp(await createStore(local))).tip, first.tip);
     }
 });
+
+test('closing during the backup log write leaves attachment choices open', async () => {
+    const local = await withMissingFile();
+    const prepared = await backUp(local, { keep: false });
+    const controller = new AbortController();
+    const storage = local.store._storage();
+    const save = storage.saveFile.bind(storage);
+    storage.saveFile = async (name, content) => {
+        const result = await save(name, content);
+        if (name.endsWith('_backups.json')) controller.abort();
+        return result;
+    };
+    const grid = { modules: { get: () => ({ api: {
+        confirm: async options => options.pickOne ? ['all'] : true
+    } }) } };
+    assert.equal(await saveHistoryBackup(grid, async () => prepared, controller.signal), null);
+    assert.ok(controller.signal.aborted);
+    local.blobs.set(local.hash, LOST);
+    assert.notEqual((await backUp(await createStore(local))).tip, prepared.tip);
+});

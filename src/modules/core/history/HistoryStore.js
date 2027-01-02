@@ -1732,7 +1732,7 @@ export class HistoryStore {
         }, { ...options, label, kind: this.kind, currentOnly, lfs });
         return {
             ...result,
-            remember: () => (currentOnly ? Promise.resolve() : this._queueRefMutation(async () => {
+            remember: (startDownload) => (currentOnly ? Promise.resolve(startDownload?.()) : this._queueRefMutation(async () => {
                 const layer = this.refs.layers[layerId];
                 if (!layer || layer.id !== refs.id) throw new Error('This history changed. Prepare the backup again');
                 const format = result.summary.objectFormat;
@@ -1740,7 +1740,7 @@ export class HistoryStore {
                 if (!layer.gitFormat && !layer.gitOrigins?.length) {
                     await this._mutateRefs(layerId, entry => ({ ...entry, gitFormat: format }));
                 }
-                await this._rememberBackup(log, { prepared });
+                return this._rememberBackup(log, { prepared, startDownload });
             })),
             summary: {
                 ...result.summary,
@@ -1761,7 +1761,7 @@ export class HistoryStore {
     }
 
     async _rememberBackup(log, options) {
-        if (!log.assets.size) return;
+        if (!log.assets.size) return options?.startDownload?.();
         this._assertOpen();
         const backups = await this._readBackups();
         if (options?.prepared) {
@@ -1775,9 +1775,27 @@ export class HistoryStore {
                 }
             }
         }
+        const previous = options?.startDownload && backups.document();
         await backups.merge(log, options);
-        const result = await this._storage().saveFile(this._backupsFilename(), backups.document());
-        if (!result || result.error || result.success === false) throw new Error(result?.error || 'Could not save backup decisions');
+        const storage = this._storage();
+        const filename = this._backupsFilename();
+        const persist = async document => {
+            const result = await storage.saveFile(filename, document);
+            if (!result || result.error || result.success === false) {
+                throw new Error(result?.error || 'Could not save backup decisions');
+            }
+        };
+        await persist(backups.document());
+        if (!options?.startDownload) return;
+        // Hold the write queue until the browser starts the download or the
+        // old decisions are restored. A later export must not race rollback.
+        let started = false;
+        try {
+            started = options.startDownload();
+            return started;
+        } finally {
+            if (!started) await persist(previous);
+        }
     }
 
     /**

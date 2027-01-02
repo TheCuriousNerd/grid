@@ -3697,3 +3697,23 @@ test('a component restore cancels if the outgoing object changes during construc
     assert.equal(manager.getLayerHistory(LAYER).head, first.hash);
     assert.equal(harness.signedBroadcasts.length, sent);
 });
+
+test('restoring a deleted object rechecks authority after construction', async () => {
+    const harness = createHarness();
+    const { manager, grid } = harness;
+    await manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await manager.commitLayer(LAYER, { message: 'added' });
+    harness.entities.delete(cube.id);
+    manager.layerEntities.get(LAYER).delete(cube.id);
+    const sent = harness.signedBroadcasts.length;
+    grid.hooks.filter = async (name, data) => {
+        manager.canRestoreWorldSave = () => false;
+        return data;
+    };
+    const result = await manager.applyLayerCommitObjects(LAYER, first.hash, [cube.id]);
+    assert.deepEqual(result.failed, [cube.id]);
+    assert.equal(harness.entities.has(cube.id), false);
+    assert.equal(manager.layerEntities.get(LAYER).has(cube.id), false);
+    assert.equal(harness.signedBroadcasts.length, sent);
+});
