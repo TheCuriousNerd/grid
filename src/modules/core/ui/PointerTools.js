@@ -1,6 +1,9 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { updateInkButton } from './InkPicker.js';
 import { canvasTextData, openCanvasText } from './CanvasText.js';
+import { nextStrokeOrder } from '../../../core/FlatlandDrawingOrder.js';
+import { INK_DEPTH } from '../../../core/surfaceDepth.js';
+import { splitSerializedColor } from '../../../core/color.js';
 import * as THREE from 'three';
 import { pointerLayout, DEFAULT_TOOLBAR_WIDTH } from './PointerLayout.js';
 import { buildPalette, CANVAS_TOOLS, SPATIAL_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
@@ -773,8 +776,15 @@ export class PointerTools {
         const geometry = createStrokeGeometry(data);
         if (!s.preview) {
             s.preview = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-                color: data.color, opacity:data.opacity, transparent:data.opacity < 1, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
+                color: data.color, opacity:data.opacity, transparent:data.opacity < 1, side: THREE.DoubleSide, ...INK_DEPTH
             }));
+            if (s.flatland) {
+                // Canvas objects render in depth bands above the floor, which
+                // would hide the line being drawn over them until release.
+                s.preview.material.transparent = true;
+                s.preview.material.depthTest = false;
+                s.preview.renderOrder = 2;
+            }
             s.preview.raycast = () => {};
             s.scene.add(s.preview);
         } else { s.preview.geometry.dispose(); s.preview.geometry = geometry; }
@@ -818,6 +828,11 @@ export class PointerTools {
         }
         this.clearPreview();
         if (s.preferences.drawingTool === 'text') {
+            const existing = this.interactions.textAt?.(s.x, s.y);
+            if (existing) {
+                this.interactions.editText(existing);
+                return;
+            }
             this.finishText = openCanvasText(s, text => {
                 this.finishText = null;
                 if (text && !this.destroyed && this.interactions._canLocally('entity:spawn')) {
@@ -827,7 +842,35 @@ export class PointerTools {
         } else this.commitDrawing('core:stroke', this.strokeData(s), 'draw');
     }
 
+    /** Edit the words of a sign where it stands. */
+    openText(object, properties, done) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?._getInteractionCamera?.() || scene?.camera;
+        if (!camera || this.destroyed || this.session) return false;
+        this.finishText?.(true);
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const at = object.getWorldPosition(new THREE.Vector3()).project(camera);
+        const text = String(properties.text ?? '');
+        // The editor shows the words itself; two copies would be unreadable.
+        object.visible = false;
+        this.finishText = openCanvasText({
+            x: rect.left + (at.x + 1) / 2 * rect.width,
+            y: rect.top + (1 - at.y) / 2 * rect.height,
+            preferences: { color: splitSerializedColor(properties.color, '#ffffff').rgb }
+        }, next => {
+            this.finishText = null;
+            object.visible = true;
+            if (next && next !== text && !this.destroyed) done(next);
+        }, text);
+        return true;
+    }
+
     commitDrawing(type, data, label) {
+        if (type === 'core:stroke') {
+            this.lastStrokeOrder = nextStrokeOrder(
+                this.grid.modules.get('core.entities')?.api?.getAll?.(), this.lastStrokeOrder);
+            data = { ...data, strokeOrder: this.lastStrokeOrder };
+        }
         const controller = new AbortController();
         this.pending.add(controller);
         // Cancellation/lifecycle is rechecked after async onCreate before the

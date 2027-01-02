@@ -752,8 +752,10 @@ module updates and shares them with WebGL rendering, raycasts, selection,
 CSS3D windows/punch meshes, world DOM input, and local capture. Entity
 registrations choose `upright`, `ground`, `camera-facing`, or `canonical`
 presentation; external types default to `upright`. Bounded per-entity depth
-bands and the matching picking order sort by world-anchor Z then entity ID,
-without writing render depth or presentation matrices into durable state.
+bands and the matching picking order sort by world-anchor Z then entity ID.
+A drawing that meets an older one (saved `strokeOrder`) is lifted to its level
+so stroke direction never hides new ink (`FlatlandDrawingOrder.js`). Never
+write render depth, lifts, or presentation matrices into durable state.
 TransformControls edits a local proxy and converts move/rotate/scale back to
 canonical transforms so the camera-facing correction is never absorbed into
 undo, replication, or saves. Dispose presentation materials/proxies on exit or
@@ -2556,7 +2558,8 @@ routes through wheel controls: in 3D it changes camera distance, or carried-obje
 distance while the original finger keeps carrying. Releasing the second finger
 keeps the carry; releasing the original finger drops it. Consumed pinch fingers
 stay idle until lifted, even when another finger arrives. Fresh Flatland pairs
-retain anchored canvas pan/zoom; an active carry uses distance control and a
+retain anchored canvas pan/zoom; a pinch during a Flatland carry zooms the canvas
+(`zoomCanvasDuringCarry`) because canvas drags must keep each object's height, and a
 drawing stroke retains its original finger. MOVE retains joystick/look gestures.
 Mode swaps, cancellation, and disable settle the owned gesture without stranding
 `WorldInteractions` mid-carry. See `docs/MOBILE_CONTROLS.md`.
