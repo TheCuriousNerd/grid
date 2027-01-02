@@ -238,6 +238,23 @@ test('coplanar fills, ink and words keep one depth order for a moving 3D camera'
     assert.ok([fill, ink, region.mesh.material].every(material => material.polygonOffset));
 });
 
+test('a hidden drawing lifts nothing, and hiding or showing one updates the order', async () => {
+    const depth = new FlatlandDepthManager();
+    const card = await stroke('card', box(0, 5, 10, 15), 1, { strokeFill: '#ffcc00' });
+    const line = await stroke('line', [[3, 2], [3, 9]], 2);
+    const between = cube('cube', 3, 3);
+    const layer = new THREE.Group();
+    layer.add(card.mesh);
+    const order = () => stacking([card, line, between], depth).filter(id => id !== 'card');
+    assert.deepEqual(order(), ['cube', 'line']);
+    card.mesh.visible = false;
+    assert.deepEqual(order(), ['line', 'cube'], 'hidden after it was measured');
+    card.mesh.visible = true;
+    assert.deepEqual(order(), ['cube', 'line'], 'shown again');
+    layer.visible = false;
+    assert.deepEqual(order(), ['line', 'cube'], 'hidden through a parent');
+});
+
 test('drawing ranks start above everything loaded and ignore unusable values', () => {
     const ink = value => ({ type: 'core:stroke', data: { strokeOrder: value } });
     assert.equal(nextStrokeOrder([]), 1);

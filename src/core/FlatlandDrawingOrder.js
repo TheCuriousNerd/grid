@@ -15,6 +15,12 @@ export function nextStrokeOrder(entities, previous = 0) {
     return Math.min(Number.MAX_SAFE_INTEGER, order + 1);
 }
 
+/** Hidden itself, or through a parent or its layer. */
+function isShown(object) {
+    for (let node = object; node; node = node.parent) if (node.visible === false) return false;
+    return true;
+}
+
 const isFilled = entity => entity.data?.strokeRegion === true || entity.fillMesh?.visible === true;
 
 /**
@@ -32,7 +38,10 @@ export class FlatlandDrawingOrder {
     /** Each record is { entity, id, z, order }; raises z in place. */
     apply(records) {
         const strokes = records.filter(({ entity, z }) => entity.type === 'core:stroke'
-            && Number.isFinite(z) && entity.mesh?.geometry?.getAttribute?.('position'));
+            && Number.isFinite(z) && entity.mesh?.geometry?.getAttribute?.('position')
+            // Hidden ink lifts nothing. Leaving it out of the signature also
+            // measures again as soon as a drawing is hidden or shown.
+            && isShown(entity.mesh));
         const signature = [];
         for (const { entity, id, z, order } of strokes) {
             signature.push(id, z, order, strokeOrder(entity.data.strokeOrder), entity.mesh.geometry.id,
