@@ -62,7 +62,9 @@ function xml(buffer) {
     };
     parser.ontext = parser.oncdata = text => { stack.at(-1).text += text; };
     parser.onclosetag = () => stack.pop();
-    parser.write(buffer.toString('utf8')).close();
+    // Normalize physical XML line endings before SAX parses references.
+    // Windows svn emits CRLF even inside a multi-line log message.
+    parser.write(buffer.toString('utf8').replace(/\r\n?/g, '\n')).close();
     return root.children[0].children;
 }
 

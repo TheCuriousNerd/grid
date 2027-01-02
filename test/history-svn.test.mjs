@@ -40,7 +40,7 @@ async function open(documents = new Map(), blobs = new Map()) {
 }
 
 function fixture(t) {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'grid-svn-test-')));
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'grid-svn-test-')));
     t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
     const repo = path.join(root, 'repo');
     const url = pathToFileURL(repo).href;
@@ -444,7 +444,7 @@ test('copied branch with renamed files preserves metadata, unrelated links and e
     const file = path.join(f.wc, 'objects/1a/lamp.json');
     const moved = path.join(f.wc, 'objects/1a/renamed.json');
     f.svn('move', file, moved);
-    f.svn('propset', 'svn:executable', '*', moved);
+    f.svn('propset', 'svn:executable', 'yes', moved);
     f.svn('propset', 'svn:eol-style', 'CRLF', moved);
     f.svn('mkdir', path.join(f.wc, 'empty'));
     f.svn('propset', 'svn:externals', '^/unrelated external', f.wc);
@@ -510,7 +510,7 @@ test('a versioned symlink in a Grid record is never followed', real, async t => 
     if (process.platform === 'win32') fs.writeFileSync(name, 'link ../../outside');
     else fs.symlinkSync('../../outside', name);
     f.svn('add', name);
-    if (process.platform === 'win32') f.svn('propset', 'svn:special', '*', name);
+    if (process.platform === 'win32') f.svn('propset', 'svn:special', 'yes', name);
     f.svn('ci', f.wc, '-m', 'Special file');
     f.svn('up', f.wc);
     await assert.rejects(readWorkingCopy(f.wc), /symlink/);
@@ -543,7 +543,7 @@ test('loopback svnserve enforces authentication and path authorization', {
         const root = 'svn://127.0.0.1:' + port;
         const cli = (...args) => spawnSync('svn', ['--non-interactive', '--no-auth-cache',
             '--config-dir', path.join(f.root, 'client'), '--username', 'reader', '--password-from-stdin', ...args],
-        { input: secret + '\n', encoding: 'utf8', timeout: 5000 });
+        { input: secret, encoding: 'utf8', timeout: 5000 });
         let read;
         for (let i = 0; i < 20; i++) {
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -559,7 +559,7 @@ test('loopback svnserve enforces authentication and path authorization', {
         // The production host uses the user's configured client instead.
         const authenticated = (file, args, options) => {
             const result = spawnSync(file, ['--config-dir', path.join(f.root, 'client'), '--username', 'reader',
-                '--password-from-stdin', ...args], { ...options, input: Buffer.from(secret + '\n') });
+                '--password-from-stdin', ...args], { ...options, input: Buffer.from(secret) });
             if (result.status !== 0) throw Object.assign(new Error('SVN failed'), { stderr: result.stderr });
             return result;
         };
