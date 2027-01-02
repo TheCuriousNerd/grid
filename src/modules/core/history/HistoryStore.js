@@ -998,18 +998,18 @@ export class HistoryStore {
 
         for (const id of changes.added) {
             const after = await read(nextTree?.entities?.[id]);
-            if (!after) continue;
+            if (!isStoredEntity(after, id)) return null;
             objects.push({ ...describeSerializedEntity(after), status: 'added', changes: [] });
         }
         for (const id of changes.removed) {
             const before = await read(baseTree?.entities?.[id]);
-            if (!before) continue;
+            if (!isStoredEntity(before, id)) return null;
             objects.push({ ...describeSerializedEntity(before), status: 'removed', changes: [] });
         }
         for (const id of changes.changed) {
             const before = await read(baseTree?.entities?.[id]);
             const after = await read(nextTree?.entities?.[id]);
-            if (!before || !after) continue;
+            if (!isStoredEntity(before, id) || !isStoredEntity(after, id)) return null;
             objects.push({
                 ...describeSerializedEntity(after),
                 status: 'changed',
@@ -1053,11 +1053,8 @@ export class HistoryStore {
         const baseTree = await this._comparisonTree(parentHash);
         if (parentHash && !baseTree) return null;
 
-        return {
-            base: parentHash || null,
-            commit: commitHash,
-            ...(await this.diffTrees(baseTree, nextTree))
-        };
+        const diff = await this.diffTrees(baseTree, nextTree);
+        return diff && { base: parentHash || null, commit: commitHash, ...diff };
     }
 
     /**
@@ -1074,12 +1071,13 @@ export class HistoryStore {
         if (!nextTree) return null;
         const { tree: liveTree, treeEncoded, pendingWrites } = await this.buildTree(snapshot, layerInfo);
 
-        return {
+        const diff = await this.diffTrees(liveTree, nextTree, unstoredObjects(pendingWrites));
+        return diff && {
             base: null,
             // Exact authored state, including changes omitted from the readable diff.
             liveTreeHash: treeEncoded.hash,
             commit: commitHash,
-            ...(await this.diffTrees(liveTree, nextTree, unstoredObjects(pendingWrites)))
+            ...diff
         };
     }
 

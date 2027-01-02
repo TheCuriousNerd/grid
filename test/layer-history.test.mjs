@@ -3654,3 +3654,23 @@ test('discarding an incoming branch requires current, window-bound consent', asy
     await button.click();
     assert.equal(discarded.length, 1);
 });
+
+test('missing entity bytes cannot turn a deletion, addition or edit into an empty diff', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'added' });
+    cube.position.x = 5;
+    const second = await harness.manager.commitLayer(LAYER, { message: 'moved' });
+    harness.entities.delete(cube.id);
+    harness.manager.layerEntities.get(LAYER).delete(cube.id);
+    const third = await harness.manager.commitLayer(LAYER, { message: 'deleted' });
+    await loseStoredObject(harness, second.hash, cube.id);
+    assert.equal(await store.diffCommit(third.hash), null);
+    assert.equal(await store.diffCommit(second.hash), null);
+    assert.equal(await store.diffCommit(second.hash, null), null);
+    assert.equal(await store.diffCommit(first.hash, second.hash), null);
+    assert.equal(await harness.manager.diffLayerAgainstCommit(LAYER, second.hash), null);
+    assert.equal((await store.diffCommit(first.hash)).objects[0].status, 'added');
+});

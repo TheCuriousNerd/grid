@@ -1034,15 +1034,6 @@ export class LayerHistoryWindow {
             target.textContent = 'Import a deeper clone to compare this version with its parent.';
             return;
         }
-        if (!diff) {
-            const error = document.createElement('div');
-            error.className = 'glh-empty glh-error';
-            error.textContent = access?.level === 'timeline'
-                ? `Needs a newer Grid to open (${access.missing.join(', ')})`
-                : 'Could not compare this commit.';
-            target.appendChild(error);
-            return;
-        }
         if (access?.level === 'view') {
             const warning = document.createElement('div');
             warning.className = 'glh-diff-caption glh-warning';
@@ -1054,6 +1045,15 @@ export class LayerHistoryWindow {
             target.appendChild(warning);
         }
 
+        if (!diff) {
+            const error = document.createElement('div');
+            error.className = 'glh-empty glh-error';
+            error.textContent = access?.level === 'timeline'
+                ? `Needs a newer Grid to open (${access.missing.join(', ')})`
+                : 'Could not compare this commit.';
+            target.appendChild(error);
+            return;
+        }
         const caption = document.createElement('div');
         caption.className = 'glh-diff-caption';
         caption.textContent = live
