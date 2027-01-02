@@ -576,6 +576,7 @@ export class HistoryStore {
         worldRevision = 0,
         authors = {},
         forkedFrom = null,
+        initialUpstream = null,
         checkpoint = false,
         committedAt = Date.now(),
         context,
@@ -663,7 +664,7 @@ export class HistoryStore {
                     ...(previous?.checkpoints || [])
                 ]
                 : previous?.checkpoints || [],
-            upstream: previousEntry?.upstream || null
+            upstream: previousEntry ? previousEntry.upstream || null : this._normalizeUpstream(initialUpstream)
         };
         this._retain = new Set(previousRetain);
         this._retain.add(commitEncoded.hash);

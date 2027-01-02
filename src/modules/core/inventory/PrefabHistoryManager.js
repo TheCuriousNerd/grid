@@ -74,20 +74,24 @@ export class PrefabHistoryManager {
     async record(definition, message = '', incomingHead = null, importId) {
         if (!definition?.id) return null;
         try {
-            const record = prefabHistoryRecord(definition);
-            return await this.store.commit({
-                layerId: definition.id,
-                snapshot: { version: 1, components: [], entities: [record] },
-                layerInfo: { name: definition.name || null, spaceId: null },
-                authorPublicKey: definition.authorPublicKey || this._currentPublicKey(),
-                message,
-                incomingHead, importId,
-                worldRevision: definition.revision || 1
-            });
+            return await this._commitDefinition(definition, message, { incomingHead, importId });
         } catch (error) {
             console.warn(`[Prefabs] Could not record history for ${definition.id}:`, error);
             return null;
         }
+    }
+
+    _commitDefinition(definition, message, { incomingHead, importId, initialUpstream }) {
+        const record = prefabHistoryRecord(definition);
+        return this.store.commit({
+            layerId: definition.id,
+            snapshot: { version: 1, components: [], entities: [record] },
+            layerInfo: { name: definition.name || null, spaceId: null },
+            authorPublicKey: definition.authorPublicKey || this._currentPublicKey(),
+            message,
+            incomingHead, importId, initialUpstream,
+            worldRevision: definition.revision || 1
+        });
     }
 
     getRefs(definitionId) {
@@ -430,19 +434,27 @@ export class PrefabHistoryManager {
             ownerPublicKey: commit?.authorPublicKey || null,
             commit: commitHash
         };
-        if (editable) {
-            // A fork carries a different id and a different author, so the
-            // published commit does not describe it. Adopting that commit as
-            // this Prefab's head would present someone else's history as the
-            // fork's own — and reverting to it would restore their definition
-            // over ours. It gets its own root, with the lineage recorded beside
-            // it so upstream revisions can still be merged in.
-            await this.record(copied, `Copied from ${commitHash.slice(0, 8)}`);
-            await this.store.setLineage(normalized.id, { upstream });
-        } else {
-            await this.store.adoptHistory(normalized.id, {
-                commit: commitHash, upstream, restored: true, importId
-            });
+        try {
+            if (editable) {
+                // A fork has its own root. Persist its upstream in the same index
+                // write so a failed import cannot leave an orphaned local head.
+                const recorded = await this._commitDefinition(copied, `Copied from ${commitHash.slice(0, 8)}`,
+                    { initialUpstream: upstream });
+                if (!recorded?.committed) throw new Error('Could not record the copied Prefab');
+            } else {
+                await this.store.adoptHistory(normalized.id, {
+                    commit: commitHash, upstream, restored: true, importId
+                });
+            }
+        } catch (error) {
+            rollback();
+            try {
+                await this.templates._save({ replacement: true, throwOnFailure: true });
+            } catch (saveError) {
+                throw new AggregateError([error, saveError],
+                    'Could not save Prefab history or undo the library write. The backup is still pending.');
+            }
+            throw error;
         }
 
         this.templates._notifyChanged();

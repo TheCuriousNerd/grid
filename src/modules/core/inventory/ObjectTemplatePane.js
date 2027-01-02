@@ -703,6 +703,7 @@ export class ObjectTemplatePane {
         const history = this.manager.history;
         if (!history) return;
         let result = null;
+        let adopting = false;
         try {
             result = await importHistoryBackup(this.grid, signal, repository,
                 (file, options) => history.importFile(file, options));
@@ -742,7 +743,9 @@ export class ObjectTemplatePane {
                         throw new Error('Could not replace that Prefab');
                     }
                 } else {
+                    adopting = true;
                     const added = await history.adoptImported(result.head, { importId: result.importId });
+                    adopting = false;
                     if (!added.ok) throw new Error(added.reason === 'invalid-dependencies'
                         ? `${added.message}. Check the base and nested Prefabs before importing again.`
                         : 'This Prefab could not be added here');
@@ -753,7 +756,8 @@ export class ObjectTemplatePane {
             ui()?.showNotification?.(error?.message || 'Could not import that backup', 4500);
         } finally {
             // Nothing else lists these, so a declined import must not linger.
-            for (const { head, importId } of history.listIncoming()) {
+            // A failed adoption still needs its pending refs for a retry.
+            for (const { head, importId } of adopting ? [] : history.listIncoming()) {
                 if (result && (result.importId ? importId === result.importId : head === result.head)) {
                     await history.discardIncoming(head, importId).catch(() => {});
                 }

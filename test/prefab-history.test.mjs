@@ -1266,3 +1266,56 @@ test('Prefab creation preserves revision one when an edit overlaps its first sav
     assert.equal(later.worldRevision, 2);
     assert.equal((await history.definitionAt(later.hash)).nodes[0].data.name, 'Later');
 });
+
+test('failed history adoption rolls back the library and preserves a retry across reload', async t => {
+    const { ObjectTemplatePane } = await import('../src/modules/core/inventory/ObjectTemplatePane.js');
+    const publisher = await createManager();
+    const { id } = await publisher.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(publisher.manager, id, 'Original');
+    const { bytes } = await publisher.history.exportRepository(id);
+    const desktop = globalThis.gridDesktop;
+    t.after(() => {
+        if (desktop === undefined) delete globalThis.gridDesktop;
+        else globalThis.gridDesktop = desktop;
+    });
+    globalThis.gridDesktop = { importHistoryRepository: async () => ({ bytes, occupied: [], fetched: [] }) };
+    for (const editable of [false, true]) {
+        const { harness, history, manager } = await createManager();
+        const rejectIndex = () => {
+            const index = history.store.index;
+            const save = index.save;
+            index.save = async () => {
+                index.save = save;
+                throw new Error('Index unavailable');
+            };
+        };
+        if (editable) {
+            const incoming = await history.importFile(new Blob([bytes]));
+            rejectIndex();
+            await assert.rejects(history.adoptImported(incoming.head, { editable }), /Index unavailable/);
+        } else {
+            const notices = [];
+            harness.modules.set('core.ui', { api: {
+                showNotification: message => notices.push(message),
+                confirm: async ({ title }) => {
+                    if (title.includes('Add this Prefab')) rejectIndex();
+                    return true;
+                }
+            } });
+            await new ObjectTemplatePane(harness.grid, manager)._importBackup(true);
+            assert.match(notices.at(-1), /Index unavailable/);
+        }
+        assert.equal(manager.templates.length, 0);
+        assert.deepEqual(Object.keys(history.store.refs.layers), []);
+        assert.ok(history.listIncoming().length);
+        const restored = await createManager(harness);
+        assert.equal(restored.manager.templates.length, 0);
+        const [{ head, importId }] = restored.history.listIncoming();
+        assert.ok(restored.history.collectHashes().has(head));
+        const result = await restored.history.adoptImported(head, { editable, importId });
+        assert.ok(result.ok);
+        const refs = restored.history.getRefs(result.definitionId);
+        assert.equal(refs.upstream.commit, head);
+        assert.equal(restored.manager.templates.length, 1);
+    }
+});
