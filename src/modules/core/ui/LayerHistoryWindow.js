@@ -609,7 +609,9 @@ export class LayerHistoryWindow {
                 return;
             }
             const result = await this.spaces?.api?.checkoutLayerHistory?.(layerId, target, { force: true });
-            if (!result?.ok) this._notify('Could not switch to that branch');
+            if (!result?.ok) this._notify(result?.reason === 'checkpoint-failed'
+                ? 'Could not save a checkpoint. Your layer was left unchanged.'
+                : 'Could not switch to that branch');
         } catch (error) {
             this._notify(error?.message || 'Could not switch to that branch');
         }
@@ -712,7 +714,19 @@ export class LayerHistoryWindow {
                 this._smallButton('Open as new layer', () => this._openAsNewLayer(null, entry.head, entry.importId, entry.branch)),
                 this._smallButton('Merge', () => this._merge(root, layerId, entry.head, entry.importId)),
                 this._smallButton('Discard', async () => {
-                    await this.spaces?.api?.discardIncomingHistory?.(entry.head, entry.importId, entry.branch);
+                    const api = this.spaces?.api;
+                    const signal = root._glhAbort?.signal || this._lifecycle.signal;
+                    const { head, importId, branch } = entry;
+                    const accepted = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                        title: 'Discard imported history?',
+                        message: `Discard “${branch || entry.label || shortHash(head)}”? Versions kept only by this import may be permanently deleted during cleanup.`,
+                        confirmLabel: 'Discard',
+                        signal
+                    });
+                    if (accepted !== true || signal.aborted || this._destroyed || api !== this.spaces?.api) return;
+                    if (!api?.listIncomingHistory?.().some(item => item.head === head
+                        && item.importId === importId && item.branch === branch)) return;
+                    await api.discardIncomingHistory?.(head, importId, branch);
                     this._refreshAll();
                 })
             );

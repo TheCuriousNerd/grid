@@ -3529,8 +3529,9 @@ test('a world load preserves edits made during checkpoint persistence', async ()
     const save = await manager.createWorldSave('Start');
     const checkpoint = manager._recordCheckpointBeforeReplace.bind(manager);
     manager._recordCheckpointBeforeReplace = async (...args) => {
-        await checkpoint(...args);
+        const result = await checkpoint(...args);
         cube.position.y = 19;
+        return result;
     };
     assert.equal(await manager.restoreWorldSave(save.id), false);
     assert.equal(manager._serializedLayerEntity(LAYER, cube.id).data.position.y, 19);
@@ -3596,4 +3597,60 @@ test('a rejected first spawn restores persisted metadata on an empty layer', asy
     assert.equal(layer.layerInfo.spaceId, 'home');
     assert.equal(layer.spaceId, 'home');
     assert.deepEqual(layer.entities, []);
+});
+
+test('forced checkout and revert abort if the outgoing checkpoint cannot be saved', async t => {
+    for (const action of ['checkoutLayerHistory', 'revertLayerToCommit']) {
+        await t.test(action, async () => {
+            const harness = createHarness();
+            const { manager } = harness;
+            const { base, theirs } = await renamedOnABranch(harness);
+            harness.entities.get('cube-1').position.x = 42;
+            const store = manager.layerHistory;
+            const persist = store._persistRefs.bind(store);
+            store._persistRefs = async () => {
+                store._persistRefs = persist;
+                throw new Error('checkpoint unavailable');
+            };
+            const sent = harness.signedBroadcasts.length;
+            const result = await manager[action](LAYER, base.hash, { force: true });
+            assert.deepEqual(result, action === 'checkoutLayerHistory'
+                ? { ok: false, reason: 'checkpoint-failed' } : false);
+            assert.equal(harness.entities.get('cube-1').position.x, 42);
+            assert.equal(manager.getLayerHistory(LAYER).head, theirs.hash);
+            assert.equal(harness.signedBroadcasts.length, sent);
+        });
+    }
+});
+
+test('discarding an incoming branch requires current, window-bound consent', async t => {
+    const harness = createHarness();
+    const { manager, grid } = harness;
+    await renamedOnABranch(harness);
+    await sendHistory(harness, harness);
+    const api = grid.modules.get('core.spaces').api;
+    const discarded = [];
+    api.discardIncomingHistory = async (...args) => discarded.push(args);
+    const { body } = await openHistoryWindowBody(t, harness);
+    const button = body.querySelectorAll('button').find(item => item.textContent === 'Discard');
+    const entries = api.listIncomingHistory();
+    const first = entries[0];
+    const ui = grid.modules.get('core.ui').api;
+    ui.confirm = async () => false;
+    await button.click();
+    assert.deepEqual(discarded, []);
+    ui.confirm = async () => true;
+    api.listIncomingHistory = () => entries.slice(1);
+    await button.click();
+    assert.deepEqual(discarded, []);
+    api.listIncomingHistory = () => entries;
+    await button.click();
+    assert.deepEqual(discarded, [[first.head, first.importId, first.branch]]);
+    ui.confirm = async ({ signal }) => {
+        body._glhAbort.abort();
+        assert.ok(signal.aborted);
+        return true;
+    };
+    await button.click();
+    assert.equal(discarded.length, 1);
 });

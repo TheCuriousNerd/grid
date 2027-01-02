@@ -2149,7 +2149,9 @@ export class SpaceManager {
         }
 
         const unchanged = this._historyReplacementGuard(layerId);
-        await this._recordCheckpointBeforeReplace(layerId, `Before loading '${save.name}'`);
+        // Legacy storage adapters without blob support have no history service.
+        if (this.grid.modules.get('core.storage')?.api?.saveBlob
+            && !await this._recordCheckpointBeforeReplace(layerId, `Before loading '${save.name}'`)) return false;
         if (layerId !== this.activeLayer || !this.canRestoreWorldSave() || !unchanged()) return false;
         const reason = save.kind === 'space-template' ? 'space-template' : 'world-save';
         if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, reason)) return false;
@@ -2518,7 +2520,7 @@ export class SpaceManager {
             return false;
         }
 
-        if (force) await this._recordCheckpointBeforeReplace(layerId);
+        if (force && !await this._recordCheckpointBeforeReplace(layerId)) return false;
         if (!this.canRevertLayerToCommit(layerId) || !unchanged()) return false;
         if (!await this._applyHistoryVersion(snapshot, materialized.layerInfo, layerId, 'layer-history')) {
             return false;
@@ -2543,13 +2545,15 @@ export class SpaceManager {
     // come back to. Runs inside the restore queue, so it must not wait on it.
     async _recordCheckpointBeforeReplace(layerId, message = 'Before going to another version') {
         try {
-            await this._commitLayerNow(layerId, {
+            const result = await this._commitLayerNow(layerId, {
                 message,
                 checkpoint: true,
                 awaitRestore: false
             });
+            return result?.committed === true || result?.reason === 'no-changes';
         } catch (error) {
             console.warn('[Spaces] Could not record a checkpoint before replacing the world:', error);
+            return false;
         }
     }
 
@@ -2660,7 +2664,9 @@ export class SpaceManager {
         const snapshot = this._normalizeWorldSnapshot(materialized.snapshot, layerId);
         if (!snapshot) return { ok: false, reason: 'malformed-commit' };
 
-        if (force) await this._recordCheckpointBeforeReplace(layerId);
+        if (force && !await this._recordCheckpointBeforeReplace(layerId)) {
+            return { ok: false, reason: 'checkpoint-failed' };
+        }
         if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
         if (!unchanged()) return { ok: false, reason: 'uncommitted-changes' };
         if (!await this._applyHistoryVersion(
