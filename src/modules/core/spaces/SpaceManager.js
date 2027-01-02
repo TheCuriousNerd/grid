@@ -4973,6 +4973,9 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'selectionSurface')) {
+            patch.selectionSurface = entity.data.selectionSurface === true;
+        }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'mutationAccess')) {
             patch.mutationAccess = normalizeObjectMutationAccess(entity.data.mutationAccess);
         }
@@ -5150,6 +5153,10 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
+            applied = true;
+        }
+        if (Object.hasOwn(properties, 'selectionSurface') && typeof properties.selectionSurface === 'boolean') {
+            entity.data.selectionSurface = properties.selectionSurface;
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'mutationAccess')) {

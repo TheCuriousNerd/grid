@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import { pdfFallbackBlob } from '../files/pdfSource.js';
 import { mountPdfView } from './PdfView.js';
+import { boxSelectionVisibility } from './BoxSelectionVisibility.js';
 import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { canvasTextName, rewrittenTextProperties } from './CanvasText.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
@@ -136,6 +137,7 @@ const AUTHORED_PROPERTY_DEFAULTS = Object.freeze({
     dblClickAction: 'none',
     loopAnimation: false,
     movementLocked: false,
+    selectionSurface: false,
     flatlandOrder: 0,
     flatlandPresentation: 'default',
     opacity: 1,
@@ -339,6 +341,14 @@ const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
         defaultValue: false,
         applies: () => true,
         read: (entity) => entity.data?.movementLocked === true
+    },
+    {
+        key: 'selectionSurface',
+        label: 'Selection surface',
+        description: 'Start box selection here and exclude objects hidden behind this surface',
+        defaultValue: false,
+        applies: entity => entity.type !== 'core:avatar',
+        read: entity => entity.data?.selectionSurface === true
     },
     {
         key: 'animate',
@@ -1177,7 +1187,7 @@ export class WorldInteractions {
         const entity = this._getActiveEntity(entityId);
         if (!entity) return null;
         const boolean = { type: 'boolean' };
-        const schema = Object.fromEntries(['visible', 'movementLocked', 'animate', 'rotate', 'rotateX', 'rotateZ', 'bob']
+        const schema = Object.fromEntries(['visible', 'movementLocked', 'selectionSurface', 'animate', 'rotate', 'rotateX', 'rotateZ', 'bob']
             .map(key => [key, { ...boolean, default: AUTHORED_PROPERTY_DEFAULTS[key] }]));
         Object.assign(schema, {
             displayLabel: { type: 'string', maxLength: DISPLAY_LABEL_MAX_LENGTH, default: '', separateEdit: true },
@@ -6220,7 +6230,24 @@ export class WorldInteractions {
             const movementLockLabel = document.createElement('span');
             movementLockLabel.textContent = 'Lock movement';
             movementLockControl.append(movementLockBox, movementLockLabel);
-            if (entity.type !== 'core:avatar') tools.append(visibilityButton, movementLockControl);
+            if (entity.type !== 'core:avatar') {
+                const surface = document.createElement('label');
+                surface.style.cssText = 'display:inline-flex;align-items:center;gap:5px;min-height:27px;padding:0 9px;';
+                surface.title = 'Drag here to box-select. Skip this object and anything hidden behind its opaque surface.';
+                const checkbox = document.createElement('input');
+                checkbox.className = 'entity-properties-selection-surface-toggle';
+                checkbox.type = 'checkbox';
+                checkbox.checked = entity.data?.selectionSurface === true;
+                checkbox.disabled = !canModify;
+                checkbox.style.cssText = 'margin:0;accent-color:#818cf8;';
+                checkbox.addEventListener('change', () => {
+                    this._setSharedToggleForEntities([entity.id], 'selectionSurface', checkbox.checked);
+                });
+                const surfaceLabel = document.createElement('span');
+                surfaceLabel.textContent = 'Selection surface';
+                surface.append(checkbox, surfaceLabel);
+                tools.append(visibilityButton, movementLockControl, surface);
+            }
 
             const tabBar = document.createElement('div');
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
@@ -8879,6 +8906,19 @@ export class WorldInteractions {
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
+        // A designated canvas surface can start a marquee even when its owner
+        // forbids edits. Leave placed-window headers and media clicks alone.
+        if (entity.data?.selectionSurface === true && object && !mediaAction
+            && !this.grid.modules.get('core.scene')?.freeLookActive) {
+            this._onWorldMouseDown({ screenX, screenY, shift, clickSelection: true });
+            if (this.boxState) {
+                if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
+                    this._watchMediaToggleClick(entity, screenX, screenY);
+                }
+                return;
+            }
+        }
+
         if (!this._canSelectObjects() || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
@@ -9464,6 +9504,7 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (data.selectionSurface === true) meta.selectionSurface = true;
         if (data.flatlandPresentation === 'ground') meta.flatlandPresentation = 'ground';
         if (flatlandOrder(data.flatlandOrder)) meta.flatlandOrder = data.flatlandOrder;
         // Ambient motion is an authored object property, so dropping a spinning
@@ -9986,7 +10027,9 @@ export class WorldInteractions {
         // extend far beyond the object and should not enlarge its selection
         // target.
         const selectionPoint = new THREE.Vector3();
-        for (const entity of entities.api.getAll()) {
+        const all = entities.api.getAll();
+        const visible = boxSelectionVisibility(all, activeCamera);
+        for (const entity of all) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
             if (!this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
@@ -10000,11 +10043,8 @@ export class WorldInteractions {
             const sx = (v.x + 1) / 2 * window.innerWidth;
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
-
-            if (entity.data?.movementLocked === true) {
-                if (toggle && this.selection.has(entity.id)) this._deselect(entity.id);
-                continue;
-            }
+            if (entity.data?.selectionSurface === true && !(toggle && this.selection.has(entity.id))) continue;
+            if (!visible(entity, v)) continue;
 
             if (toggle && this.selection.has(entity.id)) {
                 this._deselect(entity.id);

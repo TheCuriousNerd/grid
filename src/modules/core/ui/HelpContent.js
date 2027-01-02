@@ -1027,7 +1027,10 @@ const BUILT_IN_HELP_PAGES = [
                     its height and the wheel zooms the canvas.</li>
                 <li><strong>Edit canvas text</strong> — double-click it, or click it with the <strong>Text</strong>
                     tool. <kbd>ENTER</kbd> saves and <kbd>ESC</kbd> cancels.</li>
-                <li><strong>Box-select</strong> — left-drag on empty space. Hold <kbd>SHIFT</kbd> to add or remove
+                <li><strong>Box-select</strong> — left-drag on empty space or an object marked
+                    <strong>Selection surface</strong> in Properties. The box skips that surface and objects
+                    hidden behind its opaque parts. Click the surface directly to select it with click selection enabled.
+                    <strong>Lock movement</strong> only prevents pickup. Overlapping ordinary objects remain selectable together. Hold <kbd>SHIFT</kbd> to add or remove
                     objects from the current selection. Drag any selected, unlocked object to move the eligible
                     members of the group.</li>
                 <li><strong>Duplicate</strong> — press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>D</kbd>, choose

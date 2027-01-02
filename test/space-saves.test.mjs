@@ -4196,6 +4196,23 @@ test('clearing bob on a parented object leaves its rendered pose to the attachme
     );
 });
 
+test('selection surfaces replicate independently of movement locks', async () => {
+    const harness = createHarness();
+    const cube = makeEntity('surface', 'core:cube', { movementLocked: true });
+    harness.addEntity(cube);
+    const source = makeEntity('wall', 'core:cube', { selectionSurface: true });
+    for (const value of [true, false]) {
+        source.data.selectionSurface = value;
+        const properties = harness.manager._entityPropertyPatch(source);
+        assert.equal(properties.selectionSurface, value);
+        await harness.manager._applyDeltaLive({ action: 'move', entityId: cube.id, properties }, PERSONAL_LAYER);
+        assert.equal(cube.data.selectionSurface, value);
+        assert.equal(cube.data.movementLocked, true);
+    }
+    harness.manager._applyEntityPropertyPatch(cube, { selectionSurface: 'true' });
+    assert.equal(cube.data.selectionSurface, false);
+});
+
 test('property overrides sync implicit defaults without changing local entity data', () => {
     const harness = createHarness();
     const cube = makeEntity('implicit-toggle-cube', 'core:cube');
