@@ -167,6 +167,7 @@ export class PrefabHistoryManager {
         if (!to) return null;
         const before = await this.definitionAt(from.hash);
         const after = await this.definitionAt(to.hash);
+        if (!before || !after) return null;
         return {
             from: { revision: fromRevision, commit: from.hash },
             to: { revision: to.worldRevision, commit: to.hash },

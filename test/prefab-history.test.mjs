@@ -1218,3 +1218,26 @@ test('a rename queued during a failed replacement applies to the original Prefab
         assert.equal(definition.nodes[0].data.name, 'Current');
     }
 });
+
+test('linked Prefab comparisons require readable snapshots at both revisions', async () => {
+    const { harness, history, manager } = await createManager();
+    const { id } = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, id, 'Before');
+    await promoteToGraph(manager, id, 'After');
+    const [to, from] = await history.listCommits(id);
+    manager.inspectInstance = () => ({
+        definitionId: id, instanceRevision: from.worldRevision, definitionRevision: to.worldRevision
+    });
+    assert.equal((await history.pullDiff('copy')).ok, true);
+    for (const version of [from, to]) {
+        const tree = await history.store.readTree(version.tree);
+        for (const hash of [tree.entities[id], version.tree]) {
+            const saved = harness.blobs.get(hash);
+            harness.blobs.delete(hash);
+            history.store._objectCache.clear();
+            assert.equal(await history.diffRevisions(id, from.worldRevision, to.worldRevision), null);
+            assert.equal((await history.pullDiff('copy')).ok, false);
+            harness.blobs.set(hash, saved);
+        }
+    }
+});
