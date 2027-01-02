@@ -274,6 +274,11 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             return () => ipcRenderer.removeListener('grid:window-preferences-changed', handler);
         }
     }),
+    prepareSvnPublish: request => ipcRenderer.invoke('grid:svn-prepare', request),
+    finishSvnPublish: token => ipcRenderer.invoke('grid:svn-finish', token),
+    cancelSvnPublish: token => ipcRenderer.invoke('grid:svn-abandon', token),
+    readSvnHistory: (id, url) => ipcRenderer.invoke('grid:svn-read', id, url),
+    cancelSvnHistory: id => ipcRenderer.invoke('grid:svn-cancel', id),
     importHistoryRepository: () => ipcRenderer.invoke('grid:history-repository'),
     folders: Object.freeze({
         status: () => ipcRenderer.invoke('grid:folder-access', { action: 'status' }),

@@ -37,3 +37,39 @@ jobs:
       - run: node --test test/history-git.test.mjs
         env:
           GRID_DISABLE_P2P: 'true'
+  svn-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.22.1'
+      - name: Install verified Apache Subversion command-line tools
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'svn.zip'
+          Invoke-WebRequest -Uri 'https://www.visualsvn.com/files/Apache-Subversion-1.15.0-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '98bb798dd6c70cc875b9bdacd600594351cf88f0a39a831a5055df061c871bb5') {
+            throw 'Unexpected SVN archive checksum'
+          }
+          $root = Join-Path $env:ProgramFiles 'Subversion'
+          Expand-Archive -Path $archive -DestinationPath $root
+          $bin = Join-Path $root 'bin'
+          foreach ($tool in 'svn', 'svnadmin', 'svnserve', 'svnmucc') {
+            & (Join-Path $bin "$tool.exe") --version
+            if ($LASTEXITCODE -ne 0) { throw "$tool failed" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Exercise SVN, layer and Prefab workflows with no skipped tests
+        shell: pwsh
+        env:
+          GRID_DISABLE_P2P: 'true'
+        run: |
+          $output = node --test --test-reporter=tap test/history-svn.test.mjs test/layer-history.test.mjs test/prefab-history.test.mjs | Tee-Object -Variable report
+          $exitCode = $LASTEXITCODE
+          $output
+          if ($exitCode -ne 0 -or !($report -match '^# skipped 0$')) { throw 'Failed or skipped compatibility tests' }

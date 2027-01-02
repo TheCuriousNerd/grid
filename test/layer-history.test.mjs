@@ -3737,3 +3737,77 @@ test('the first safety checkpoint keeps an empty history eligible for a forced r
         assert.ok(store.getLayerRefs(LAYER).checkpoints.length);
     }
 });
+
+test('a Grid export read through SVN stays pending until the owner applies the selected object', async () => {
+    const author = createHarness();
+    const store = author.manager.layerHistory;
+    await store.load();
+    author.addEntity(makeEntity('cube-svn', 'core:cube', { name: 'Desk' }));
+    await author.manager.commitLayer(LAYER, { message: 'Start' });
+    const exported = await store.exportRepository(LAYER);
+    const files = Object.entries(unzipSync(exported.bytes))
+        .map(([name, bytes]) => ({ name: name.slice(name.indexOf('/') + 1), bytes }))
+        .filter(({ name }) => /^(world\.json|grid\.json|objects\/)/.test(name));
+    const svn = { uuid: '48cd969f-f7c1-40f4-b09d-bc950cc4cbd1', path: '/project', peg: 8, snapshot: true,
+        versions: [{ revision: 6, date: '2026-01-01T00:00:00Z', path: '/project',
+            author: 'offline', message: 'Snapshot', copies: [], properties: [], files }] };
+    const { manager, entities } = createHarness();
+    await manager.layerHistory.load();
+    const result = await manager.importLayerHistoryFile(null, { svn, review: async () => true });
+    assert.ok(!entities.has('cube-svn'));
+    const diff = await manager.diffLayerAgainstCommit(LAYER, result.head);
+    assert.ok(diff.objects.some(object => object.id === 'cube-svn'));
+    const applied = await manager.applyLayerCommitObjects(LAYER, result.head, ['cube-svn']);
+    assert.deepEqual(applied.applied, ['cube-svn']);
+    assert.equal(entities.get('cube-svn').data.name, 'Desk');
+});
+
+test('SVN layer merge combines offline fields, guards review and retains both parents', async () => {
+    const { manager, entities, addEntity } = createHarness();
+    const store = manager.layerHistory;
+    await store.load();
+    const cube = addEntity(makeEntity('cube-svn', 'core:cube', { name: 'Lamp', color: 'red', size: 4 }));
+    const local = await manager.commitLayer(LAYER, { message: 'Original' });
+    const { bytes } = await store.exportRepository(LAYER);
+    const files = Object.entries(unzipSync(bytes))
+        .map(([name, bytes]) => ({ name: name.slice(name.indexOf('/') + 1), bytes }))
+        .filter(file => /^(world\.json|grid\.json|objects\/)/.test(file.name));
+    const svn = { uuid: '48cd969f-f7c1-40f4-b09d-bc950cc4cbd1', path: '/project', peg: 1, snapshot: false,
+        versions: [{ revision: 1, date: '2026-01-01T00:00:00Z', path: '/project',
+            author: 'offline', message: 'First', copies: [], properties: [], files }] };
+    await store.dropLayer(LAYER);
+    const initial = await store.importSvn(svn);
+    await store.adoptHistory(LAYER, { commit: initial.head, importId: initial.importId, restored: true });
+    await store.discardIncoming(initial.head, initial.importId);
+    cube.data.name = 'Local';
+    cube.data.color = 'blue';
+    const ours = await manager.commitLayer(LAYER, { message: 'Offline' });
+    const second = structuredClone(svn.versions[0]);
+    second.revision = 2;
+    const object = second.files.find(file => file.name.startsWith('objects/'));
+    const edited = JSON.parse(new TextDecoder().decode(object.bytes));
+    edited.data.name = 'Remote';
+    edited.data.size = 12;
+    object.bytes = Buffer.from(JSON.stringify(edited));
+    svn.versions.push(second);
+    svn.peg = 2;
+    const incoming = await store.importSvn(svn);
+    const options = { importId: incoming.importId };
+    const attempt = () => manager.mergeLayerCommit(LAYER, incoming.head, options);
+    const preview = await attempt();
+    assert.equal(preview.reason, 'conflicts');
+    assert.equal(preview.conflicts.length, 1);
+    assert.equal(preview.conflicts[0].path, 'objects.cube-svn.data.name');
+    options.resolutions = { [preview.conflicts[0].id]: { manual: 'Both' } };
+    options.reviewedHead = local.hash;
+    assert.equal((await attempt()).ok, false);
+    assert.equal(store.getLayerRefs(LAYER).head, ours.hash);
+    options.reviewedHead = ours.hash;
+    const merged = await attempt();
+    assert.equal(merged.ok, true, JSON.stringify(merged));
+    assert.equal(entities.get(cube.id).data.name, 'Both');
+    assert.equal(entities.get(cube.id).data.size, 12);
+    assert.equal(entities.get(cube.id).data.color, 'blue');
+    assert.deepEqual((await store.readCommit(merged.commit)).parents, [ours.hash, incoming.head]);
+    assert.ok(store.getLayerRefs(LAYER).checkpoints.length);
+});

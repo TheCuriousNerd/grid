@@ -14,6 +14,7 @@ import {
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
 import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from '../history/History.js';
+import { refineSvnMerge } from '../history/SvnMerge.js';
 import { describeSerializedEntity } from '../history/HistoryDiff.js';
 import {
     copiedEntityId,
@@ -2382,7 +2383,7 @@ export class SpaceManager {
     // that call already runs inside the restore queue, so waiting on the queue
     // would be waiting on itself.
     async _commitLayerNow(layerId, {
-        message = '', checkpoint = false, awaitRestore = true, forkedFrom = null, source, changeSet
+        message = '', checkpoint = false, awaitRestore = true, forkedFrom = null, source, changeSet, allowEmpty = false
     } = {}) {
         if (!this._acceptingWorldSaveOperations) return null;
         if (!this.canCommitLayerHistory(layerId)) {
@@ -2428,7 +2429,7 @@ export class SpaceManager {
             forkedFrom,
             source,
             changeSet,
-            checkpoint
+            checkpoint, allowEmpty
         });
 
         if (!result?.committed) return result || null;
@@ -2545,11 +2546,11 @@ export class SpaceManager {
 
     // Replacing unrecorded work was approved; it is still worth being able to
     // come back to. Runs inside the restore queue, so it must not wait on it.
-    async _recordCheckpointBeforeReplace(layerId, message = 'Before going to another version') {
+    async _recordCheckpointBeforeReplace(layerId, message = 'Before going to another version', allowEmpty = false) {
         try {
             const result = await this._commitLayerNow(layerId, {
                 message,
-                checkpoint: true,
+                checkpoint: true, allowEmpty,
                 awaitRestore: false
             });
             return result?.committed === true || result?.reason === 'no-changes';
@@ -2918,15 +2919,25 @@ export class SpaceManager {
         });
     }
 
-    // Read a zipped Git backup. This never touches a world: it makes the versions
+    async publishLayerSvn(layerId, url, message, signal, choose) {
+        return this._queueWorldSaveMutation(async () => {
+            const stable = this._historyReplacementGuard(layerId);
+            if (await this.hasUncommittedLayerChanges(layerId)) throw new Error('Record the current layer first.');
+            return this.layerHistory.publishSvn(layerId, url, message, { signal, choose,
+                current: () => this._acceptingWorldSaveOperations && stable() && this.canRevertLayerToCommit(layerId) });
+        });
+    }
+
+    // Reading Git or SVN history never touches a world: it makes the versions
     // in it readable, so the owner can compare them and take what they want.
     async importLayerHistoryFile(file, options) {
-        if (!await isZipFile(file)) throw new Error('This is not a Grid backup. Choose a .zip or .bundle file');
+        if (!options?.svn && !await isZipFile(file)) throw new Error('This is not a Grid backup. Choose a .zip or .bundle file');
         if (!this._acceptingWorldSaveOperations) return null;
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        const bytes = options?.svn ? null : new Uint8Array(await file.arrayBuffer());
         return await this._queueWorldSaveMutation(async () => {
             if (!this._acceptingWorldSaveOperations) return null;
-            const result = await this.layerHistory.importRepository(bytes, options);
+            const result = options?.svn ? await this.layerHistory.importSvn(options.svn, options)
+                : await this.layerHistory.importRepository(bytes, options);
             if (!result) return null;
             this.grid.modules.emit('layer-history:imported', {
                 head: result.head,
@@ -2959,7 +2970,11 @@ export class SpaceManager {
             return { ok: false, reason: 'already-merged' };
         }
 
-        let baseHash = await this.layerHistory.findMergeBase(refs.head, theirCommitHash);
+        const svn = theirs.source?.type === 'svn';
+        let baseHash = svn ? await this.layerHistory.svnMergeBase(layerId, refs.head, theirCommitHash)
+            : await this.layerHistory.findMergeBase(refs.head, theirCommitHash);
+        if (svn && !baseHash) return { ok: false, reason: 'svn-base',
+            detail: 'No matching SVN base. Open this history as a separate layer.' };
         if (!baseHash && refs.upstream?.commit
             && await this.layerHistory.isAncestor(refs.upstream.commit, theirCommitHash)) {
             baseHash = refs.upstream.commit;
@@ -3026,7 +3041,7 @@ export class SpaceManager {
         // A layer's name and space are its own: a copy called "Home (fork)" is
         // not asking to rename the original. Its own branches are, even those
         // it had before it was copied and got another history id.
-        const sameLayer = await this.layerHistory.historyIdOf(theirCommitHash) === refs.id
+        const sameLayer = svn || await this.layerHistory.historyIdOf(theirCommitHash) === refs.id
             || await this.layerHistory.holdsVersion(layerId, theirCommitHash);
         const own = (tree) => (tree && !sameLayer
             ? { ...tree, layerInfo: ourTree.layerInfo }
@@ -3037,7 +3052,7 @@ export class SpaceManager {
         return {
             ok: true,
             layerId,
-            base: baseHash,
+            base: baseHash, svn,
             ourHead: refs.head,
             theirHead: theirCommitHash,
             // Nothing to match by, so every object of theirs would be added.
@@ -3131,7 +3146,7 @@ export class SpaceManager {
     }
 
     async _mergeLayerCommitNow(layerId, theirCommitHash, {
-        resolutions = {}, message = '', allowUnrelated = false, importId
+        resolutions = {}, message = '', allowUnrelated = false, importId, reviewedHead, signal
     } = {}) {
         if (!this.canRevertLayerToCommit(layerId)) {
             console.warn('[Spaces] Only the active layer owner can merge into it');
@@ -3151,6 +3166,14 @@ export class SpaceManager {
             return { ok: false, reason: 'unrelated', adds: prepared.unrelated };
         }
 
+        if (prepared.svn) {
+            if (Object.keys(resolutions).length && reviewedHead !== prepared.ourHead) {
+                return { ok: false, reason: 'uncommitted-changes' };
+            }
+            const conflicts = await refineSvnMerge(this.layerHistory, prepared, resolutions);
+            if (conflicts.length) return { ok: false, reason: 'conflicts', svn: true, conflicts,
+                ourHead: prepared.ourHead, base: prepared.base };
+        }
         const resolved = resolveMerge(prepared.merged, resolutions);
         if (!resolved.resolved) {
             return {
@@ -3175,8 +3198,16 @@ export class SpaceManager {
 
         const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
         if (!normalized) return { ok: false, reason: 'malformed-merge' };
+        if (prepared.svn) {
+            if (signal?.aborted || !unchanged(prepared.ourHead) || !this.canRevertLayerToCommit(layerId)) {
+                return { ok: false, reason: 'uncommitted-changes' };
+            }
+            if (!await this._recordCheckpointBeforeReplace(layerId, 'Before SVN merge', true)) {
+                return { ok: false, reason: 'checkpoint-failed' };
+            }
+        }
         // No await between this check and acquiring the restore lock.
-        if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
+        if (signal?.aborted || !this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
         if (!unchanged(prepared.ourHead)) {
             return { ok: false, reason: 'uncommitted-changes' };
         }

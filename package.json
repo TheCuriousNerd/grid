@@ -52,6 +52,7 @@
         "test:objects": "node --test test/objects-menu.test.mjs test/clipboard-paste-window.test.mjs test/geometry-stats.test.mjs test/pointer-tools.test.mjs test/stroke-erase.test.mjs test/rig-pin-controls.test.mjs",
         "test:files": "node --test test/file-manager.test.mjs test/missing-files-window.test.mjs test/computer-files.test.mjs test/pdf-view.test.mjs",
         "test:storage": "GRID_DISABLE_P2P=true node --test test/trash.test.mjs test/storage-large-files.test.mjs test/storage-legacy-migration.test.mjs test/partial-download-checkpoint.test.mjs",
+        "test:svn": "node --test test/history-svn.test.mjs",
         "test:spaces": "node --test test/space-saves.test.mjs test/layer-history.test.mjs test/history-git.test.mjs test/permissions.test.mjs test/space-user-policy.test.mjs test/unavailable-entities.test.mjs test/transform-preview.test.mjs",
         "test:live-movement": "GRID_DISABLE_P2P=true node --test test/live-movement-integration.test.mjs",
         "test:components": "node --test test/component-search.test.mjs test/number-scrub.test.mjs test/component-list-window.test.mjs test/component-profiler-window.test.mjs test/component-schema.test.mjs test/component-transaction.test.mjs test/component-recursive-editor.test.mjs test/component-gizmos.test.mjs test/component-scheduler.test.mjs test/component-scheduler-integration.test.mjs test/component-system.test.mjs test/component-update-order.test.mjs test/creator-runtime.test.mjs test/creator-presentation.test.mjs test/visual-graph-editor.test.mjs test/logic-components.test.mjs test/collider-walkable.test.mjs test/portal-spawn.test.mjs test/space-spawn-point.test.mjs test/space-required-module.test.mjs test/space-users.test.mjs test/space-camera-effects.test.mjs test/scene-post-processing.test.mjs test/parent-attachment.test.mjs test/shared-presentation-time.test.mjs test/visual-components.test.mjs test/model-imported-animation.test.mjs test/visible-component-definitions.test.mjs test/media-screen-component.test.mjs test/particle-effects.test.mjs test/material-surface-maps.test.mjs test/procedural-sky.test.mjs test/material-surface-slots.test.mjs test/model-pipeline.test.mjs test/model-graph.test.mjs test/model-node-component.test.mjs test/model-unpack-plan.test.mjs test/model-unpack.test.mjs test/group-entity.test.mjs test/model-bone-anchors.test.mjs test/model-bone-pose.test.mjs",
@@ -132,6 +133,7 @@
         "lazy-val": "file:packages/lazy-val",
         "marked": "^15.0.12",
         "node-forge": "^1.5.0",
+        "sax": "1.6.1",
         "three": "^0.180.0",
         "ws": "^8.23.3"
     },

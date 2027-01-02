@@ -5,6 +5,7 @@ import {
 } from '../ui/ListSelection.js';
 import { listViewMenuItems, makeListMenuButton } from './ListViewMenu.js';
 import { planBatchPlacement } from '../entities/BatchPlacement.js';
+import { manageSvn, publishSvnVersion, reviewSvnConflicts } from '../ui/SvnReview.js';
 import { importHistoryBackup, describeImport, saveHistoryBackup } from '../ui/HistoryBackup.js';
 import { renderIconValue } from '../ui/icons/GridIcon.js';
 
@@ -218,7 +219,19 @@ export class ObjectTemplatePane {
                 icon: 'grid:download',
                 action: () => this._backUp(template)
             }] : []),
+            ...(selected.length === 1 && globalThis.gridDesktop?.prepareSvnPublish && this.manager.history?.getRefs(template.id)?.head ? [{
+                label: 'Manage SVN…', icon: 'grid:upload',
+                action: () => manageSvn(this.grid, this._confirmationLifetime.signal,
+                    () => this.manager.history.svnStatus(template.id))
+            }, {
+                label: 'Publish to SVN…', icon: 'grid:upload',
+                action: () => publishSvnVersion(this.grid, this._confirmationLifetime.signal,
+                    (...args) => this.manager.history.publishSvn(template.id, ...args))
+            }] : []),
             { label: 'Import Backup…', icon: 'grid:upload', action: () => this._importBackup() },
+            ...(globalThis.gridDesktop?.readSvnHistory ? [{
+                label: 'Open SVN…', icon: 'grid:upload', action: () => this._importBackup('svn')
+            }] : []),
             ...(globalThis.gridDesktop?.importHistoryRepository ? [{
                 label: 'Open Git Checkout…', icon: 'grid:upload', action: () => this._importBackup(true)
             }] : [])
@@ -708,6 +721,10 @@ export class ObjectTemplatePane {
             result = await importHistoryBackup(this.grid, signal, repository,
                 (file, options) => history.importFile(file, options));
             if (!result || signal.aborted) return;
+            if (result.unchanged) {
+                ui()?.showNotification?.(describeImport(result), 3500);
+                return;
+            }
             const stored = await history.definitionAt(result.head);
             if (!stored) throw new Error('This backup holds no Prefab this version of Grid can open');
             const access = await history.store.inspectAccess(result.head);
@@ -721,9 +738,24 @@ export class ObjectTemplatePane {
                     throw new Error('That Prefab changed while you were deciding. Import it again.');
                 }
             };
+            if (existing && result.source) {
+                adopting = true;
+                const merged = await history.mergeSvn(existing.id, result.head, result.importId, {
+                    assertCurrent, review: conflicts => reviewSvnConflicts(this.grid, conflicts, signal),
+                    approve: changes => ui()?.confirm?.({ title: 'Merge SVN changes into this Prefab?',
+                        message: describeImport(result) + '\n\n' + changes + 'Linked instances update after the merge.',
+                        confirmLabel: 'Merge Prefab', signal })
+                });
+                adopting = false;
+                if (merged) ui()?.showNotification?.('Merged ' + stored.name, 3500);
+                return;
+            }
+            const changes = result.source ? await history.previewSvnChanges(existing, stored) : '';
+            assertCurrent();
             const accepted = await ui()?.confirm?.({
                 title: existing ? 'Replace this Prefab?' : 'Add this Prefab?',
                 message: `“${stored.name}”. ${describeImport(result)}.\n\n`
+                    + changes
                     + (access.level === 'view'
                         ? `It uses newer versions of ${access.missing.join(', ')}. Those parts may not run here.\n\n`
                         : '')

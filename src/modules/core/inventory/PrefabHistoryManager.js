@@ -1,3 +1,4 @@
+import { mergeSvnPrefab } from '../history/SvnMerge.js';
 import { isZipFile } from '../history/HistoryGit.js';
 import { historyService } from '../history/HistoryService.js';
 import { normalizeAnyPrefab, trackOperations } from './ObjectTemplateManager.js';
@@ -28,7 +29,7 @@ export class PrefabHistoryManager {
         this.templates = templateManager;
         this.store = historyService.open(grid, 'prefab');
         trackOperations(templateManager, this, [
-            'revert', 'mergeFromBase', 'importFile', 'adoptImported', 'discardIncoming'
+            'revert', 'mergeFromBase', 'mergeSvn', 'publishSvn', 'importFile', 'adoptImported', 'discardIncoming'
         ]);
     }
 
@@ -138,6 +139,77 @@ export class PrefabHistoryManager {
         const [record] = materialized.snapshot.entities;
         if (record.id !== record.data?.id) return null;
         return prefabFromHistoryRecord(record);
+    }
+
+    async svnStatus(id) {
+        const definition = this.templates.get(id);
+        const owner = this._currentPublicKey();
+        if (!owner || !definition || (definition.authorPublicKey && definition.authorPublicKey !== owner)) {
+            throw new Error('Only the Prefab owner can manage SVN.');
+        }
+        return this.store.svnStatus(id);
+    }
+
+    async publishSvn(id, url, message, signal, choose) {
+        const original = this.templates.get(id);
+        const state = JSON.stringify(original);
+        const owner = this._currentPublicKey();
+        if (!original || !owner || (original.authorPublicKey && original.authorPublicKey !== owner)) {
+            throw new Error('Only the Prefab owner can publish.');
+        }
+        return this.store.publishSvn(id, url, message, { signal, choose, current: () =>
+            this._currentPublicKey() === owner && this.templates.get(id) === original && JSON.stringify(original) === state });
+    }
+
+    async mergeSvn(id, incoming, importId, { assertCurrent, review, approve }) {
+        const head = this.getRefs(id)?.head;
+        const owner = this._currentPublicKey();
+        const definition = this.templates.get(id);
+        const local = JSON.stringify(definition);
+        const guard = () => {
+            assertCurrent();
+            if (!owner || owner !== this._currentPublicKey() || this.getRefs(id)?.head !== head
+                || this.templates.get(id) !== definition || JSON.stringify(definition) !== local
+                || !this.listIncoming().some(entry => entry.head === incoming && entry.importId === importId)) {
+                throw new Error('The SVN review is stale. Pull again.');
+            }
+        };
+        const base = await this.store.svnMergeBase(id, head, incoming);
+        if (!base || !definition) throw new Error('There is no common SVN version for this Prefab.');
+        const before = normalizeAnyPrefab(await this.definitionAt(base));
+        const after = normalizeAnyPrefab(await this.definitionAt(incoming));
+        if (!before || !after || (await this.store.inspectAccess(incoming)).level !== 'full') {
+            throw new Error('Cannot read the complete SVN Prefab.');
+        }
+        guard();
+        let plan = mergeSvnPrefab(before, definition, after);
+        if (plan.conflicts.length) {
+            const answers = await review(plan.conflicts);
+            if (!answers) return false;
+            guard();
+            plan = mergeSvnPrefab(before, definition, after, answers);
+            if (plan.conflicts.length) return false;
+        }
+        if (await approve(await this.previewSvnChanges(definition, plan.value)) !== true) return false;
+        guard();
+        return this.templates._withAdoption(async () => {
+            guard();
+            if (definition.version === 2) this.templates._assertDefinitionAuthority(definition);
+            await this.store.commit({ layerId: id, checkpoint: true, allowEmpty: true, message: 'Before SVN merge',
+                snapshot: { components: [], entities: [prefabHistoryRecord(definition)] },
+                layerInfo: { name: definition.name, spaceId: null }, authorPublicKey: owner });
+            guard();
+            return this._replaceDefinition(definition, plan.value, 'Merged SVN Prefab', incoming, importId, guard, true);
+        });
+    }
+
+    async previewSvnChanges(existing, incoming) {
+        const diff = await this._diff(existing, incoming);
+        const lines = diff.nodes.slice(0, 8).map(node => node.status + ' · ' + node.name);
+        if (diff.nodes.length > lines.length) lines.push('… and ' + (diff.nodes.length - lines.length) + ' more');
+        if (diff.meta.length) lines.push('Definition changes · ' + diff.meta.map(item => item.label).join(', '));
+        if (diff.nestedChanged) lines.push('Nested Prefabs changed');
+        return lines.length ? lines.join('\n') + '\n\n' : '';
     }
 
     async diffCommit(commitHash, baseHash = undefined) {
@@ -355,10 +427,11 @@ export class PrefabHistoryManager {
         });
     }
 
-    /** Read a zipped Git backup for review. */
+    /** Read Git or SVN content for review. */
     async importFile(file, options) {
-        if (!await isZipFile(file)) throw new Error('This is not a Prefab backup. Choose a .zip or .bundle file');
-        const result = await this.store.importRepository(new Uint8Array(await file.arrayBuffer()), options);
+        if (!options?.svn && !await isZipFile(file)) throw new Error('This is not a Prefab backup. Choose a .zip or .bundle file');
+        const result = options?.svn ? await this.store.importSvn(options.svn, options)
+            : await this.store.importRepository(new Uint8Array(await file.arrayBuffer()), options);
         if (!result) return null;
         this.grid.modules.emit('prefabs:history-imported', {
             head: result.head,
@@ -387,7 +460,11 @@ export class PrefabHistoryManager {
         // Someone else's Prefab stays theirs only when a signature proves it
         // and the definition can say so; the version-1 shape has no author
         // field. Otherwise it becomes a copy of ours.
-        const author = commit?.authorPublicKey || stored.authorPublicKey;
+        // Preserve the authored ID so linked instances resolve. Remote SVN
+        // usernames are display metadata and never confer Grid authority.
+        const svn = importId && this.listIncoming().some(entry => entry.svn
+            && entry.head === commitHash && entry.importId === importId);
+        const author = svn ? this._currentPublicKey() : commit?.authorPublicKey || stored.authorPublicKey;
         if (author !== this._currentPublicKey()
             && (stored.version !== 2 || !this.store.getCommitSignature(commitHash))) {
             editable = true;
@@ -470,7 +547,7 @@ export class PrefabHistoryManager {
     // Normalization is the gate: a merged graph that is no longer a legal
     // Prefab is rejected here rather than stored. Both the version-1 legacy
     // shape and the version-2 graph are accepted, because a library holds both.
-    async _replaceDefinition(definition, next, message, incomingHead = null, importId, assertCurrent) {
+    async _replaceDefinition(definition, next, message, incomingHead = null, importId, assertCurrent, svn = false) {
         if (!this.store.writable) throw new Error('This Prefab history is read-only');
         if (incomingHead) await this.store.preflightGitMerge(definition.id, incomingHead, importId);
         assertCurrent?.();
@@ -518,11 +595,16 @@ export class PrefabHistoryManager {
                 if (at >= 0) this.templates.templates[at] = definition;
             }
         });
-        this.templates._notifyChanged();
         const recorded = await this.record(recordedDefinition, message, incomingHead, importId);
+        if (svn && !recorded?.committed) {
+            this.templates.templates[index] = definition;
+            await this.templates._save({ throwOnFailure: true });
+            throw new Error('The SVN merge was rolled back. The incoming history is still pending.');
+        }
+        this.templates._notifyChanged();
         await this.templates.reconcileDefinitionInstances(replacement.id);
         if (incomingHead && !recorded?.committed) {
-            throw new Error('The Prefab changed but its Git history could not be recorded. Keep the original backup.');
+            throw new Error('The Prefab changed but its imported history could not be recorded. Keep the original backup.');
         }
         return true;
     }

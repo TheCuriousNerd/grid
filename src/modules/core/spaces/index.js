@@ -667,6 +667,8 @@ export default {
         this.api.checkoutLayerHistory = this.api.checkoutLayerHistory.bind(this);
         this.api.hasUncommittedLayerChanges = this.api.hasUncommittedLayerChanges.bind(this);
         this.api.forkLayer = this.api.forkLayer.bind(this);
+        this.api.layerSvnStatus = this.api.layerSvnStatus.bind(this);
+        this.api.publishLayerSvn = this.api.publishLayerSvn.bind(this);
         this.api.importLayerHistoryFile = this.api.importLayerHistoryFile.bind(this);
         this.api.prepareLayerMerge = this.api.prepareLayerMerge.bind(this);
         this.api.mergeLayerCommit = this.api.mergeLayerCommit.bind(this);
@@ -1071,7 +1073,15 @@ export default {
             return await this.manager.exportLayerHistoryRepository(layerId, options);
         },
 
-        // Reads such a zip into the list of imported history. Changes no world.
+        async layerSvnStatus(layerId) {
+            if (!this.manager.canRevertLayerToCommit(layerId)) throw new Error('Only the active owner can manage SVN.');
+            return this.manager.layerHistory.svnStatus(layerId);
+        },
+
+        async publishLayerSvn(layerId, url, message, signal, choose) {
+            return this.manager.publishLayerSvn(layerId, url, message, signal, choose);
+        },
+
         async importLayerHistoryFile(file, options) {
             return await this.manager.importLayerHistoryFile(file, options);
         },

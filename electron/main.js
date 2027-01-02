@@ -67,6 +67,8 @@ import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
 import { createBroadcastOutputManager } from './broadcast-output.js';
 import { installMainWindowOpenHandler } from './main-window-open.js';
+import { registerSvnPublish } from './svn-publish.js';
+import { registerSvnHistory } from './svn-history.js';
 import { registerHistoryRepository } from './history-repository.js';
 import { registerFolderAccess } from './folder-access.js';
 import { gridApplicationMenuTemplate, registerGridWindowControls } from './grid-window-controls.js';
@@ -588,6 +590,13 @@ ipcMain.handle('grid:release-update', async (event, payload = {}) => {
 });
 
 app.whenReady().then(async () => {
+    registerSvnPublish({
+        ipcMain, auth: authorizedGridWindow, dialog, generation: gridWindowGeneration,
+        journalDir: path.join(app.getPath('userData'), '.svn-publications')
+    });
+    registerSvnHistory({
+        ipcMain, auth: authorizedGridWindow, dialog, generation: gridWindowGeneration, home: app.getPath('home'), dataDir
+    });
     registerHistoryRepository({
         ipcMain, auth: authorizedGridWindow, dialog, generation: gridWindowGeneration, home: app.getPath('home'), dataDir
     });
