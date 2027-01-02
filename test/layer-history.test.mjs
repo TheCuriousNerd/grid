@@ -3552,3 +3552,48 @@ test('a selective object restore refuses to overwrite an edit made during its re
     assert.deepEqual(result.failed, [cube.id]);
     assert.equal(manager._serializedLayerEntity(LAYER, cube.id).data.position.y, 8);
 });
+
+test('failed checkout and merge ref writes roll back before publication', async t => {
+    for (const action of ['checkout', 'merge']) {
+        await t.test(action, async () => {
+            const harness = createHarness();
+            const { manager } = harness;
+            const { base } = await renamedOnABranch(harness);
+            harness.entities.get('cube-1').position.x = 9;
+            const side = await manager.commitLayer(LAYER, { message: 'moved' });
+            await manager.checkoutLayerHistory(LAYER, 'main');
+            const sent = harness.signedBroadcasts.length;
+            manager.layerHistory._persistRefs = async () => { throw new Error('index unavailable'); };
+            const result = action === 'checkout'
+                ? await manager.checkoutLayerHistory(LAYER, 'side')
+                : await manager.mergeLayerCommit(LAYER, side.hash);
+            assert.equal(result.reason, 'restore-failed');
+            assert.equal(manager.getLayerHistory(LAYER).head, base.hash);
+            assert.equal(manager.getLayerHistory(LAYER).branch, 'main');
+            assert.equal(harness.entities.get('cube-1').position.x, 0);
+            assert.equal(harness.signedBroadcasts.length, sent);
+            const layer = harness.documents.get('space_state.json').layers[LAYER];
+            assert.equal(layer.layerInfo.name, 'Workshop');
+            assert.equal(layer.spaceId, 'home');
+            assert.equal(layer.entities[0].data.position.x, 0);
+        });
+    }
+});
+
+test('a rejected first spawn restores persisted metadata on an empty layer', async () => {
+    const harness = createHarness();
+    const { manager } = harness;
+    await renamedOnABranch(harness);
+    await manager.checkoutLayerHistory(LAYER, 'main');
+    harness.entities.delete('cube-1');
+    manager.layerEntities.get(LAYER).clear();
+    await manager.commitLayer(LAYER, { message: 'empty' });
+    harness.grid.modules.get('core.entities').api.spawn = async () => null;
+    const result = await manager.checkoutLayerHistory(LAYER, 'side');
+    assert.equal(result.reason, 'restore-failed');
+    const layer = harness.documents.get('space_state.json').layers[LAYER];
+    assert.equal(layer.layerInfo.name, 'Workshop');
+    assert.equal(layer.layerInfo.spaceId, 'home');
+    assert.equal(layer.spaceId, 'home');
+    assert.deepEqual(layer.entities, []);
+});

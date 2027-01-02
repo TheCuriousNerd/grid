@@ -2170,12 +2170,13 @@ export class SpaceManager {
     // deferred-delta flush, then `world:replaced`. Every caller that swaps a
     // whole layer (world save restore, history revert) must go through this —
     // _replaceLayerTransaction alone leaves visitors on a stale world.
-    async _applyAuthoritativeSnapshot(snapshot, layerId, reason) {
+    async _applyAuthoritativeSnapshot(snapshot, layerId, reason, history = null) {
         this._restoringLayers.add(layerId);
         try {
             const replaced = await this._replaceLayerTransaction(snapshot, layerId, {
                 persist: true,
                 reason,
+                history,
                 manageLock: false,
                 emitReplaced: false
             });
@@ -2221,7 +2222,7 @@ export class SpaceManager {
     // Moving head to a version makes the layer that version, its name and space
     // included. Left behind, they would read as unrecorded work at once, and the
     // next commit would undo them. The world and its name are saved together.
-    async _applyHistoryVersion(snapshot, layerInfo, layerId, reason) {
+    async _applyHistoryVersion(snapshot, layerInfo, layerId, reason, advance = null) {
         if (!this.layerHistory.writable) return false;
         const info = this.layerInfo.get(layerId);
         const before = { name: info?.name, spaceId: info?.spaceId, loaded: this.layers.get(layerId) };
@@ -2232,12 +2233,16 @@ export class SpaceManager {
             info.spaceId = typeof spaceId === 'string' ? spaceId : null;
             this.layers.set(layerId, info.spaceId);
         }
-        const applied = await this._applyAuthoritativeSnapshot(snapshot, layerId, reason);
-        if (info && !applied) {
-            info.name = before.name;
-            info.spaceId = before.spaceId;
-            this.layers.set(layerId, before.loaded);
-        } else if (info && info.name !== before.name) {
+        const applied = await this._applyAuthoritativeSnapshot(snapshot, layerId, reason, {
+            advance,
+            restoreMetadata: () => {
+                if (!info) return;
+                info.name = before.name;
+                info.spaceId = before.spaceId;
+                this.layers.set(layerId, before.loaded);
+            }
+        });
+        if (applied && info && info.name !== before.name) {
             this.grid.modules.emit('layer:renamed', { layerId, name: info.name });
         }
         return applied;
@@ -2659,11 +2664,11 @@ export class SpaceManager {
         if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
         if (!unchanged()) return { ok: false, reason: 'uncommitted-changes' };
         if (!await this._applyHistoryVersion(
-            snapshot, materialized.layerInfo, layerId, 'layer-history-checkout'
+            snapshot, materialized.layerInfo, layerId, 'layer-history-checkout',
+            () => this.layerHistory.setHead(layerId, { commit: commitHash, branch: branchName })
         )) {
             return { ok: false, reason: 'restore-failed' };
         }
-        await this.layerHistory.setHead(layerId, { commit: commitHash, branch: branchName });
 
         this.grid.modules.emit('layer-history:checked-out', {
             layerId,
@@ -3168,24 +3173,26 @@ export class SpaceManager {
             return { ok: false, reason: 'uncommitted-changes' };
         }
         const { included, authors } = this._snapshotPendingAuthors(layerId);
+        let result;
+        const advance = async () => {
+            result = await this.layerHistory.commitMerge({
+                layerId,
+                ourHead: prepared.ourHead,
+                theirHead: prepared.theirHead,
+                importId,
+                merged,
+                pendingWrites: prepared.pendingWrites,
+                authorPublicKey: this.layerInfo.get(layerId)?.owner || null,
+                worldRevision: this._getWorldRevision(this.layerInfo.get(layerId)?.owner, layerId),
+                authors,
+                message: message || `Merged ${theirCommitHash.slice(0, 8)}`
+            });
+        };
         if (!await this._applyHistoryVersion(
-            normalized, merged.layerInfo, layerId, 'layer-history-merge'
+            normalized, merged.layerInfo, layerId, 'layer-history-merge', advance
         )) {
             return { ok: false, reason: 'restore-failed' };
         }
-
-        const result = await this.layerHistory.commitMerge({
-            layerId,
-            ourHead: prepared.ourHead,
-            theirHead: prepared.theirHead,
-            importId,
-            merged,
-            pendingWrites: prepared.pendingWrites,
-            authorPublicKey: this.layerInfo.get(layerId)?.owner || null,
-            worldRevision: this._getWorldRevision(this.layerInfo.get(layerId)?.owner, layerId),
-            authors,
-            message: message || `Merged ${theirCommitHash.slice(0, 8)}`
-        });
         this._clearIncludedAuthors(layerId, included);
 
         this.grid.modules.emit('layer-history:merged', {
@@ -6867,6 +6874,7 @@ export class SpaceManager {
         manageLock = true,
         emitReplaced = true,
         pendingContext = null,
+        history = null,
         invalidatePending = true
     } = {}) {
         // Let UI state machines cancel gestures before the rollback snapshot is
@@ -6894,10 +6902,14 @@ export class SpaceManager {
         try {
             await this._replaceLayerEntities(snapshot, layerId, reason);
             if (persist) await this._persistState();
+            // A ref failure must undo the world before any replacement is
+            // announced. No further fallible writes follow a successful move.
+            if (history?.advance) await history.advance();
             replaced = true;
         } catch (e) {
             console.error('[Spaces] World restore failed; rolling back:', e);
             try {
+                history?.restoreMetadata();
                 await this._replaceLayerEntities(previous, layerId, `${reason}-rollback`);
                 if (persist) await this._persistState();
             } catch (rollbackError) {
