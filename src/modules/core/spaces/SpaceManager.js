@@ -3107,6 +3107,11 @@ export class SpaceManager {
             console.warn('[Spaces] Only the active layer owner can merge into it');
             return { ok: false, reason: 'not-permitted' };
         }
+        // Capture synchronously on both sides of the asynchronous clean
+        // check and merge preparation. Local edits need not bump a wire revision.
+        const liveState = () => JSON.stringify(this._snapshotLayer(layerId));
+        const initialState = liveState();
+        const initialHead = this.layerHistory.getLayerRefs(layerId)?.head;
         if (await this.hasUncommittedLayerChanges(layerId)) {
             return { ok: false, reason: 'uncommitted-changes' };
         }
@@ -3144,13 +3149,19 @@ export class SpaceManager {
 
         const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
         if (!normalized) return { ok: false, reason: 'malformed-merge' };
+        // No await between this check and acquiring the restore lock.
+        if (!this.canRevertLayerToCommit(layerId)) return { ok: false, reason: 'not-permitted' };
+        if (initialHead !== prepared.ourHead || this.layerHistory.getLayerRefs(layerId)?.head !== initialHead
+            || liveState() !== initialState) {
+            return { ok: false, reason: 'uncommitted-changes' };
+        }
+        const { included, authors } = this._snapshotPendingAuthors(layerId);
         if (!await this._applyHistoryVersion(
             normalized, merged.layerInfo, layerId, 'layer-history-merge'
         )) {
             return { ok: false, reason: 'restore-failed' };
         }
 
-        const { included, authors } = this._snapshotPendingAuthors(layerId);
         const result = await this.layerHistory.commitMerge({
             layerId,
             ourHead: prepared.ourHead,

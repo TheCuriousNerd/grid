@@ -3440,3 +3440,32 @@ test('an unreadable parent or parent tree makes both comparisons unavailable', a
         harness.blobs.set(hash, original);
     }
 });
+
+test('a merge stops if live edits land during preparation or materialization', async t => {
+    for (const phase of ['prepareLayerMerge', '_materializeMergedTree']) {
+        await t.test(phase, async () => {
+            const harness = createHarness();
+            const { manager } = harness;
+            await manager.layerHistory.load();
+            harness.addEntity(makeEntity('cube-1'));
+            const base = await manager.commitLayer(LAYER, { message: 'base' });
+            await manager.createLayerBranch(LAYER, 'side');
+            harness.addEntity(makeEntity('theirs-1', 'core:sphere'));
+            const theirs = await manager.commitLayer(LAYER, { message: 'theirs' });
+            await manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+            const original = manager[phase].bind(manager);
+            manager[phase] = async (...args) => {
+                const result = await original(...args);
+                harness.entities.get('cube-1').position.y = 12;
+                return result;
+            };
+            const sent = harness.signedBroadcasts.length;
+            const result = await manager.mergeLayerCommit(LAYER, theirs.hash);
+            assert.deepEqual(result, { ok: false, reason: 'uncommitted-changes' });
+            assert.equal(manager.getLayerHistory(LAYER).head, base.hash);
+            assert.equal(harness.entities.get('cube-1').position.y, 12);
+            assert.equal(harness.entities.has('theirs-1'), false);
+            assert.equal(harness.signedBroadcasts.length, sent);
+        });
+    }
+});
