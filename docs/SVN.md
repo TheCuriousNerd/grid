@@ -63,7 +63,7 @@ Choose the directory holding the visible files from a Grid Git export. Do not tr
 | macOS loopback | Authenticated svnserve | Reader, anonymous denial and restricted paths verified with a disposable account. This transport is test-only. |
 | Linux ARM64, Debian 12 | SVN 1.14.2, Git 2.39.5 | Local repositories and authenticated Apache HTTPS with a test CA, including publication, locking and a fresh checkout. Git reftable unavailable in this Git version. |
 | Linux ARM64, Debian 13 | SVN 1.14.5, Git 2.47.3 | Local SVN, Git including reftable, layer and Prefab compatibility suites passed |
-| Windows | System SVN CLI | Native qualification pending |
+| Windows x64, GitHub Actions | Apache Subversion 1.15.0 from VisualSVN | All 245 SVN, layer and Prefab tests passed without skips. Includes native CLI publication, authentication and recovery. Interactive Windows desktop testing remains pending. |
 | Electron on macOS | HTTPS prompts | Native cancellation verified. The desktop reader separately rejected an untrusted certificate. |
 | Browser and standalone | None | No host SVN access |
 
