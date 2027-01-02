@@ -711,6 +711,15 @@ export class ObjectTemplatePane {
             if (!stored) throw new Error('This backup holds no Prefab this version of Grid can open');
             const access = await history.store.inspectAccess(result.head);
             const existing = this.manager.get(stored.id);
+            // Definitions can be edited in place, including legacy objects
+            // without a revision counter. Compare the approved contents too.
+            const approved = JSON.stringify(existing);
+            const assertCurrent = () => {
+                const current = this.manager.get(stored.id);
+                if (signal.aborted || current !== existing || JSON.stringify(current) !== approved) {
+                    throw new Error('That Prefab changed while you were deciding. Import it again.');
+                }
+            };
             const accepted = await ui()?.confirm?.({
                 title: existing ? 'Replace this Prefab?' : 'Add this Prefab?',
                 message: `“${stored.name}”. ${describeImport(result)}.\n\n`
@@ -725,12 +734,11 @@ export class ObjectTemplatePane {
                 signal
             });
             if (accepted === true && !signal.aborted) {
-                const current = this.manager.get(stored.id);
-                if (!!current !== !!existing || current?.revision !== existing?.revision) {
-                    throw new Error('That Prefab changed while you were deciding. Import it again.');
-                }
+                assertCurrent();
                 if (existing) {
-                    if (!await history.revert(stored.id, result.head, { incoming: true, importId: result.importId })) {
+                    if (!await history.revert(stored.id, result.head, {
+                        incoming: true, importId: result.importId, assertCurrent
+                    })) {
                         throw new Error('Could not replace that Prefab');
                     }
                 } else {

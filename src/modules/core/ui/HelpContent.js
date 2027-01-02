@@ -1363,6 +1363,10 @@ const BUILT_IN_HELP_PAGES = [
             while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
             warn about excluded descendants, and flag links that still target an outside object's stable ID.
             Outside links are preserved by default and may be unresolved in another space.</p>
+            <p>To save several objects together, drag a selection around them, right-click one and choose
+            <strong>Save as Prefab</strong>. Only selected objects are included. The clicked object (or its
+            highest selected parent) anchors the group. Separate objects attach to that anchor in the copy.
+            The originals stay in place. You need copy permission for every selected object.</p>
             <p>Saving a Prefab also captures a small rendered <strong>preview</strong> of the objects it
             stored, and a card shows it in place of the type icon. A Prefab from an older library grows one
             the first time you place it. Right-click a card and choose <strong>Update Preview</strong> to

@@ -468,8 +468,12 @@ A change to Git refs during import requires a retry.
   Declining required Git objects stops the import. After a successful import,
   the saved history can be reopened and exported offline.
 - Only ordinary HTTPS origins without embedded credentials or explicit
-  nonstandard ports, and local `file://` origins on macOS and Linux, support
-  this retrieval. Git may use saved credentials. Approve trusted sources only.
+  nonstandard ports, and local `file://` origins support this retrieval.
+  Windows requires an explicit fixed-drive URL such as `file:///D:/Projects/Garden.git`.
+  After consent, Windows PowerShell checks the drive and each directory. If
+  verification is unavailable, or the path uses a share, mapped network drive,
+  junction or alias, fetch in Git first. Git may use saved credentials.
+  Approve trusted sources only.
   For SSH, custom LFS endpoints, alternate stores or other configurations,
   prepare a self-contained clone with Git. ZIP imports always stay offline.
 - **Sparse checkouts** yield the full committed trees. For reftable, use
@@ -694,6 +698,12 @@ replacing objects would discard unrecorded work with no way back; `--force`
 (or the window's confirm) is the deliberate override. Deleting a branch
 recomputes the retention closure, which is what lets the commits only it
 reached become collectible.
+
+**Opening a backup** restores the selected version and its branches. If another
+layer reserves one of its object IDs, use a separate profile for a full restore.
+Choosing **Copy snapshot only** instead creates a new history with the selected
+contents and leaves the import pending. A failed history write removes the
+incomplete layer so the import can be retried.
 
 **Forks** preserve entity IDs. IDs are what lineage is made of — merge matches
 objects by ID — so a fork that rewrote them all could never be merged back.

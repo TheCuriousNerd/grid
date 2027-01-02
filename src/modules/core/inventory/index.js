@@ -66,6 +66,7 @@ export default {
             'openPrefabs',
             'restoreTrashItem',
             'createPrefab',
+            'createPrefabFromSelection',
             'buildPrefabRecords',
             'instantiatePrefab',
             'instantiateLinkedPrefab',
@@ -229,6 +230,15 @@ export default {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity) throw new Error('That object is no longer available');
             return await this.templateManager?.createFromEntity(entity, name, options);
+        },
+
+        async createPrefabFromSelection(entityIds, name = null) {
+            const entities = this.grid.modules.get('core.entities')?.api;
+            const selected = [...new Set(entityIds)].map(id => entities?.get?.(id));
+            if (selected.length < 2 || selected.some(entity => !entity)) {
+                throw new Error('Select at least two available objects');
+            }
+            return await this.templateManager?.createFromEntity(selected, name);
         },
 
         // Placeable records for a definition built on the fly rather than

@@ -1830,7 +1830,7 @@ test('incoming notes and remote refs can fast-forward, but a moved tag stops the
         await assert.rejects(local.store.preflightGitMerge(0, moved.head), /refs\/tags\/v1/);
     });
 
-const { snapshotRepository, registerHistoryRepository } = await import('../electron/history-repository.js');
+const { snapshotRepository, registerHistoryRepository, windowsFileOrigin } = await import('../electron/history-repository.js');
 const { lfsPath, pointerBytes } = await import('../shared/git-lfs.js');
 const hasLfs = hasGit && spawnSync('git', ['lfs', 'version']).status === 0;
 
@@ -1996,22 +1996,31 @@ test('linked and sparse checkout imports use the selected HEAD and ignore the in
     });
 
 test('a partial checkout fetches only with consent, detects concurrent updates and reopens offline',
-    { skip: !hasGit || process.platform === 'win32' }, async (t) => {
+    { skip: !hasGit }, async (t) => {
         const repo = await gardenRepo(t);
         const clone = path.join(path.dirname(repo), 'filtered');
         git(repo, 'config', 'uploadpack.allowFilter', 'true');
         git(repo, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
-        git(repo, 'clone', '-q', '--filter=blob:none', '--no-checkout', pathToFileURL(repo).href, clone);
+        git(repo, 'clone', '-q', '--no-local', '--filter=blob:none', '--no-checkout', repo, clone);
+        git(clone, 'remote', 'set-url', 'origin', pathToFileURL(fs.realpathSync.native(repo)).href);
         const packs = () => fs.readdirSync(path.join(clone, '.git/objects/pack')).sort();
         const initial = packs();
         await assert.rejects(snapshotRepository(clone), /needs more Git objects/);
+        if (process.platform === 'win32') {
+            const junction = path.join(path.dirname(repo), 'linked origin');
+            fs.symlinkSync(repo, junction, 'junction');
+            const origin = git(clone, 'remote', 'get-url', 'origin');
+            git(clone, 'remote', 'set-url', 'origin', pathToFileURL(junction).href);
+            await assert.rejects(snapshotRepository(clone, { allowFetch: async () => true }), /junctions/);
+            git(clone, 'remote', 'set-url', 'origin', origin);
+        }
         await assert.rejects(snapshotRepository(clone, { allowFetch: async () => {
             git(clone, 'branch', 'concurrent');
             return true;
         } }), /changed during import/);
         const result = await snapshotRepository(clone, { allowFetch: async ({ kind, remote, count }) => {
             assert.equal(kind, 'Git');
-            assert.equal(remote, pathToFileURL(fs.realpathSync(repo)).href);
+            assert.equal(remote, pathToFileURL(fs.realpathSync.native(repo)).href);
             assert.ok(count > 0);
             return true;
         } });
@@ -2028,7 +2037,7 @@ test('a partial checkout fetches only with consent, detects concurrent updates a
     });
 
 test('real Git LFS transfer to a local origin and back keeps Git commits and the source cache intact',
-    { skip: !hasLfs || process.platform === 'win32' }, async (t) => {
+    { skip: !hasLfs }, async (t) => {
         const seed = await withMissingFile();
         const repo = extracted(t, await backUp(seed));
         git(repo, 'lfs', 'install', '--local', '--skip-repo');
@@ -2353,4 +2362,15 @@ test('sha1 filtered bundles and missing prerequisites fail without publishing a 
     }
     assert.equal(fresh.store.listIncoming().length, 0);
     assert.equal(fresh.blobs.size, 0);
+});
+
+test('Windows file origins require an explicit drive and ordinary directory names', () => {
+    const explicit = 'file:///D:/Art%20Assets/caf%C3%A9.git';
+    assert.equal(windowsFileOrigin(explicit), explicit);
+    for (const url of [
+        'file://host/share/repo', 'file:////host/share/repo', 'file://localhost/C:/repo',
+        'file:///C:/', 'file:///C:/../repo', 'file:///C:/%2e%2e/repo', 'file:///C:/a%5Cb',
+        'file:///C:/a%2fb', 'file:///C:/dir%00', 'file:///C:/aux.txt', 'file:///C:/a:stream',
+        'file:///C:/dir%20', 'file:///C:/repo?x', 'file:///C:/repo#x', 'file:///C:/%zz'
+    ]) assert.equal(windowsFileOrigin(url), null, url);
 });

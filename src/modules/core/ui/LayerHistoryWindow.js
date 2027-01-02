@@ -646,7 +646,22 @@ export class LayerHistoryWindow {
     // Leaves this layer alone, so it is the way to open a version that cannot
     // replace it, and to restore a backup.
     async _openAsNewLayer(sourceLayerId, commitHash, importId, importedBranch) {
-        const layerId = await this.spaces?.api?.forkLayer?.(sourceLayerId, { commit: commitHash, importId, importedBranch });
+        const options = { commit: commitHash, importId, importedBranch };
+        const api = this.spaces?.api;
+        let layerId;
+        try {
+            layerId = await api?.forkLayer?.(sourceLayerId, options);
+        } catch (error) {
+            if (error?.code !== 'RESTORE_ID_COLLISION' || this._destroyed) throw error;
+            const accepted = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                title: 'Copy this snapshot only?',
+                message: error.message + ' A copy starts a new history without the other versions or branches. The backup stays in Imported history.',
+                confirmLabel: 'Copy snapshot only',
+                signal: this._lifecycle.signal
+            });
+            if (accepted !== true || this._destroyed || api !== this.spaces?.api) return;
+            layerId = await api.forkLayer(sourceLayerId, { ...options, snapshotOnly: true });
+        }
         const opened = Number.isSafeInteger(layerId) && layerId >= 0;
         this._notify(opened
             ? `Opened as “${this.spaces?.api?.getLayerInfo?.(layerId)?.name || `Layer ${layerId}`}”`

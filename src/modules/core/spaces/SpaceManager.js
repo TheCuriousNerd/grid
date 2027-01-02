@@ -2717,7 +2717,7 @@ export class SpaceManager {
         return this._queueWorldSaveMutation(() => this._forkLayerNow(sourceLayerId, options));
     }
 
-    async _forkLayerNow(sourceLayerId, { commit = null, name = '', importId, importedBranch } = {}) {
+    async _forkLayerNow(sourceLayerId, { commit = null, name = '', importId, importedBranch, snapshotOnly = false } = {}) {
         if (!this.layerHistory.writable) return null;
         const source = await this._resolveForkSource(sourceLayerId, commit, importId, importedBranch);
         if (!source) {
@@ -2725,35 +2725,42 @@ export class SpaceManager {
             return null;
         }
 
-        const layerId = await this.createLayer({
-            name: String(name || '').trim()
-                || (source.imported ? source.label : `${source.label} (fork)`)
-        });
-        if (!Number.isSafeInteger(layerId) || layerId < 0) return null;
-
         // An object being visited may go by a local name here; its owner's name
         // is the one a merge has to find.
         const visited = this.remoteLayerRuntimes.has(sourceLayerId);
-        const idMap = this._collidingEntityIds(source.snapshot, layerId, (id) => (
+        const idMap = this._collidingEntityIds(source.snapshot, null, (id) => (
             (visited && this.getRemoteWireEntityId(sourceLayerId, id)) || id
         ));
+        // Remapping even one ID would replace a restored Git history with a
+        // new root. Only do that for an explicitly requested snapshot copy.
+        const restoring = source.imported && !snapshotOnly;
+        if (restoring && idMap.size) {
+            throw Object.assign(new Error('Another layer uses these object IDs. Restore in a different profile to keep all branches.'), {
+                code: 'RESTORE_ID_COLLISION'
+            });
+        }
         const snapshot = this._withEntityIds(source.snapshot, idMap);
+        const layerId = await this.createLayer({
+            name: String(name || '').trim() || (restoring ? source.label : `${source.label} (fork)`)
+        });
+        if (!Number.isSafeInteger(layerId) || layerId < 0) return null;
 
         const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
         if (!normalized) {
             await this.deleteLayer(layerId, { keep: false }).catch(() => {});
             return null;
         }
-        // The space is part of a version, so a layer without it differs from its
-        // own head the moment it opens.
-        const spaceId = typeof source.spaceId === 'string' ? source.spaceId : null;
-        await this._loadSnapshotIntoLayer({ ...normalized, spaceId }, layerId);
-        this.layerInfo.get(layerId).spaceId = spaceId;
-        await this._persistState();
-
-        const upstream = source.upstream;
         try {
-            if (source.commit && !idMap.size) {
+            const spaceId = typeof source.spaceId === 'string' ? source.spaceId : null;
+            await this._loadSnapshotIntoLayer({ ...normalized, spaceId }, layerId);
+            if (source.imported && normalized.entities.some(({ id }) => !this.layerEntities.get(layerId)?.has(id))) {
+                throw new Error('Could not load every object in the backup');
+            }
+            this.layerInfo.get(layerId).spaceId = spaceId;
+            await this._persistState();
+
+            const upstream = source.upstream;
+            if (source.commit && !idMap.size && !snapshotOnly) {
                 // Nothing had to change, so the fork can share the source
                 // commit itself — the most exact lineage there is.
                 // An opened backup is that layer again, not a fork of it.
@@ -2763,7 +2770,7 @@ export class SpaceManager {
                     branches: source.branches,
                     upstream: source.imported ? null : upstream,
                     restored: source.imported === true,
-                    importId, importedBranch
+                    importId: source.importId || importId, importedBranch
                 });
             } else {
                 const result = await this._commitLayerNow(layerId, {
@@ -2771,12 +2778,15 @@ export class SpaceManager {
                     awaitRestore: false,
                     forkedFrom: upstream
                 });
-                if (result?.committed) {
-                    await this.layerHistory.setLineage(layerId, { upstream });
-                }
+                if (!result?.committed) throw new Error('Could not record the snapshot copy');
+                await this.layerHistory.setLineage(layerId, { upstream });
             }
         } catch (error) {
-            console.warn('[Spaces] Could not record the fork\'s lineage:', error);
+            // A failed refs write leaves the import pending. Remove the
+            // incomplete world from both memory and the persisted layer list.
+            await this.deleteLayer(layerId, { keep: false });
+            await this._persistState();
+            throw error;
         }
 
         this.grid.modules.emit('layer-history:forked', {
@@ -2822,6 +2832,7 @@ export class SpaceManager {
             ));
             return {
                 imported: true,
+                importId: imported.importId,
                 label: String(materialized.layerInfo?.name || imported.label || 'Imported layer').slice(0, 160),
                 spaceId: materialized.layerInfo?.spaceId,
                 commit,

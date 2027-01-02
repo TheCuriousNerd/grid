@@ -239,6 +239,45 @@ async function resolveRefs(files, run, target, location, format) {
     return { head, refs, tips: [...tips], occupied };
 }
 
+// Parse without probing the origin. In particular a UNC path, device name,
+// escaped separator or alternate stream must never reach a filesystem call.
+export function windowsFileOrigin(value) {
+    if (!/^file:\/\/\/[a-z]:\/[^/]/i.test(value) || /[\\?#\x00-\x20]|%(?:2f|5c)/i.test(value)) return null;
+    try {
+        const parts = decodeURIComponent(value.slice('file:///C:/'.length)).replace(/\/$/, '').split('/');
+        if (parts.some(part => !part || /[. ]$|[<>:"|?*\x00-\x1f]/.test(part)
+            || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part))) return null;
+        return pathToFileURL(fileURLToPath(value, { windows: true }), { windows: true }).href;
+    } catch { return null; }
+}
+
+// A drive letter can map to a network share. Check the drive and walk from
+// its root, stopping before following any reparse point (including junctions).
+// The script is fixed. The approved path is data, never PowerShell source.
+async function checkWindowsOrigin(remote, signal) {
+    const dir = fileURLToPath(remote);
+    const script = [
+        "$ErrorActionPreference = 'Stop'",
+        '$root = [IO.Path]::GetPathRoot($env:GRID_GIT_ORIGIN)',
+        'if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) { exit 1 }',
+        '$dir = $root',
+        "foreach ($part in $env:GRID_GIT_ORIGIN.Substring(3).Split('\\')) {",
+        '  if (!$part) { continue }',
+        '  $dir = [IO.Path]::Combine($dir, $part)',
+        '  $attrs = [IO.File]::GetAttributes($dir)',
+        '  if (($attrs -band [IO.FileAttributes]::ReparsePoint) -or !($attrs -band [IO.FileAttributes]::Directory)) { exit 1 }',
+        '}'
+    ].join('\n');
+    const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const local = await new Promise(resolve => {
+        execFile(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+            env: { ...process.env, GRID_GIT_ORIGIN: dir }, windowsHide: true, timeout: 10000, signal
+        }, error => resolve(!error));
+    });
+    requireState(local && path.normalize(await fs.realpath(dir)).toLowerCase() === dir.replace(/\\$/, '').toLowerCase(),
+        'Choose a local Git origin on a fixed drive without links, aliases or junctions');
+}
+
 async function remoteSource(files, run, target) {
     if (!files.has('config')) return null;
     await fs.writeFile(path.join(target, 'source-config'), files.get('config'));
@@ -249,7 +288,8 @@ async function remoteSource(files, run, target) {
         const url = new URL(value);
         if (url.username || url.password || url.search || url.hash) return null;
         if (url.protocol === 'https:' && !url.port) return url.href;
-        if (url.protocol === 'file:' && !url.hostname && process.platform !== 'win32') {
+        if (url.protocol === 'file:' && !url.hostname) {
+            if (process.platform === 'win32') return windowsFileOrigin(value);
             const dir = fileURLToPath(url);
             return pathToFileURL(await fs.realpath(dir)).href;
         }
@@ -352,9 +392,14 @@ export async function snapshotRepository(folder, {
         }
         const approved = new Map();
         const authorize = async (kind, count) => {
-            if (approved.has(kind)) return approved.get(kind);
-            const remote = await remoteSource(files, run, target);
-            if (!remote || !current() || !await allowFetch({ remote, kind, count }) || !current()) return null;
+            const remote = approved.get(kind) || await remoteSource(files, run, target);
+            if (!remote || !current()) return null;
+            if (!approved.has(kind) && !await allowFetch({ remote, kind, count })) return null;
+            if (!current()) return null;
+            if (process.platform === 'win32' && remote.startsWith('file:')) {
+                await checkWindowsOrigin(remote, signal);
+                if (!current()) return null;
+            }
             approved.set(kind, remote);
             return remote;
         };

@@ -1066,3 +1066,67 @@ test('replacing a Prefab from an import keeps the incoming parent after the revi
     assert.equal(local.manager.get(made.id).name, 'Changed elsewhere');
     assert.equal((await local.history.exportRepository(made.id)).summary.preservesGit, true);
 });
+
+test('import approval cannot overwrite edits during confirmation or Git preflight', async t => {
+    const { ObjectTemplatePane } = await import('../src/modules/core/inventory/ObjectTemplatePane.js');
+    for (const stage of ['confirm', 'preflight']) {
+        await t.test(stage, async t => {
+            const { harness, manager, history } = await createManager();
+            const { id } = await manager.createFromEntity(sourceEntity());
+            await promoteToGraph(manager, id, 'Backup');
+            const { bytes } = await history.exportRepository(id);
+            await promoteToGraph(manager, id, 'Before prompt');
+            let editedHead;
+            const edit = async () => {
+                await promoteToGraph(manager, id, 'Newer edit');
+                editedHead = history.getRefs(id).head;
+            };
+            const notices = [];
+            harness.modules.set('core.ui', { api: {
+                showNotification: message => notices.push(message),
+                confirm: async ({ title }) => {
+                    if (stage === 'confirm' && title.includes('Replace')) await edit();
+                    return true;
+                }
+            } });
+            if (stage === 'preflight') {
+                const original = history.store.preflightGitMerge.bind(history.store);
+                history.store.preflightGitMerge = async (...args) => {
+                    await original(...args);
+                    await edit();
+                };
+            }
+            const desktop = globalThis.gridDesktop;
+            t.after(() => {
+                if (desktop === undefined) delete globalThis.gridDesktop;
+                else globalThis.gridDesktop = desktop;
+            });
+            globalThis.gridDesktop = { importHistoryRepository: async () => ({ bytes, occupied: [], fetched: [] }) };
+            await new ObjectTemplatePane(harness.grid, manager)._importBackup(true);
+            assert.match(notices.at(-1), /changed while you were deciding/);
+            assert.equal(manager.get(id).nodes[0].data.name, 'Newer edit');
+            assert.equal(history.getRefs(id).head, editedHead);
+        });
+    }
+});
+
+test('legacy Prefab diffs include data and transforms across graph promotion without rewriting history', async () => {
+    const { manager, history } = await createManager();
+    const { id } = await manager.createFromEntity(sourceEntity());
+    const before = history.getRefs(id).head;
+    const next = structuredClone(manager.get(id));
+    next.data.color = 'blue';
+    next.data.scale = { x: 2, y: 2, z: 2 };
+    const { hash } = await history.record(next, 'Blue, twice as large');
+    const graph = manager._promoteLegacyDefinition(next);
+    const promoted = await history.record(graph, 'Linked');
+    for (const commit of [hash, promoted.hash]) {
+        const diff = await history.diffCommit(commit, before);
+        assert.deepEqual(diff.nodes.map(n => n.status), ['changed']);
+        const paths = diff.nodes[0].changes.map(c => c.path);
+        assert.ok(paths.includes('data.color'), paths.join(', '));
+        assert.ok(paths.includes('transform.scale.x'), paths.join(', '));
+    }
+    assert.deepEqual((await history.diffCommit(promoted.hash, hash)).nodes, []);
+    assert.equal((await history.definitionAt(before)).version, 1);
+});

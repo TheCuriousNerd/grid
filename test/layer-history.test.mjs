@@ -2375,7 +2375,7 @@ test('a backup opened beside its original can still take the original\'s later v
     const { hash } = await harness.manager.commitLayer(LAYER, { message: 'one' });
     await sendHistory(harness, harness);
     // The original stays loaded, so every object here needs an id of its own.
-    const opened = await harness.manager.forkLayer(null, { commit: hash });
+    const opened = await harness.manager.forkLayer(null, { commit: hash, snapshotOnly: true });
     harness.entities.get('lamp').position.x = 4;
     harness.entities.delete('door');
     harness.manager.layerEntities.get(LAYER).delete('door');
@@ -3333,4 +3333,45 @@ test('opening a detached backup leaves main and Git branch names intact in the n
     assert.equal(restored.head, first.hash);
     assert.equal(restored.detached, true);
     assert.deepEqual(restored.branches, { main: second.hash, 'feature/lighting+fog': first.hash });
+});
+
+test('a colliding backup stays intact until the user chooses a snapshot copy', async () => {
+    const here = createHarness();
+    await renamedOnABranch(here);
+    const { manager } = here;
+    const { head, importId } = await sendHistory(here, here);
+    const entries = manager.layerHistory.listIncoming();
+    const layers = [...manager.layerInfo.keys()];
+    assert.equal(entries.length, 2);
+    await assert.rejects(manager.forkLayer(null, { commit: head, importId }), { code: 'RESTORE_ID_COLLISION' });
+    assert.deepEqual([...manager.layerInfo.keys()], layers);
+    assert.deepEqual(manager.layerHistory.listIncoming(), entries);
+    const copy = await manager.forkLayer(null, { commit: head, importId, snapshotOnly: true });
+    assert.notEqual(manager.getLayerHistory(copy).head, head);
+    assert.deepEqual(manager.layerHistory.listIncoming(), entries);
+});
+
+test('a failed refs write removes the incomplete layer and allows a full retry', async () => {
+    const here = createHarness();
+    await renamedOnABranch(here);
+    const there = createHarness();
+    const { manager, grid } = there;
+    await manager.layerHistory.load();
+    const { head, importId } = await sendHistory(here, there);
+    const entries = manager.layerHistory.listIncoming();
+    const layers = [...manager.layerInfo.keys()];
+    const storage = grid.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    storage.saveFile = async (name, data) => name.startsWith('layer_versions_')
+        ? { success: false, error: 'refs write failed' } : save.call(storage, name, data);
+    await assert.rejects(manager.forkLayer(null, { commit: head, importId }), /refs write failed/);
+    assert.deepEqual([...manager.layerInfo.keys()], layers);
+    assert.deepEqual(Object.keys((await storage.readFile('space_state.json')).layers), layers.map(String));
+    assert.deepEqual(manager.layerHistory.listIncoming(), entries);
+    storage.saveFile = save;
+    const restored = await manager.forkLayer(null, { commit: head, importId });
+    const refs = manager.getLayerHistory(restored);
+    assert.equal(refs.head, head);
+    assert.equal(refs.branch, 'side');
+    assert.deepEqual(Object.keys(refs.branches).sort(), ['main', 'side']);
 });

@@ -176,6 +176,10 @@ export class PrefabHistoryManager {
     // A variant has no nodes of its own, so it is compared by what it amounts
     // to. Without its base, only its own changes can be listed.
     async _diff(before, after) {
+        // Compare legacy single-object records in the same node/transform
+        // coordinates as their first linked revision. Never rewrite a commit.
+        if (before?.version === 1) before = this.templates._promoteLegacyDefinition(before);
+        if (after?.version === 1) after = this.templates._promoteLegacyDefinition(after);
         const [old, now] = [before && await this._effective(before), await this._effective(after)];
         return now && (old || !before)
             ? diffPrefabDefinitions(old, now)
@@ -245,7 +249,7 @@ export class PrefabHistoryManager {
      * revision on top of the current one, so nothing recorded is rewritten and
      * linked instances reconcile through their ordinary path.
      */
-    async revert(definitionId, commitHash, { incoming = false, importId } = {}) {
+    async revert(definitionId, commitHash, { incoming = false, importId, assertCurrent } = {}) {
         const definition = this.templates?.get?.(definitionId);
         if (!definition) throw new Error('That Prefab is no longer available');
         if (!this.store.writable || (await this.store.inspectAccess(commitHash)).level !== 'full') {
@@ -257,7 +261,7 @@ export class PrefabHistoryManager {
             definition,
             restored,
             incoming ? `Imported ${commitHash.slice(0, 8)}` : `Reverted to ${commitHash.slice(0, 8)}`,
-            incoming ? commitHash : null, importId
+            incoming ? commitHash : null, importId, assertCurrent
         );
     }
 
@@ -447,9 +451,10 @@ export class PrefabHistoryManager {
     // Normalization is the gate: a merged graph that is no longer a legal
     // Prefab is rejected here rather than stored. Both the version-1 legacy
     // shape and the version-2 graph are accepted, because a library holds both.
-    async _replaceDefinition(definition, next, message, incomingHead = null, importId) {
+    async _replaceDefinition(definition, next, message, incomingHead = null, importId, assertCurrent) {
         if (!this.store.writable) throw new Error('This Prefab history is read-only');
         if (incomingHead) await this.store.preflightGitMerge(definition.id, incomingHead, importId);
+        assertCurrent?.();
         const index = this.templates.templates.indexOf(definition);
         if (index < 0) return false;
         // The version-1 shape names no author, so it is always this profile's.

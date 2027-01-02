@@ -950,13 +950,22 @@ export class ObjectTemplateManager {
     async createFromEntity(entity, name = null, options = {}) {
         const owner = this._currentPublicKey();
         const included = [];
+        const selection = Array.isArray(entity) ? entity : null;
+        const selectionCurrent = () => {
+            const entities = this.grid.modules.get('core.entities')?.api;
+            const active = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            return selection.every(member => entities?.get?.(member.id) === member
+                && (!(active instanceof Set) || active.has(member.id)));
+        };
         const current = () => this.loaded && this._currentPublicKey() === owner &&
+            (!selection || selectionCurrent()) &&
             !options.signal?.aborted && options.isCurrent?.() !== false &&
             included.every(member => this._canCopyForCapture(member));
         const assertCurrent = () => { if (!current()) throw new Error('Prefab capture was cancelled because its context changed'); };
         assertCurrent();
-        const template = this._captureDefinition(entity, name, {
+        const template = this._captureDefinition(selection ? selection[0] : entity, name, {
             includedOut: included,
+            selection,
             validateEntity: member => {
                 if (!this._canCopyForCapture(member)) throw new Error('Cannot capture Prefab: copy permission is required for every included object');
             }
@@ -1299,7 +1308,7 @@ export class ObjectTemplateManager {
     // `includedOut` collects the live entities the definition was captured
     // from, in capture order, so the caller can render a preview of exactly
     // what it stored (attachment children included, exclusions left out).
-    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null } = {}) {
+    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null, selection = null } = {}) {
         if (!canCreateObjectTemplate(rootEntity)) {
             throw new Error('This object type cannot be saved as a Prefab');
         }
@@ -1307,11 +1316,32 @@ export class ObjectTemplateManager {
         const spacesApi = this.grid.modules.get('core.spaces')?.api;
         const componentsApi = this.grid.modules.get('core.components')?.api;
         const activeIds = spacesApi?.getActiveEntityIds?.();
-        const all = entitiesApi?.getAll?.() || [rootEntity];
+        // A drag selection is exact. Keep selected hierarchies, and attach
+        // independent roots to the clicked object's highest selected parent
+        // in the saved graph only. Never reparent live objects.
+        const all = selection || entitiesApi?.getAll?.() || [rootEntity];
+        const joined = new Set();
+        if (selection) {
+            const byId = new Map(selection.map(entity => [entity.id, entity]));
+            const parentOf = entity => byId.get(getParentAttachmentComponent(entity)?.properties?.parentObjectId);
+            const chain = new Set();
+            while (parentOf(rootEntity)) {
+                if (chain.has(rootEntity)) throw new Error('Cannot save a Prefab from an attachment cycle');
+                chain.add(rootEntity);
+                rootEntity = parentOf(rootEntity);
+            }
+            for (const member of selection) {
+                if (!canCreateObjectTemplate(member) || (activeIds instanceof Set && !activeIds.has(member.id))) {
+                    throw new Error('Every selected object must be eligible and in the active layer');
+                }
+                if (member !== rootEntity && !parentOf(member)) joined.add(member.id);
+            }
+        }
         const childrenByParent = new Map();
         for (const candidate of all) {
             const attachment = getParentAttachmentComponent(candidate);
-            const parentId = String(attachment?.properties?.parentObjectId || '').trim();
+            const parentId = joined.has(candidate.id) ? rootEntity.id
+                : String(attachment?.properties?.parentObjectId || '').trim();
             if (!parentId) continue;
             if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
             childrenByParent.get(parentId).push(candidate);
@@ -1377,6 +1407,9 @@ export class ObjectTemplateManager {
                 pending.push({ entity: children[index], parentId: id });
             }
         }
+        if (selection && included.length !== selection.length) {
+            throw new Error('Cannot save every selected object. Check for attachment cycles.');
+        }
         if (Array.isArray(includedOut)) includedOut.push(...included);
 
         const rootAttachment = getParentAttachmentComponent(rootEntity);
@@ -1409,7 +1442,7 @@ export class ObjectTemplateManager {
             const worldResult = resolveAttachmentWorldMatrix(entity, entitiesApi, {
                 worldMatrixCache: worldMatrixByObjectId
             });
-            if (worldResult.error && parentObjectId) {
+            if (worldResult.error && (selection || parentObjectId)) {
                 throw new Error(`Cannot capture '${entity.data?.name || objectId}': ${worldResult.error}`);
             }
             const worldMatrix = worldResult.matrix;
@@ -1419,6 +1452,14 @@ export class ObjectTemplateManager {
                 : worldMatrix;
             const nodeId = nodeIdByObjectId.get(objectId);
             const data = sanitizeEntityData(entity, { includeTransform: false });
+            if (joined.has(objectId)) {
+                const { properties, error } = attachmentPropertiesForLocalMatrix(parentObjectId, localMatrix);
+                if (error) throw new Error(error);
+                data.components = (data.components || []).filter(c => c?.type !== 'parent-attachment');
+                data.components.push({
+                    id: freshId('component'), type: 'parent-attachment', version: 1, enabled: true, properties
+                });
+            }
             if (nodeId === 'node-1' && Array.isArray(data.components)) {
                 data.components = data.components.filter((component) =>
                     component?.type !== 'parent-attachment');
@@ -1458,7 +1499,7 @@ export class ObjectTemplateManager {
             });
         }
         const now = Date.now();
-        const fallbackName = capturedEntityName(rootEntity);
+        const fallbackName = selection ? `${capturedEntityName(rootEntity)} group` : capturedEntityName(rootEntity);
         return normalizePrefabDefinition({
             version: PREFAB_DEFINITION_VERSION,
             id: freshId('prefab'),
