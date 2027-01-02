@@ -17,8 +17,9 @@ the second finger keeps holding the object; lifting the original dragging
 finger drops it. A remaining pinch finger stays idle until lifted.
 
 In **Flatland**, a fresh two-finger gesture keeps the existing anchored pan and
-zoom: the midpoint moves the canvas and the spacing zooms around it. An active
-object carry uses the distance control above instead. A drawing stroke stays
+zoom: the midpoint moves the canvas and the spacing zooms around it. During
+an object carry, a second finger zooms the canvas around the pinch and the object
+keeps its height. A drawing stroke stays
 with its original finger and does not turn into a pinch.
 
 ## Windows

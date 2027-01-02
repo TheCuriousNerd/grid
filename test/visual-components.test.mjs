@@ -240,6 +240,8 @@ test('canvas text sizes the sign for all wrapped lines at the minimum font size'
     assert.equal(draws.map(line => line.value).join(''), text);
     assert.equal(component.properties.fontSize, 8);
     assert.ok(draws.length > 1);
+    assert.equal(sign.material.polygonOffset, true, 'words win against the coplanar surface they sit on');
+    assert.ok(sign.material.polygonOffsetFactor < 0 && sign.material.polygonOffsetUnits < 0);
 });
 
 test('a fitted sign grows with its text and keeps its lower edge still', t => {

@@ -150,6 +150,14 @@ object height, rotation, or media/model type. Exact-Z ties use ascending entity
 ID, with the later ID on top. Hierarchy roots use their actual world anchors.
 Ground-policy surfaces retain ordinary floor depth behind presented objects.
 
+A drawing's anchor is the first point the pen touched, so the anchor alone would
+let the direction of a stroke decide whether it can be seen. Each new drawing
+therefore saves a `strokeOrder` one higher than the drawings already loaded. A
+drawing that meets an older one is lifted to that drawing's level and covers it.
+The lift compares ink and visible fills in X/Z, within the same Flatland order,
+and is never saved. Drawings that do not meet, drawings saved before
+`strokeOrder` existed, and all other objects keep the anchor rule.
+
 Viewer-local material copies map each object's projected geometry into a
 separate bounded clip-depth band. Internal model depth remains ordered within
 its band, and geometry, lighting and shadow transforms remain unchanged.
@@ -162,6 +170,9 @@ Flatland Rotate mode and middle-drag rotation turn around world Y using
 horizontal movement. Vertical movement and Alt do not introduce hidden pitch
 or roll; Shift in Rotate mode snaps the planar turn to 15-degree increments.
 Free Transform uses X/Z translation, Y rotation and local width/height scaling.
+Dragging an object keeps its exact height, including while snapping. The wheel
+zooms the canvas under the cursor during a drag, and a second finger does the
+same on touch, because there is no carry distance to change from overhead.
 Hold Shift while scaling to preserve the proportions at the start of the drag.
 Release Shift during the drag to return to the selected axes.
 The Y rotation ring uses planar angular motion, independent of camera altitude,
@@ -303,6 +314,11 @@ authored placement scale and therefore persists and synchronizes normally.
 Restore, replication, undo, and duplication do not reapply it. Multi-object
 Prefab placement scales both object sizes and offsets around the root so the
 layout remains proportional.
+
+Shapes added from the canvas menu line up with the grid instead of facing the
+viewer, and rest on the clicked ground at whatever size they receive. Planes lie
+0.005 units above it, just under the plane that ink and text use. An Empty Object is squared but keeps its usual
+height. Shapes added in the 3D view still face the viewer.
 
 A later Flatland-specific editing pass may further adapt the tools as follows:
 

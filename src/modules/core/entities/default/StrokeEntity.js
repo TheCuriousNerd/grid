@@ -1,5 +1,6 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import * as THREE from 'three';
+import { FILL_DEPTH, INK_DEPTH } from '../../../../core/surfaceDepth.js';
 import { flatlandSourceMaterial } from '../../../../core/FlatlandDepth.js';
 import { Entity } from '../Entity.js';
 
@@ -148,7 +149,7 @@ export class StrokeEntity extends Entity {
         const geometry = new THREE.BufferGeometry().setFromPoints(points);
         geometry.setIndex(faces.flat());
         const material = flatlandSourceMaterial(this.mesh.material).clone();
-        material.polygonOffset = false;
+        Object.assign(material, FILL_DEPTH);
         const fill = this.fillMesh = new THREE.Mesh(geometry, material);
         fill.layers.mask = this.mesh.layers.mask;
         fill.userData.entityId = this.id;
@@ -212,9 +213,7 @@ export class StrokeEntity extends Entity {
         this.mesh = new THREE.Mesh(createStrokeGeometry(this.data), new THREE.MeshBasicMaterial({
             color: /^#[0-9a-f]{6}$/i.test(this.data.color) ? this.data.color : '#ffcc00',
             side: THREE.DoubleSide,
-            polygonOffset: true,
-            polygonOffsetFactor: -1,
-            polygonOffsetUnits: -1
+            ...(this.data.strokeRegion === true ? FILL_DEPTH : INK_DEPTH)
         }));
         this.mesh.position.copy(this.position);
         this.mesh.rotation.copy(this.rotation);

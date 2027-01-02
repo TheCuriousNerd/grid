@@ -69,7 +69,10 @@ last shape. Right-click either grouped button, click its corner or press
 Down Arrow while focused to choose an option. Line stays separate.
 
 - **Text** opens an inline editor at the click. Enter or clicking away saves
-  a Text Sign. Shift+Enter adds a line and Escape cancels.
+  a Text Sign. Shift+Enter adds a line and Escape cancels. Click existing text
+  with the tool, or double-click canvas text with any selection tool, to edit its
+  words in place. Canvas text keeps its letter size; a sign sized by hand keeps
+  its width and height. An authored double-click interaction takes priority.
 - **Ink color** in either the toolbar or Drawing Tools offers Spectrum, Wheel
   and Swatches views. Grid remembers the last view for this profile. Enter a
   six-digit hex color for precision. Escape restores the starting color.
@@ -102,6 +105,10 @@ saved 3D choice returns with the 3D view. Camera distance is hidden while the
 floor is the surface. From a perspective camera a ray can miss the floor (the
 sky) or meet it near the horizon; samples beyond 250 world units are skipped,
 and a press with no usable floor point does not start a stroke.
+
+Fills, ink and text on one plane use the fixed depth steps in
+`src/core/surfaceDepth.js`, so text stays readable over ink, and ink over fills,
+from any 3D camera angle.
 
 The Pointer Tools window is deliberately small: one block per mouse button
 with its live status, the Select/Menu–Draw switch, and option chips (Click

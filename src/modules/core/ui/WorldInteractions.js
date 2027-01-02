@@ -2,6 +2,7 @@
 import { pdfFallbackBlob } from '../files/pdfSource.js';
 import { mountPdfView } from './PdfView.js';
 import { drawingRegion, matchingInk } from './DrawingRegion.js';
+import { canvasTextName, rewrittenTextProperties } from './CanvasText.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
@@ -101,6 +102,14 @@ import { enableNumberScrub } from './NumberScrub.js';
 import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
+// Distance from each shape's center to its lowest point at scale 1.
+const SHAPE_FLOOR_OFFSETS = Object.freeze({
+    'core:cube': 0.5, 'core:sphere': 0.5, 'core:pyramid': 0.5, 'core:cylinder': 0.5,
+    'core:plane': 0, 'core:capsule': 0.65, 'core:torus': 0.63
+});
+// A flat shape lies above the grid and below ink, which is drawn at 0.01, so
+// neither flickers against it in 3D.
+const FLAT_SHAPE_LIFT = 0.005;
 const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
 // Change per pixel when dragging a Position, Rotation, or Scale number.
@@ -1856,6 +1865,76 @@ export class WorldInteractions {
         };
         apply(false);
         this.history.push({label:'recolor drawing', undo:()=>apply(true), redo:()=>apply(false)});
+    }
+
+    /** The Text / Sign under a screen point, if it is the frontmost surface. */
+    textAt(x, y) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || this._destroyed) return null;
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        setLayerAwareRaycasterFromCamera(ray, new THREE.Vector2(
+            (x - rect.left) / rect.width * 2 - 1, 1 - (y - rect.top) / rect.height * 2
+        ), camera);
+        const targets = [];
+        scene.scene.traverseVisible(object => {
+            if (object.isMesh && object.userData.entityId && object.material?.visible !== false) targets.push(object);
+        });
+        const hits = ray.intersectObjects(targets, false);
+        return this._textTarget((scene._sortFlatlandIntersections?.(hits) || hits)[0]?.object);
+    }
+
+    _textTarget(object) {
+        const entity = this._getActiveEntity(object?.userData?.entityId);
+        const component = object?.userData?.componentId && entity?.data.components?.find(item =>
+            item.id === object.userData.componentId && item.type === 'text-sign');
+        return component ? { entity, component, object } : null;
+    }
+
+    /** Open the canvas text editor on existing words. */
+    editText({ entity, component, object }) {
+        if (!this.pointerTools || this.history.busy || this.history.mutating) return false;
+        if (!this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.('You cannot edit this text', 2500);
+            return false;
+        }
+        const text = String(component.properties?.text ?? '');
+        return this.pointerTools.openText(object, component.properties, next =>
+            this._rewriteText(entity.id, component.id, text, next));
+    }
+
+    _rewriteText(id, componentId, previous, text) {
+        const target = { kind: 'object', id };
+        const components = () => this.grid.modules.get('core.components')?.api;
+        const notify = message => this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 2500);
+        const entity = this._getActiveEntity(id);
+        const properties = entity?.data.components?.find(item => item.id === componentId)?.properties;
+        if (!properties || String(properties.text ?? '') !== previous) {
+            notify('This text changed while you were editing it');
+            return;
+        }
+        const after = rewrittenTextProperties(properties, text);
+        const before = Object.fromEntries(Object.keys(after).map(key => [key, properties[key]]));
+        // Canvas text is named after its words; a name chosen by hand stays.
+        const renames = entity.data.name === canvasTextName(previous);
+        let expectedRevision = components()?.getComponentRevision(target);
+        if (!expectedRevision) return;
+        const apply = async updates => {
+            const live = this._getActiveEntity(id);
+            if (!live || !this._canLocally('entity:modify', live.data.owner, live.data.mutationAccess)
+                || !await components()?.setComponentProperties(target, componentId, updates, { expectedRevision })) {
+                throw new Error('Text is no longer editable');
+            }
+            expectedRevision = components()?.getComponentRevision(target);
+            if (renames) this._applyRename(live, canvasTextName(updates.text));
+        };
+        this.history.runMutation(async () => {
+            await apply(after);
+            if (!this._destroyed && this._getActiveEntity(id)) this.history.push({
+                label: 'edit text', undo: () => apply(before), redo: () => apply(after)
+            });
+        }).catch(error => notify(error.message));
     }
 
     _paintText(id, componentId, before, after) {
@@ -3782,6 +3861,15 @@ export class WorldInteractions {
             this._onFileDoubleClick(entity);
             return;
         }
+        // An object without a shape of its own has an invisible pick box, which
+        // can be hit in front of its words.
+        const text = entity.type === 'core:group'
+            ? this._textTarget(object) || this.textAt(data.screenX, data.screenY) : null;
+        if (text?.entity === entity && this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)) {
+            data.handled = true;
+            this.editText(text);
+            return;
+        }
         if (typeof entity.onInteract === 'function') {
             data.handled = true;
             entity.onInteract({ type: 'dblclick' });
@@ -3899,8 +3987,18 @@ export class WorldInteractions {
 
     async _spawn(type, point) {
         const position = { x: point.x, y: point.y + 0.5, z: point.z };
-        if (type === 'core:group') return this.spawnEntityFromData(type, { ...emptyObjectHelperData(), position });
-        return await this.spawnEntity(type, position);
+        const data = type === 'core:group' ? { ...emptyObjectHelperData(), position } : { position };
+        const scene = this.grid.modules.get('core.scene')?.api;
+        if (scene?.isFlatlandPresentationActive?.() === true) {
+            // Facing the viewer reads as a crooked angle from overhead, and the
+            // larger canvas size would push a fixed height into the floor.
+            data.rotation = { x: 0, y: 0, z: 0 };
+            const rest = SHAPE_FLOOR_OFFSETS[type];
+            if (rest !== undefined) {
+                position.y = point.y + Math.max(FLAT_SHAPE_LIFT, rest * (scene.getPlacementScaleMultiplier?.() ?? 1));
+            }
+        }
+        return await this.spawnEntityFromData(type, data, 'spawn');
     }
 
     async spawnEntity(type, position) {
@@ -8874,7 +8972,7 @@ export class WorldInteractions {
             grabPoint,
             undoBefore: null,
             rotating: false,
-            distance: activeCamera.position.distanceTo(grabPoint),
+            distance: this._carryDistance(activeCamera, grabPoint),
             camYaw: this._cameraYaw(activeCamera),
             startX: screenX,
             startY: screenY,
@@ -8890,6 +8988,18 @@ export class WorldInteractions {
         window.addEventListener('mouseup', this._onDragMouseUp, true);
         window.addEventListener('wheel', this._onDragWheel, { passive: false });
         window.addEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    // Perspective rays fan out from the camera; orthographic rays all run
+    // along the view direction, so only the depth along it is the distance.
+    _carryDistance(camera, point) {
+        if (!camera.isOrthographicCamera) return camera.position.distanceTo(point);
+        const direction = camera.getWorldDirection(new THREE.Vector3());
+        return point.clone().sub(camera.position).dot(direction);
+    }
+
+    _isFlatlandCarry() {
+        return this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true;
     }
 
     _activateDrag() {
@@ -8998,6 +9108,12 @@ export class WorldInteractions {
         if (!drag) return;
         event.preventDefault();
 
+        if (this._isFlatlandCarry()) {
+            this.grid.modules.get('core.scene').zoomCanvasDuringCarry?.(event);
+            if (drag.active) this._updateDragPosition();
+            return;
+        }
+
         this._activateDrag();
         // Scroll up pushes the object away, scroll down pulls it closer.
         drag.distance = Math.min(60, Math.max(1, drag.distance * Math.exp(-event.deltaY * 0.001)));
@@ -9023,6 +9139,7 @@ export class WorldInteractions {
         const anchor = ray.origin.clone().addScaledVector(ray.direction, drag.distance);
         const yAxis = new THREE.Vector3(0, 1, 0);
         const yawRotation = new THREE.Quaternion().setFromAxisAngle(yAxis, deltaYaw);
+        const flatland = this._isFlatlandCarry();
         for (const member of drag.members) {
             if (deltaYaw !== 0) {
                 // Apply camera-follow yaw in world space. Incrementing the
@@ -9047,6 +9164,9 @@ export class WorldInteractions {
                     Math.round(member.entity.position.z / SNAP_POSITION) * SNAP_POSITION
                 );
             }
+            // Height is invisible from overhead, so a canvas drag keeps it
+            // exactly, through snapping and uneven ground under the viewer.
+            if (flatland && member.original) member.entity.position.y = member.original.y;
         }
 
         this._previewTransformEdit(drag.undoBefore);

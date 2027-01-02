@@ -1165,7 +1165,7 @@ test('shape gestures replace previews and text places a floor-facing sign', t =>
     }
     const handlers = {};
     const editor = {
-        style:{}, setAttribute(){}, focus(){}, remove(){}, getBoundingClientRect:()=>({width:112,height:34}),
+        style:{}, setAttribute(){}, focus(){}, select(){}, remove(){}, getBoundingClientRect:()=>({width:112,height:34}),
         addEventListener(key,fn){ handlers[key] = fn; }
     };
     document.body = {append(element){ assert.equal(element, editor); }};
@@ -1188,6 +1188,29 @@ test('shape gestures replace previews and text places a floor-facing sign', t =>
     const [type, data] = placements.at(-1);
     assert.equal(type,'core:group');
     assert.equal(data.components[0].properties.text,'Note');
+    assert.deepEqual(placements.slice(0,2).map(([,drawn])=>drawn.strokeOrder),[1,2]);
+
+    // The tool edits words already under the pointer instead of covering them.
+    const sign = new THREE.Object3D(), edits = [];
+    sign.position.set(2,0,0);
+    sign.updateMatrixWorld();
+    tools.interactions.textAt = (x,y) => { assert.deepEqual([x,y],[400,300]); return sign; };
+    tools.interactions.editText = object => tools.openText(object,{text:'Note',color:'#112233'},text=>edits.push(text));
+    const reopen = () => { tools.begin(event()); tools.release(event()); };
+    reopen();
+    assert.deepEqual([editor.value,sign.visible],['Note',false]);
+    assert.match(editor.style.cssText,/left:600px;top:300(\.0\d*)?px.*color:#112233/s);
+    editor.value = 'Notes';
+    key('Enter');
+    assert.equal(sign.visible,true);
+    reopen();
+    editor.value = 'Lost';
+    key('Escape');
+    reopen();
+    tools.cancel();
+    assert.equal(sign.visible,true);
+    assert.deepEqual(edits,['Notes']);
+    assert.equal(placements.length,3);
     assert.ok(Math.abs(data.rotation.x + Math.PI/2) < 1e-8);
 });
 

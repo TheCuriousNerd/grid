@@ -600,7 +600,7 @@ const BUILT_IN_HELP_PAGES = [
                     right-click menus, same as Move mode.</li>
             </ul>
             <p>In <strong>Flatland</strong>, a fresh two-finger gesture keeps its anchored canvas pan
-                and zoom. An active object carry uses the distance control above instead. Drawing stays
+                and zoom. Pinching while you carry an object zooms the canvas too. Drawing stays
                 with its original finger, and <strong>Move</strong> keeps its joystick and look controls.</p>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
@@ -964,7 +964,10 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Selecting &amp; duplicating</h3>
             <ul>
                 <li><strong>Move directly</strong> — left-drag an object. Use the mouse wheel while carrying it
-                    to change its distance from you; hold <kbd>SHIFT</kbd> to snap.</li>
+                    to change its distance from you; hold <kbd>SHIFT</kbd> to snap. In Flatland the object keeps
+                    its height and the wheel zooms the canvas.</li>
+                <li><strong>Edit canvas text</strong> — double-click it, or click it with the <strong>Text</strong>
+                    tool. <kbd>ENTER</kbd> saves and <kbd>ESC</kbd> cancels.</li>
                 <li><strong>Box-select</strong> — left-drag on empty space. Hold <kbd>SHIFT</kbd> to add or remove
                     objects from the current selection. Drag any selected, unlocked object to move the eligible
                     members of the group.</li>
