@@ -2007,7 +2007,7 @@ test('a partial checkout fetches only with consent, detects concurrent updates a
         const initial = packs();
         await assert.rejects(snapshotRepository(clone), /needs more Git objects/);
         if (process.platform === 'win32') {
-            const junction = path.join(path.dirname(repo), 'linked origin');
+            const junction = path.join(fs.realpathSync.native(path.dirname(repo)), 'linked origin');
             fs.symlinkSync(repo, junction, 'junction');
             const origin = git(clone, 'remote', 'get-url', 'origin');
             git(clone, 'remote', 'set-url', 'origin', pathToFileURL(junction).href);
@@ -2056,14 +2056,20 @@ test('real Git LFS transfer to a local origin and back keeps Git commits and the
         git(out, 'lfs', 'fsck', '--pointers');
         const remote = path.join(path.dirname(repo), 'remote.git');
         git(repo, 'init', '-q', '--bare', remote);
-        git(out, 'remote', 'add', 'origin', pathToFileURL(remote).href);
+        // Windows TEMP can contain an 8.3 alias. Use the real directory
+        // spelling for the approved endpoint, as in the partial clone test.
+        const origin = pathToFileURL(fs.realpathSync.native(remote)).href;
+        git(out, 'remote', 'add', 'origin', origin);
         git(out, 'lfs', 'push', '--all', 'origin');
         git(out, 'push', '-q', 'origin', 'main');
         const file = path.join(out, '.git', lfsPath(hash));
         fs.unlinkSync(file);
         const offline = await snapshotRepository(out);
         assert.deepEqual((await (await createStore()).store.importRepository(offline.bytes)).missingLfs, [hash]);
-        const result = await snapshotRepository(out, { allowFetch: async ({ kind, count }) => kind === 'Git LFS' && count === 1 });
+        const result = await snapshotRepository(out, { allowFetch: async ({ kind, count, remote }) => {
+            assert.equal(remote, origin);
+            return kind === 'Git LFS' && count === 1;
+        } });
         assert.deepEqual(result.fetched, ['Git LFS']);
         assert.equal(fs.existsSync(file), false);
         const restored = await createStore();
