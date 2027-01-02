@@ -1130,3 +1130,41 @@ test('legacy Prefab diffs include data and transforms across graph promotion wit
     assert.deepEqual((await history.diffCommit(promoted.hash, hash)).nodes, []);
     assert.equal((await history.definitionAt(before)).version, 1);
 });
+
+test('applying an override records its exact revision even when another edit overlaps the save', async () => {
+    const { harness, manager, history } = await createManager();
+    const live = installWorld(harness);
+    const { id } = await manager.createFromEntity(sourceEntity());
+    const instance = await manager.instantiateLinked(id, { x: 1, y: 0, z: 0 });
+    const previous = manager.get(id).revision;
+    live.get(instance.id).data.color = 'blue';
+    let command;
+    harness.modules.get('core.ui').api.registerUndo = entry => {
+        if (entry.label === 'apply prefab override') command = entry;
+    };
+    const storage = harness.modules.get('core.storage').api;
+    const save = storage.saveFile;
+    let edit;
+    storage.saveFile = async (name, value) => {
+        if (name.startsWith('object_templates_') && !edit) {
+            edit = manager.reviseDefinition(id, [
+                { nodeId: 'node-1', path: ['data', 'color'], value: 'red' }
+            ]);
+        }
+        return save(name, value);
+    };
+    assert.equal(await manager.applyInstance(instance.id), true);
+    await edit;
+    const [later, applied] = await history.listCommits(id);
+    assert.equal(applied.message, 'Applied instance overrides');
+    assert.equal(applied.worldRevision, previous + 1);
+    assert.equal((await history.definitionAt(applied.hash)).nodes[0].data.color, 'blue');
+    assert.equal(later.worldRevision, previous + 2);
+    assert.equal((await history.definitionAt(later.hash)).nodes[0].data.color, 'red');
+    await command.undo();
+    await command.redo();
+    const [redo, undo] = await history.listCommits(id);
+    assert.equal(undo.message, 'Undid instance overrides');
+    assert.equal(redo.message, 'Reapplied instance overrides');
+    assert.equal((await history.definitionAt(redo.hash)).nodes[0].data.color, 'blue');
+});

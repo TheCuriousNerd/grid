@@ -102,7 +102,7 @@ test('identity proof excludes private fields and local-only profile metadata', a
     assert.doesNotMatch(JSON.stringify(sent), /Secret/);
 });
 
-test('presence restricts friends, pose, gaze, voice and layer details per verified recipient', async () => {
+test('presence restricts friends, pose, gaze, voice and layer details per verified recipient', async t => {
     const { net, policy, grid, packets, modules } = fixture();
     const pm = new PresenceManager(grid);
     pm.localPresence = { publicKey: 'self' };
@@ -115,7 +115,8 @@ test('presence restricts friends, pose, gaze, voice and layer details per verifi
     const send = () => pm._sendPresence(modules['core.network'], payload, true);
     send();
     assert.equal(packets.length, 0);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    // The asynchronous room digest gates shared pose and gaze.
+    await t.waitFor(() => assert.ok(pm._roomHint()), { timeout: 5000 });
     net.discoverable = true;
     pm._matches.set('friend','room');
     pm.remotePresences.set('friend',{roomHint:'room'});
