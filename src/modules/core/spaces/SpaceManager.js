@@ -2470,9 +2470,11 @@ export class SpaceManager {
     _historyReplacementGuard(layerId) {
         const capture = () => JSON.stringify(this._snapshotLayer(layerId));
         const state = capture();
-        const head = this.layerHistory.getLayerRefs(layerId)?.head;
+        // The first safety checkpoint creates refs without advancing HEAD.
+        const currentHead = () => this.layerHistory.getLayerRefs(layerId)?.head ?? null;
+        const head = currentHead();
         return (expected = head) => head === expected
-            && this.layerHistory.getLayerRefs(layerId)?.head === head && capture() === state;
+            && currentHead() === head && capture() === state;
     }
 
     // git-revert semantics: the world moves back, history moves forward. The

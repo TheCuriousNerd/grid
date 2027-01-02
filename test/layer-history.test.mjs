@@ -3717,3 +3717,23 @@ test('restoring a deleted object rechecks authority after construction', async (
     assert.equal(manager.layerEntities.get(LAYER).has(cube.id), false);
     assert.equal(harness.signedBroadcasts.length, sent);
 });
+
+test('the first safety checkpoint keeps an empty history eligible for a forced restore', async () => {
+    for (const action of ['checkoutLayerHistory', 'revertLayerToCommit']) {
+        const harness = createHarness();
+        const { manager } = harness;
+        const store = manager.layerHistory;
+        await store.load();
+        const cube = harness.addEntity(makeEntity('cube-1'));
+        const first = await manager.commitLayer(LAYER, { message: 'original' });
+        const { bytes } = await store.exportRepository(LAYER);
+        await store.dropLayer(LAYER);
+        await store.importRepository(bytes);
+        assert.equal(store.getLayerRefs(LAYER), null);
+        cube.position.x = 42;
+        const result = await manager[action](LAYER, first.hash, { force: true });
+        assert.ok(action === 'checkoutLayerHistory' ? result.ok : result, action);
+        assert.equal(harness.entities.get(cube.id).position.x, 0);
+        assert.ok(store.getLayerRefs(LAYER).checkpoints.length);
+    }
+});
