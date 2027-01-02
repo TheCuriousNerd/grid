@@ -1970,8 +1970,10 @@ test('linked and sparse checkout imports use the selected HEAD and ignore the in
         git(linked, 'add', 'unsaved.txt');
         const status = git(linked, 'status', '--porcelain');
         await assert.rejects(snapshotRepository(linked), /not granted/);
+        // Windows TEMP may use an 8.3 alias. Git writes the expanded path.
+        const common = await fs.promises.realpath(path.join(repo, '.git'));
         const result = await snapshotRepository(linked, { allowShared: async folder => {
-            assert.equal(folder, fs.realpathSync(path.join(repo, '.git')));
+            assert.equal(folder, common);
             return true;
         } });
         assert.equal(result.linked, true);
@@ -1985,7 +1987,7 @@ test('linked and sparse checkout imports use the selected HEAD and ignore the in
         assert.equal(git(out, 'ls-files', 'unsaved.txt'), '');
         assert.equal(git(linked, 'status', '--porcelain'), status);
         assert.equal(git(out, 'fsck', '--strict', '--full'), '');
-        fs.writeFileSync(path.join(linked, '.git'), 'gitdir: ' + path.join(fs.realpathSync(repo), '.git', 'worktrees', 'absent'));
+        fs.writeFileSync(path.join(linked, '.git'), 'gitdir: ' + path.join(common, 'worktrees', 'absent'));
         await assert.rejects(snapshotRepository(linked, { allowShared: async () => true }), /incomplete/);
     });
 
