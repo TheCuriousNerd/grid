@@ -2,6 +2,7 @@ import {
     formatDiffValue,
     summarizeObjectDiff
 } from '../history/HistoryDiff.js';
+import { manageSvn, publishSvnVersion, reviewSvnConflicts } from './SvnReview.js';
 import { describeConflict } from '../history/HistoryMerge.js';
 import {
     importHistoryBackup,
@@ -542,6 +543,15 @@ export class LayerHistoryWindow {
         }
         if (refs.canRevert) {
             bar.appendChild(this._smallButton('Import…', () => this._importBackup()));
+            if (refs.head && globalThis.gridDesktop?.prepareSvnPublish) {
+                bar.appendChild(this._smallButton('Manage SVN…', () =>
+                    manageSvn(this.grid, this._lifecycle.signal, () => this.spaces.api.layerSvnStatus(layerId))));
+                bar.appendChild(this._smallButton('Publish to SVN…', () =>
+                    publishSvnVersion(this.grid, this._lifecycle.signal, (...args) => api.publishLayerSvn(layerId, ...args))));
+            }
+            if (globalThis.gridDesktop?.readSvnHistory) {
+                bar.appendChild(this._smallButton('Open SVN…', () => this._importBackup('svn')));
+            }
             if (globalThis.gridDesktop?.importHistoryRepository) {
                 bar.appendChild(this._smallButton('Open Git…', () => this._importBackup(true)));
             }
@@ -699,7 +709,7 @@ export class LayerHistoryWindow {
             const from = document.createElement('div');
             from.className = 'glh-commit-sub';
             from.textContent = [
-                'Git backup', entry.detached ? 'Detached HEAD' : entry.branch, shortHash(entry.head)
+                entry.svn ? 'SVN · examined r' + entry.svn.peg : 'Git backup', entry.detached ? 'Detached HEAD' : entry.branch, shortHash(entry.head)
             ].filter(Boolean).join(' · ');
             row.append(label, from);
 
@@ -793,13 +803,15 @@ export class LayerHistoryWindow {
             }
             if (result?.reason === 'conflicts') {
                 const before = await this._changeState(layerId, theirCommit);
-                const resolutions = await this._askConflictResolutions(root, result);
+                const signal = root._glhAbort?.signal || this._lifecycle.signal;
+                const resolutions = result.svn ? await reviewSvnConflicts(this.grid, result.conflicts, signal)
+                    : await this._askConflictResolutions(root, result);
                 if (!resolutions) {
                     setStatus(`${result.conflicts.length} conflict(s) — not merged`);
                     return;
                 }
                 if (!await this._stateStillCurrent(before, layerId, theirCommit, root)) return;
-                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions, allowUnrelated, ...scope });
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions, allowUnrelated, reviewedHead: result.ourHead, signal, ...scope });
             }
         } catch (error) {
             // A merge can reject rather than resolve — a failed refs write, for
@@ -906,7 +918,9 @@ export class LayerHistoryWindow {
 
         const sub = document.createElement('div');
         sub.className = 'glh-commit-sub';
-        const author = commit.source?.type === 'git'
+        const author = commit.source?.type === 'svn'
+            ? `SVN r${commit.source.revision} · ${commit.source.author || 'Unknown'} (unverified)`
+            : commit.source?.type === 'git'
             ? `${commit.source.author || 'Someone'}, in Git`
             : this._displayName(commit.authorPublicKey);
         const assistance = commit.source?.type === 'agent' ? ' · Agent-assisted' : '';

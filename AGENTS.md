@@ -1005,6 +1005,14 @@ owner-authoritative: only the active personal-layer owner with
 
 ### Layer history
 
+See [Subversion in Grid Desktop](docs/SVN.md) and run `npm run test:svn`
+for the desktop SVN bridge. Keep read, merge and publication approvals separate.
+Only the native host stages and submits a change. Preserve the operation
+journal across failures so recovery cannot silently repeat a commit.
+Check the previous path revision and the entire resulting Grid snapshot before
+saving a receipt. Management operations use the same window-bound approvals.
+The file cache never replaces a fresh SVN visibility check.
+
 Personal layers keep a durable commit history: a content-addressed DAG of
 entity/tree/commit objects in the existing blob store, with a per-identity index
 in `layer_versions_<key16>.json`. See

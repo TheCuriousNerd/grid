@@ -15,6 +15,7 @@ import {
     treeObject,
     versionSignaturePayload
 } from './History.js';
+import { prepareSvnImport } from './HistorySvn.js';
 import { captureContext, dependenciesOf } from './HistoryMetadata.js';
 import { originalEntityId } from './HistoryMerge.js';
 import { checkGitRefs, validGitBranch } from './GitFormat.js';
@@ -1598,6 +1599,7 @@ export class HistoryStore {
         const incoming = [...this.refs.incoming];
         incoming.unshift(...entries.map((entry) => ({
             head: entry.head,
+            ...(entry.svn ? { svn: entry.svn } : {}),
             label: String(entry.label || '').slice(0, 80),
             importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
             importId: entry.importId,
@@ -1803,6 +1805,189 @@ export class HistoryStore {
             if (!started) await persist(previous);
         }
     }
+
+    // A publication receipt links two immutable IDs without rewriting either
+    // graph. Follow the selected branch, never an unrelated fetched tip.
+    async svnBase(layerId, head = this.getLayerRefs(layerId)?.head) {
+        const layer = this.refs.layers[layerId];
+        const receipts = [layer?.svnPublished, ...(layer?.svnReceipts || [])];
+        const seen = new Set();
+        while (head && !seen.has(head)) {
+            seen.add(head);
+            const receipt = receipts.find(item => item?.local === head);
+            if (receipt) return { ...receipt, base: head };
+            const commit = await this.readCommit(head);
+            if (!commit) throw new Error('The local history is incomplete.');
+            if (commit.source?.type === 'svn') return { ...commit.source, base: head };
+            if (commit.parents?.[1]) {
+                const incoming = await this.readCommit(commit.parents[1]);
+                if (incoming?.source?.type === 'svn') return { ...incoming.source, base: incoming.hash };
+            }
+            head = commit.parents?.[0];
+        }
+        return null;
+    }
+
+    async svnMergeBase(layerId, ours, incoming) {
+        const accepted = await this.svnBase(layerId, ours);
+        if (!accepted) return null;
+        const seen = new Set();
+        while (incoming && !seen.has(incoming)) {
+            seen.add(incoming);
+            if (incoming === (accepted.remote || accepted.base)) return incoming;
+            const commit = await this.readCommit(incoming);
+            const source = commit?.source;
+            if (source?.type !== 'svn' || source.uuid !== accepted.uuid) return null;
+            if (accepted.snapshot && source.revision === accepted.revision && source.path === accepted.path
+                && commit.tree === (await this.readCommit(accepted.base))?.tree) return incoming;
+            incoming = commit.parents?.[0];
+        }
+        return null;
+    }
+
+    async svnStatus(layerId) {
+        const head = this.getLayerRefs(layerId)?.head;
+        const accepted = await this.svnBase(layerId, head);
+        if (!accepted) throw new Error('Open an SVN project first.');
+        const { uuid, path, revision, base } = accepted;
+        const tag = this.refs.extra?.svnPaths?.some(item =>
+            item.uuid === uuid && item.path === path && item.role === 'tag');
+        const pending = this.listIncoming().filter(item => item.svn?.uuid === uuid && item.svn.path === path);
+        return { head, uuid, path, revision, tag, unpublished: base !== head, pending: pending.length };
+    }
+
+    async publishSvn(layerId, url, message, { current, desktop = globalThis.gridDesktop, signal, choose } = {}) {
+        const tip = this.getLayerRefs(layerId)?.head;
+        let accepted;
+        const assertCurrent = () => {
+            if (accepted && this.refs.extra?.svnPaths?.some(item =>
+                item.uuid === accepted.uuid && item.path === accepted.path && item.role === 'tag')) {
+                throw new Error('This SVN path is configured as a read-only tag.');
+            }
+            if (!tip || !this.writable || signal?.aborted || !current?.() || this.getLayerRefs(layerId)?.head !== tip) {
+                throw new Error('The version or publish permission changed. Review the change again.');
+            }
+        };
+        assertCurrent();
+        accepted = await this.svnBase(layerId, tip);
+        assertCurrent();
+        if (!accepted) throw new Error('Open an SVN project before publishing.');
+        if (accepted.base === tip) throw new Error('Record a new Grid version before publishing.');
+        // Walk the selected line only. A reviewed merge may accept its second
+        // parent as the SVN base. Never enumerate the other branch's commits.
+        const queue = [];
+        for (let id = tip; id !== accepted.base;) {
+            const commit = id && await this.readCommit(id);
+            if (!commit || queue.length >= 512) throw new Error('Incomplete or oversized SVN publication queue.');
+            queue.push({ id, message: commit.message });
+            id = commit.parents.includes(accepted.base) ? accepted.base : commit.parents[0];
+        }
+        queue.reverse();
+        const mode = queue.length > 1 && choose ? await choose(queue) : 'next';
+        if (!mode) return null;
+        assertCurrent();
+        const commits = queue.slice(0, mode === 'group' ? queue.length : 1).map(item => item.id);
+        const head = commits.at(-1);
+        const local = await this.materialize(head);
+        const before = await this.materialize(accepted.base);
+        if (!before || !local) throw new Error('Incomplete SVN publication history.');
+        const assets = [];
+        for (const hash of collectAssetHashes(local.snapshot)) {
+            const blob = await this._storage()?.loadBlob?.(hash);
+            if (!blob) throw new Error('A referenced attachment is unavailable. Download it before publishing.');
+            assets.push({ hash, bytes: new Uint8Array(await blob.arrayBuffer()) });
+        }
+        const project = value => ({ ...value.snapshot, layerInfo: value.layerInfo });
+        const { uuid, path, revision } = accepted;
+        assertCurrent();
+        const prepared = await desktop.prepareSvnPublish({ url, message, head, commits, uuid, path, revision,
+            kind: this.kind, before: project(before), after: project(local), assets });
+        if (!prepared) return null;
+        try {
+            assertCurrent();
+            const result = await desktop.finishSvnPublish(prepared.token);
+            if (!result) return null;
+            const read = await prepareSvnImport(result.history, this.kind);
+            const source = read.source;
+            if (source.uuid !== uuid || source.path !== path || source.revision !== result.revision) {
+                throw new Error('SVN publication needs reconciliation.');
+            }
+            const receipt = { uuid, path, revision: result.revision, operation: result.operation,
+                local: head, commits, remaining: queue.length - commits.length, remote: read.head };
+            await this._queueRefMutation(async () => {
+                assertCurrent();
+                await this._mutateRefs(layerId, entry => ({ ...entry, svnPublished: receipt,
+                    svnReceipts: [entry.svnPublished, ...(entry.svnReceipts || [])].filter(Boolean).slice(0, 127)
+                }));
+            });
+            return receipt;
+        } finally {
+            await desktop.cancelSvnPublish(prepared.token).catch(() => {});
+        }
+    }
+
+
+    // Source cursors describe the last approved read. Only ordinary incoming
+    // refs and installed histories keep content alive, never a stale cursor.
+    async importSvn(input, options = {}) {
+        const { signal, review } = options;
+        const read = await prepareSvnImport(input, this.kind, options);
+        signal?.throwIfAborted();
+        const { source, commits, head, label, missingAssets } = read;
+        if (review && !await review({ source, versions: commits.length, objects: read.objectNames,
+            missingAssets: missingAssets.length, externals: read.externals })) return null;
+        return this._queueRefMutation(async () => {
+            signal?.throwIfAborted();
+            const old = this.refs.extra;
+            const sources = old.svnSources ?? [];
+            if (!Array.isArray(sources)) throw new Error('Cannot read the SVN source index');
+            const same = item => item.uuid === source.uuid && item.path === source.path && item.snapshot === source.snapshot;
+            const last = sources.find(same);
+            if (last && last.peg > source.peg) throw new Error('An SVN read has already advanced past this revision.');
+            // Losing visibility into old revisions must not silently
+            // manufacture a divergent history on the next pull. A path
+            // created again after deletion starts a separate lineage.
+            if (last && !source.snapshot && !commits.includes(last.head)
+                && input.versions[0].revision <= last.revision) {
+                throw new Error('SVN history changed at a previously read revision. Check access before retrying.');
+            }
+            const pending = this.refs.incoming.find(entry => entry.svn && entry.head === head);
+            const published = Object.values(this.refs.layers).some(entry =>
+                [entry.svnPublished, ...(entry.svnReceipts || [])].some(item =>
+                    item?.remote === head && this._retain.has(item.local)));
+            const unchanged = !pending && (published || (this._retain.has(head) && last?.head === head));
+            if (!pending && !unchanged && this.refs.incoming.length >= INCOMING_LIMIT) {
+                throw new Error('Review or discard pending history before importing more.');
+            }
+            const importId = pending?.importId || newHistoryId();
+            for (const [hash, text] of read.objects) {
+                signal?.throwIfAborted();
+                await this._storeEncoded({ hash, text, value: JSON.parse(text) });
+            }
+            for (const [hash, data] of read.assets) {
+                signal?.throwIfAborted();
+                if (!await this._storeAssetBytes({ hash, data })) missingAssets.push(hash);
+            }
+            signal?.throwIfAborted();
+            const paths = old.svnPaths || [];
+            const svnPaths = ['branch', 'tag'].includes(input.role)
+                ? [{ uuid: source.uuid, path: source.path, role: input.role },
+                    ...paths.filter(item => item.uuid !== source.uuid || item.path !== source.path)]
+                : paths;
+            this.refs.extra = { ...old, svnPaths, svnSources: [{ ...source, head }, ...sources.filter(item => !same(item))].slice(0, 128) };
+            try {
+                if (pending || unchanged) await this._persistRefs();
+                else await this._recordIncomingNow([{ head, importId, branch: DEFAULT_BRANCH, label,
+                    svn: source, importedAt: Date.now(), commits }]);
+            } catch (error) {
+                this.refs.extra = old;
+                throw error;
+            }
+            return { source, commits, head, label, importId, missingAssets, unsigned: commits.length, unchanged,
+                branches: [{ branch: DEFAULT_BRANCH, hash: head }] };
+        });
+    }
+
 
     /**
      * Read a zipped Git repository and list its branches for review.

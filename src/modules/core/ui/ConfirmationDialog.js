@@ -5,9 +5,10 @@ export class ConfirmationDialog {
     /**
      * Resolves to true or false, or with `choices` to the ids that were ticked.
      * `pickOne` makes them alternatives, so exactly one id comes back.
+     * With textLabel instead of choices, acceptance returns trimmed text.
      */
     open({ title = 'Are you sure?', message = '', blocks = null, choices = null,
-        choicesLabel = 'Allow these permissions', pickOne = false, confirmLabel = 'Confirm', cancelLabel = 'Cancel', signal } = {}) {
+        textLabel = null, choicesLabel = 'Allow these permissions', pickOne = false, confirmLabel = 'Confirm', cancelLabel = 'Cancel', signal } = {}) {
         this.destroy();
         if (signal?.aborted || !this.windowManager) return Promise.resolve(false);
         if (choices !== null && (!Array.isArray(choices) || choices.length < 1 || choices.length > 32 ||
@@ -42,6 +43,18 @@ export class ConfirmationDialog {
                     : 'margin:0;white-space:pre-wrap;';
                 block.append(text);
                 body.append(block);
+            }
+            const textInput = textLabel && !choices ? document.createElement('input') : null;
+            if (textInput) {
+                const label = document.createElement('label');
+                label.textContent = textLabel;
+                textInput.type = 'text';
+                textInput.autocomplete = 'off';
+                textInput.spellcheck = false;
+                textInput.maxLength = 2048;
+                textInput.style.cssText = 'box-sizing:border-box;width:100%;padding:8px;margin:6px 0 12px;';
+                label.append(textInput);
+                body.append(label);
             }
             const choiceInputs = [];
             if (choices) {
@@ -93,7 +106,7 @@ export class ConfirmationDialog {
             const abort = () => finish(false);
             this.close = abort;
             cancel.addEventListener('click', abort);
-            accept.addEventListener('click', () => finish(choices
+            accept.addEventListener('click', () => finish(textInput ? textInput.value.trim() : choices
                 ? choiceInputs.filter(input => input.checked).map(input => input.value) : true));
             signal?.addEventListener('abort', abort, { once: true });
             const actions = document.createElement('div');
@@ -122,7 +135,7 @@ export class ConfirmationDialog {
                 });
                 win.el.addEventListener('keyup', (event) => event.stopPropagation());
                 win.activate();
-                (choiceInputs.find(input => pickOne && input.checked) || choiceInputs[0] || cancel).focus();
+                (textInput || choiceInputs.find(input => pickOne && input.checked) || choiceInputs[0] || cancel).focus();
             } catch {
                 finish(false);
             }

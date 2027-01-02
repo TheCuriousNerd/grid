@@ -1349,3 +1349,71 @@ test('edits wait for Prefab adoption to commit or finish rolling back', async ()
         assert.equal(restored.manager.get(id)?.name, fail ? undefined : 'Later');
     }
 });
+
+test('SVN Prefab pulls preserve linked IDs, local authority and unsigned ancestry across reload', async t => {
+    const { ObjectTemplatePane } = await import('../src/modules/core/inventory/ObjectTemplatePane.js');
+    const { harness, manager, history } = await createManager();
+    const file = (name, value) => ({ name, bytes: new TextEncoder().encode(JSON.stringify(value)) });
+    const version = (revision, name) => ({
+        revision, date: '2026-01-01T00:00:00Z', path: '/lamp', copies: [], properties: [],
+        message: name, author: 'SVN account',
+        files: [
+            file('grid.json', { format: 'grid-history', version: 1, kind: 'prefab' }),
+            file('prefab.json', { components: [] }),
+            file('objects/one.json', prefabHistoryRecord(definitionWithNodes([node('root', { name })],
+                { revision, authorPublicKey: OTHER_KEY })))
+        ]
+    });
+    const input = { uuid: 'ee799ce7-f4e0-4882-b25a-66a207f25684', path: '/lamp', peg: 1,
+        snapshot: false, versions: [version(1, 'Initial')] };
+    const desktop = globalThis.gridDesktop;
+    t.after(() => {
+        if (desktop === undefined) delete globalThis.gridDesktop;
+        else globalThis.gridDesktop = desktop;
+    });
+    const notices = [];
+    const live = installWorld(harness);
+    const approvals = [];
+    let approve = false;
+    harness.modules.set('core.ui', { api: {
+        ...harness.modules.get('core.ui').api,
+        showNotification: message => notices.push(message),
+        confirm: async options => {
+            if (options.pickOne) return ['remote'];
+            if (options.textLabel) return 'https://example.org/lamp';
+            if (options.title.includes('for review')) return true;
+            approvals.push(options);
+            return approve;
+        }
+    } });
+    globalThis.gridDesktop = { readSvnHistory: async () => input };
+    const pane = new ObjectTemplatePane(harness.grid, manager);
+    await pane._importBackup('svn');
+    assert.equal(manager.templates.length, 0);
+    assert.equal(history.listIncoming().length, 0);
+    approve = true;
+    await pane._importBackup('svn');
+    const id = 'prefab-1';
+    assert.equal(manager.get(id)?.authorPublicKey, OWNER_KEY, notices.join(' '));
+    const first = history.getRefs(id).head;
+    assert.equal((await history.readCommit(first)).authorPublicKey, null);
+    const instance = await manager.instantiateLinked(id, { x: 0, y: 0, z: 0 });
+    assert.ok(live.has(instance.id));
+    input.peg = 2;
+    input.versions.push(version(2, 'Updated'));
+    await pane._importBackup('svn');
+    assert.equal(manager.get(id).nodes[0].data.name, 'Updated', notices.join(' '));
+    assert.equal(live.get(instance.id).data.name, 'Updated');
+    const head = history.getRefs(id).head;
+    const commit = await history.readCommit(head);
+    assert.equal(commit.parents[0], first);
+    assert.equal((await history.readCommit(commit.parents[1])).source.revision, 2);
+    await pane._importBackup('svn');
+    assert.equal(history.getRefs(id).head, head);
+    const restored = await createManager(harness);
+    assert.equal(restored.manager.get(id).nodes[0].data.name, 'Updated');
+    assert.equal(restored.history.getRefs(id).head, head);
+    assert.equal(restored.history.listIncoming().length, 0);
+    assert.equal(approvals.length, 3);
+    assert.match(approvals.at(-1).message, /changed · Updated/);
+});

@@ -51,6 +51,7 @@ export function describeBackup(summary, size) {
     if (summary.tags || summary.notes || summary.remotes) {
         visible.push(`${summary.tags} Git tags, ${summary.notes} notes refs and ${summary.remotes} remote-tracking refs, including their separate history`);
     }
+    if (summary.svn) visible.push('SVN repository IDs, paths, copy history, properties and unverified author names');
     if (summary.assisted) visible.push('which versions were marked as agent-assisted');
     if (summary.externalDependencies || summary.coordinated) visible.push('identifiers of linked versions');
     if (summary.deletedObjects) visible.push(plural(summary.deletedObjects, 'object') + ' you have since deleted');
@@ -297,8 +298,62 @@ async function withProgress(signal, label, work) {
     }
 }
 
+async function importSvn(grid, signal, importFile) {
+    const confirm = options => grid.modules.get('core.ui')?.api?.confirm?.({ signal, ...options });
+    const selected = await confirm({
+        title: 'Open Subversion project',
+        message: 'Choose the folder containing grid.json. Reading a working copy stays offline. To pull updates, read the same repository URL again.',
+        choicesLabel: 'Source', pickOne: true, confirmLabel: 'Continue',
+        choices: [
+            { id: 'local', label: 'Clean working copy · one snapshot', checked: true },
+            { id: 'remote', label: 'HTTPS project or branch · read visible history', checked: false },
+            { id: 'tag', label: 'HTTPS tag · keep this path read-only', checked: false }
+        ]
+    });
+    if (!Array.isArray(selected) || signal?.aborted) return null;
+    const remote = ['remote', 'tag'].includes(selected[0]);
+    const url = remote ? await confirm({
+        title: 'Read SVN history', textLabel: 'HTTPS project URL', confirmLabel: 'Review connection',
+        message: 'Leave credentials out of the URL. Sign in first with your system SVN client if needed.'
+    }) : null;
+    if ((remote && !url) || signal?.aborted) return null;
+    return withProgress(signal, 'Reading Subversion project', async (task, hide) => {
+        const id = crypto.randomUUID();
+        const desktop = globalThis.gridDesktop;
+        const cancel = () => desktop.cancelSvnHistory(id).catch(() => {});
+        task.signal?.addEventListener('abort', cancel, { once: true });
+        try {
+            const svn = await desktop.readSvnHistory(id, url);
+            if (!svn || task.signal?.aborted) return null;
+            if (remote) svn.role = selected[0] === 'tag' ? 'tag' : 'branch';
+            return await importFile(null, {
+                ...task, svn,
+                review: async ({ source, versions, objects, missingAssets, externals }) => {
+                    hide?.();
+                    return await confirm({
+                        title: 'Import SVN versions for review?',
+                        message: [
+                            source.path + ' · last changed r' + source.revision + ' · examined through r' + source.peg,
+                            plural(versions, 'version') + ' · ' + plural(objects.length, 'object') + ' in the latest version',
+                            objects.slice(0, 5).join(', ') + (objects.length > 5 ? '…' : ''),
+                            missingAssets ? plural(missingAssets, 'attachment') + ' missing or unverified' : '',
+                            externals ? 'External checkouts are excluded.' : '',
+                            'SVN author names are unverified. Only visible content is included. Review missing objects before applying changes.'
+                        ].filter(Boolean).join('\n'),
+                        confirmLabel: 'Import for review', signal: task.signal
+                    }) === true;
+                }
+            });
+        } finally {
+            task.signal?.removeEventListener('abort', cancel);
+        }
+    });
+}
+
+
 export async function importHistoryBackup(grid, signal, desktop, importFile) {
     if (signal?.aborted) return null;
+    if (desktop === 'svn') return importSvn(grid, signal, importFile);
     const native = desktop ? await globalThis.gridDesktop?.importHistoryRepository?.() : null;
     if (signal?.aborted || (desktop && !native)) return null;
     const file = native ? new Blob([native.bytes], { type: 'application/zip' }) : await pickFile(signal);
@@ -341,7 +396,9 @@ export async function importHistoryBackup(grid, signal, desktop, importFile) {
 
 /** One line on what arrived, for a notice. */
 export function describeImport(result) {
+    if (result.unchanged) return 'SVN is up to date through r' + result.source.peg;
     const parts = [`Imported ${plural(result.commits.length, 'version')}`];
+    if (result.source) parts.push('SVN r' + result.source.revision);
     if (result.objectFormat) parts.push(result.objectFormat === 'sha256' ? 'SHA-256' : 'SHA-1');
     if (result.bundle?.ambiguous) parts.push('bundle did not uniquely identify the active branch');
     if (result.unsigned) parts.push(`${result.unsigned} without a valid signature`);

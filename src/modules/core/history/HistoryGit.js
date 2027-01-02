@@ -318,6 +318,7 @@ export async function exportHistoryToGit(source, {
     const everObjects = new Set();
     const missingAssets = new Set();
     const external = new Set();
+    let svn = false;
     let assisted = false;
     let coordinated = false;
     let omittedBytes = false;
@@ -444,6 +445,7 @@ export async function exportHistoryToGit(source, {
                 ? `Version ${hash.slice(0, 8)} needs a newer Grid, so it cannot be backed up here`
                 : `Version ${hash.slice(0, 8)} is missing or unreadable`);
         }
+        svn ||= commit.source?.type === 'svn';
         assisted ||= commit.source?.type === 'agent';
         coordinated ||= !!commit.changeSet;
         const { entities, version, ...info } = tree;
@@ -584,6 +586,7 @@ export async function exportHistoryToGit(source, {
             shallowGit: writer.shallow.size > 0,
             ...linkSummary(tipFiles),
             externalDependencies: external.size,
+            svn,
             assisted,
             coordinated,
             allAssetBytesIncluded: !omittedBytes && !missingLfs.length && !(bundle === 'raw' && lfsObjects.size),
