@@ -62,6 +62,15 @@ for (const target of args) {
         }
         const adapter = 'node_modules/lazy-val/';
         const paths = listPackage(target).map(file => file.replaceAll('\\', '/').replace(/^\//, ''));
+        // Electron loads the history importer before opening the first window.
+        // Three's examples are excluded from desktop archives by electron-builder.
+        const history = extractFile(target, 'electron/history-repository.js').toString();
+        assert.doesNotMatch(history, /from ['"]three\/examples\//, 'History imports an excluded Three.js example');
+        const zipPackage = JSON.parse(extractFile(target, 'node_modules/fflate/package.json'));
+        const zipEntry = 'node_modules/fflate/esm/index.mjs';
+        assert.equal(zipPackage.version, inventory['node_modules/fflate'].version);
+        assert.ok(extractFile(target, zipEntry).equals(fs.readFileSync(new URL('../' + zipEntry, import.meta.url))),
+            'Packaged history ZIP dependency differs');
         assert.ok(!paths.some(file => file.includes('node_modules/@adobe/spz/')), 'Prebuilt SPZ in ASAR');
         const nodePdf = /(?:^|\/)node_modules\/(?:@napi-rs\/canvas(?:-[^/]+)?|pdfjs-dist)(?:\/|$)/;
         assert.deepEqual(paths.filter(file => nodePdf.test(file) || /(?:^|\/)skia\.[^/]+\.node$/.test(file)), [],

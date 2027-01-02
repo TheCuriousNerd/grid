@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { zipSync } from 'three/examples/jsm/libs/fflate.module.js';
+import { zipSync } from 'fflate';
 import { lfsPath, lfsPointer } from '../shared/git-lfs.js';
 import { folderRefusal } from './folder-access.js';
 
