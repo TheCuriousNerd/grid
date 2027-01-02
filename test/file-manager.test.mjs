@@ -1488,6 +1488,112 @@ function hashForFile(fileId) {
     return digest.toString(16).padStart(64, '0');
 }
 
+test('a visitor retrieves twelve small component assets without provider rejections', { timeout: 5000 }, async t => {
+    await checkComponentBurst(t, 'host', 12);
+});
+
+test('the thirteenth component waits for the fallback host when the uploader is offline', { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+    await checkComponentBurst(t, 'offline-uploader', 13);
+});
+
+async function checkComponentBurst(t, uploader, count) {
+    const hub = new NetworkHub();
+    const space = { type: 'personal', ownerPublicKey: 'host', layerId: 0 };
+    const store = makeStorage();
+    const refs = Array.from({ length: count }, (_, i) => {
+        const bytes = new Uint8Array(4096).fill(i);
+        const hash = createHash('sha256').update(bytes).digest('hex');
+        store.blobs.set(hash, bytes);
+        return { id: 'component:' + i, hash, owner: 'host', size: bytes.length,
+            shareCapability: { version: 1, signer: 'host', signature: 'test',
+                data: { type: 'grid-file-share-v1', hash, owner: 'host', space } } };
+    });
+    const host = new FileManager(makeGrid({
+        userKey: 'host', network: hub.add('host-peer', 'host'), storage: store,
+        componentReferences: refs, cryptoApi: { verify: async () => true }
+    }));
+    for (const [hash, bytes] of store.blobs) host.blobsByHash.set(hash, new Blob([bytes]));
+    const received = makeStorage();
+    const visitor = new FileManager(makeGrid({
+        userKey: 'visitor', network: hub.add('visitor-peer', 'visitor'), storage: received,
+        context: { type: 'visiting', owner: 'host', targetLayer: 0 }
+    }));
+    t.after(() => { visitor.destroy(); host.destroy(); });
+    host._setupTransferHandlers();
+    visitor._setupTransferHandlers();
+    const complete = Promise.withResolvers();
+    const hashes = new Set();
+    visitor.on('transfer-complete', ({ hash }) => {
+        hashes.add(hash);
+        if (hashes.size === refs.length) complete.resolve();
+    });
+    visitor.on('transfer-failed', ({ error }) => complete.reject(new Error(error)));
+    const finished = Promise.all([complete.promise, ...refs.map(ref => {
+        // The host independently shares the same bytes under its own signed reference.
+        visitor.registerAssetReference(ref.id, uploader === ref.owner ? ref : {
+            ...ref, owner: uploader, shareCapability: null
+        });
+        return visitor.requestTransfer(ref.id, uploader, { automatic: true });
+    })]);
+    if (count > 12) {
+        await Promise.race([hub.flush(), finished]);
+        assert.equal(hashes.size, 12);
+        assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request').length, 12);
+        assert.equal(visitor.autoDownloadQueue.size, 1);
+        t.mock.timers.tick(9999);
+        assert.equal(visitor.autoDownloadQueue.size, 1);
+        t.mock.timers.tick(101);
+    }
+    await finished;
+    await hub.flush();
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request').length, refs.length);
+    for (const { hash } of refs) assert.deepEqual(received.blobs.get(hash), store.blobs.get(hash));
+}
+
+test('component bursts share the two transfer slots and queued references are cancellable', async t => {
+    const requests = [];
+    const manager = new FileManager(makeGrid({
+        network: makeSingleProviderNetwork('host', requests), storage: makeStorage(), userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    const request = (id, key = id) => {
+        manager.registerAssetReference(id, { hash: hashForFile(key), size: 4096, owner: 'host' });
+        return manager.requestTransfer(id, 'host', { automatic: true });
+    };
+    const first = request('first');
+    const second = request('second');
+    const third = request('third');
+    const copy = request('copy', 'third');
+    const retired = request('retired');
+    await Promise.all([first, second]);
+    const fetches = () => requests.filter(r => r.type === 'file-fetch-request');
+    assert.equal(fetches().length, 2);
+    assert.equal(manager._activeTransferCount(), 2);
+    assert.equal(manager.autoDownloadQueue.size, 3);
+    manager.unregisterAssetReference('retired');
+    assert.equal((await retired).ok, false);
+    await manager.cancelTransfer('first');
+    assert.equal((await third).ok, true);
+    assert.equal((await copy).shared, true);
+    assert.equal(fetches().length, 3);
+    assert.equal(manager.autoDownloadQueue.size, 0);
+    assert.equal(manager._activeTransferCount(), 2);
+});
+
+test('a saturated provider window defers only that peer and wakes without another transfer', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+    const { manager, queue, started } = makeAutoDownloadHarness(t, { active: ['a', 'b'] });
+    manager._fetchWindows.set('visitor-key', Array(12).fill(Date.now()));
+    queue('a');
+    queue('b');
+    manager.autoDownloadQueue.get('b').provider = 'another-peer';
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['b']);
+    t.mock.timers.tick(10100);
+    assert.deepEqual(started, ['b', 'a']);
+});
+
 function makeAutoDownloadHarness(t, { active = [], background = [] }) {
     const entities = [...active, ...background].map((id) =>
         makeBackgroundLayerFile(id, { hash: hashForFile(id) }));

@@ -914,6 +914,11 @@ export default {
             }
             if (id === 'core.spaces') this.runtime?.detachSpaces();
         });
+        grid.modules.on('model:local-changed', ({ prefix } = {}) => {
+            if (typeof prefix !== 'string' || !prefix) return;
+            this.runtime?.refreshTypes('model', component =>
+                component.properties?.asset?.name?.startsWith?.(prefix));
+        });
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.network') this.replication?.rebindTransport?.();
             if (id === 'core.assets') this.runtime?.refreshTypes(['model', 'model-animation']);

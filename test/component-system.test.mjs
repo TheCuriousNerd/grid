@@ -1,6 +1,7 @@
 // Copyright © 2025–2026 Alexander Strupinski (TheCuriousNerd) and the Grid Zero contributors.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { HookRegistry } from '../src/core/HookRegistry.js';
 import * as THREE from 'three';
 
 import {
@@ -726,10 +727,11 @@ test('external registration disposers reconcile the live component module after 
     assert.deepEqual(refreshedBehaviors, ['external:reload-behavior']);
 });
 
-test('core components registers space environment types and rebuilds dependency-bound runtimes', async () => {
+async function loadCoreComponents() {
     const listeners = new Map();
     const grid = {
         moduleId: 'core.components',
+        hooks: new HookRegistry(),
         modules: {
             get: () => null,
             emit() {},
@@ -743,6 +745,57 @@ test('core components registers space environment types and rebuilds dependency-
     module.api = { ...CoreComponents.api };
     await module.onLoad(grid, {});
 
+    return { module, grid, listeners };
+}
+
+test('local model leases bypass file resolution and refresh only matching models', async t => {
+    const { module, grid, listeners } = await loadCoreComponents();
+    t.after(() => module.onUnload(grid, {}));
+    const leases = [];
+    const resolved = [];
+    const fileModel = new THREE.Group();
+    const assets = { api: { acquireModelAsset: async () => ({ model: fileModel, release() {} }) } };
+    grid.modules.get = id => id === 'core.assets' ? assets : null;
+    module.runtime.resolveAsset = async (record, asset) => {
+        resolved.push(asset.name);
+        return { blob: new Blob(['model']), referenceId: record.component.id };
+    };
+    grid.hooks.register('model:local', (object, component) => {
+        if (!component.properties.asset.name.startsWith('wall-')) return undefined;
+        const lease = { model: new THREE.Group(), releases: 0, release() { this.releases++; } };
+        leases.push(lease);
+        return lease;
+    });
+    function attach(id, hash) {
+        const component = module.registry.create('model', {
+            asset: { name: id + '.glb', hash, mimeType: 'model/gltf-binary', size: 5 }
+        }, { id, targetKind: 'object' });
+        const object = { id, mesh: new THREE.Group(), data: { components: [component] } };
+        module.runtime.attachObject(object);
+        return object;
+    }
+    const wall = attach('wall-one', 'a'.repeat(64));
+    const chair = attach('chair', 'b'.repeat(64));
+    await waitForAsyncWork();
+    assert.equal(leases.length, 1);
+    assert.equal(wall.mesh.getObjectById(leases[0].model.id), leases[0].model);
+    assert.deepEqual(resolved, ['chair.glb']);
+    assert.equal(chair.mesh.getObjectById(fileModel.id), fileModel);
+    const chairRuntime = module.runtime.getRecord('chair').runtime;
+
+    for (const handler of listeners.get('model:local-changed')) handler({ prefix: 'wall-' });
+    await waitForAsyncWork();
+    assert.equal(leases.length, 2);
+    assert.equal(leases[0].releases, 1);
+    assert.equal(wall.mesh.getObjectById(leases[1].model.id), leases[1].model);
+    assert.equal(module.runtime.getRecord('chair').runtime, chairRuntime);
+    assert.deepEqual(resolved, ['chair.glb']);
+    module.runtime.detachObject(wall.id);
+    assert.deepEqual(leases.map(lease => lease.releases), [1, 1]);
+});
+
+test('core components registers space environment types and rebuilds dependency-bound runtimes', async () => {
+    const { module, grid, listeners } = await loadCoreComponents();
     assert.equal(module.registry.get('space-lighting')?.allowMultiple, false);
     assert.equal(module.registry.get('space-skybox')?.allowMultiple, false);
     assert.equal(module.registry.get('space-grid')?.allowMultiple, false);
@@ -1472,6 +1525,22 @@ test('failed asset resolution unregisters immediately and clears manager bookkee
     assert.equal(activeAfterFailure, 0);
     assert.deepEqual(unregistered, [registered[0]],
         'later teardown must not unregister the failed reference a second time');
+});
+
+test('simultaneous component reads share storage work until a transfer completes', async () => {
+    const runtime = new ComponentRuntimeManager({ modules: { get: () => null } },
+        new ComponentRegistry(), { get: () => null }, { api: {} });
+    const asset = { hash: 'a'.repeat(64), mimeType: 'model/gltf-binary' };
+    let reads = 0;
+    const files = { api: { ensureBlob: async () => ++reads } };
+    const first = runtime._readComponentAsset(files, asset);
+    const duplicate = runtime._readComponentAsset(files, { ...asset });
+    assert.equal(reads, 1);
+    runtime.refreshAssets(asset.hash);
+    const fresh = runtime._readComponentAsset(files, asset);
+    assert.deepEqual(await Promise.all([first, duplicate, fresh]), [1, 1, 2]);
+    assert.equal(runtime.pendingAssetReads.size, 0);
+    runtime.destroy();
 });
 
 test('stale asset resolution cannot reuse a respawned component reference ID', async () => {

@@ -130,6 +130,7 @@ export class ComponentRuntimeManager {
                 : () => null
         );
         this.hosts = new Map();
+        this.pendingAssetReads = new Map();
         this.componentIndex = new Map();
         this.updating = new Set();
         this.activeMessages = new Set();
@@ -2641,6 +2642,19 @@ export class ComponentRuntimeManager {
         throw new Error(`Unsupported creator query '${name || 'unknown'}'`);
     }
 
+    // A wall repeated hundreds of times should issue one concurrent storage
+    // lookup. Never cache a miss or a file-backed Blob beyond the live read.
+    _readComponentAsset(files, asset) {
+        const { hash, mimeType } = asset;
+        const current = this.pendingAssetReads.get(hash);
+        if (current && current.files === files && current.mimeType === mimeType) return current.read;
+        const read = Promise.resolve(files.api.ensureBlob(null, asset)).finally(() => {
+            if (this.pendingAssetReads.get(hash)?.read === read) this.pendingAssetReads.delete(hash);
+        });
+        this.pendingAssetReads.set(hash, { files, mimeType, read });
+        return read;
+    }
+
     async resolveAsset(record, asset, property = 'asset', { request = true } = {}) {
         if (!isObject(asset) || !/^[a-f0-9]{64}$/i.test(asset.hash || '')) {
             throw new Error('Choose a valid asset');
@@ -2673,12 +2687,12 @@ export class ComponentRuntimeManager {
         record.assetReferenceIds.add(referenceId);
         try {
             files.api.registerAssetReference?.(referenceId, asset);
-            let blob = await files.api.ensureBlob(null, asset);
+            let blob = await this._readComponentAsset(files, asset);
             assertCurrent();
             if (!blob && request && asset.owner && files.api.requestTransfer) {
                 await files.api.requestTransfer(referenceId, asset.owner, { automatic: true });
                 assertCurrent();
-                blob = await files.api.ensureBlob(null, asset);
+                blob = await this._readComponentAsset(files, asset);
                 assertCurrent();
             }
             if (!blob) {
@@ -2716,6 +2730,8 @@ export class ComponentRuntimeManager {
     }
 
     refreshAssets(hash = null) {
+        if (hash) this.pendingAssetReads.delete(hash);
+        else this.pendingAssetReads.clear();
         for (const host of this.hosts.values()) {
             for (const record of [...host.records.values()]) {
                 if (!record.definition || record.component.enabled === false) continue;
@@ -2732,11 +2748,11 @@ export class ComponentRuntimeManager {
         }
     }
 
-    refreshTypes(types) {
+    refreshTypes(types, matches = null) {
         const requested = new Set(Array.isArray(types) ? types : [types]);
         for (const host of this.hosts.values()) {
             for (const record of [...host.records.values()]) {
-                if (!requested.has(record.component.type)) continue;
+                if (!requested.has(record.component.type) || (matches && !matches(record.component))) continue;
                 this._destroyRuntime(record);
                 if (record.component.enabled === false) {
                     record.status = { state: 'disabled', message: '' };
@@ -2847,6 +2863,7 @@ export class ComponentRuntimeManager {
         for (const key of [...this.hosts.keys()]) this._detachHost(key);
         this.componentIndex.clear();
         this.updating.clear();
+        this.pendingAssetReads.clear();
         this.activeMessages.clear();
         this.scheduler?.destroy?.();
         this.scheduler = null;
