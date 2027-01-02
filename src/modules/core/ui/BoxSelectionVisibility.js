@@ -6,7 +6,7 @@ function rendered(material) {
     return material?.visible && material.colorWrite && (!material.transparent || material.opacity > 0);
 }
 
-// Build once on release. Only movement-locked surfaces block selection.
+// Build once on release. Only designated selection surfaces block selection.
 // Use entity meshes, never selection helpers or a model's invisible pick proxy.
 export function boxSelectionVisibility(entities, camera) {
     const roots = new Map(entities.filter(e => e.mesh).map(e => [e.mesh, e]));
@@ -28,7 +28,7 @@ export function boxSelectionVisibility(entities, camera) {
             let owner = mesh;
             while (!roots.has(owner)) owner = owner.parent;
             owners.set(mesh, roots.get(owner));
-            if (roots.get(owner).data?.movementLocked === true) blockers.push(mesh);
+            if (roots.get(owner).data?.selectionSurface === true) blockers.push(mesh);
         });
     }
 
@@ -45,9 +45,9 @@ export function boxSelectionVisibility(entities, camera) {
         hits.length = 0;
         ray.intersectObjects(blockers, false, hits);
         if (allowPivot && hits.length === 0) return true;
-        // Merge only this candidate with blockers. Overlapping unlocked
+        // Merge only this candidate with blockers. Overlapping ordinary
         // parts remain selectable together regardless of their depth.
-        if (entity.data?.movementLocked !== true) ray.intersectObjects(meshes, false, hits);
+        if (entity.data?.selectionSurface !== true) ray.intersectObjects(meshes, false, hits);
         for (const hit of hits) {
             const materials = hit.object.material;
             const material = Array.isArray(materials) ? materials[hit.face?.materialIndex] : materials;

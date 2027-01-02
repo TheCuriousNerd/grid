@@ -750,6 +750,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
             volume: 0.4,
             showBezel: true,
             movementLocked: true,
+            selectionSurface: true,
             childId: 'stable-world-child',
             owner: 'owner'
         },
@@ -837,6 +838,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(entities.has(source.id), false);
     assert.equal(inventory.items[0].autoplay, true);
     assert.equal(inventory.items[0].movementLocked, true);
+    assert.equal(inventory.items[0].selectionSurface, true);
 
     await inventory.setSpawnDefaults(inventory.items[0].cid, [], {
         transform: {
@@ -865,6 +867,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(spawned[0].data.loopAnimation, true);
     assert.equal(spawned[0].data.volume, 0.4);
     assert.equal(spawned[0].data.showBezel, true);
+    assert.equal(spawned[0].data.selectionSurface, true);
     assert.equal(spawned[0].data.movementLocked, true);
     assert.equal(spawned[0].data.visible, false);
     assert.deepEqual(spawned[0].data.mutationAccess, {

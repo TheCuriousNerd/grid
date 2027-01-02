@@ -25,7 +25,7 @@ import {
  *
  * File and folder items use the same child-metadata shape as DirectoryEntity children
  * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
- * autoplay, animationSpeed, volume, showBezel, movementLocked, visible, hash, lastModified,
+ * autoplay, animationSpeed, volume, showBezel, movementLocked, selectionSurface, visible, hash, lastModified,
  * children, origin }), so
  * world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
@@ -695,6 +695,7 @@ export class InventoryManager {
             meta.components = JSON.parse(JSON.stringify(data.components));
         }
         if (data.visible === false) meta.visible = false;
+        if (data.selectionSurface === true) meta.selectionSurface = true;
         if (data.movementLocked === true) meta.movementLocked = true;
         if (data.flatlandPresentation === 'ground') meta.flatlandPresentation = 'ground';
         if (data.flatlandOrder === 1 || data.flatlandOrder === -1) meta.flatlandOrder = data.flatlandOrder;
@@ -1107,6 +1108,7 @@ export class InventoryManager {
                 ...(meta.visible === false ? { visible: false } : {}),
                 ...(meta.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(meta.flatlandOrder === 1 || meta.flatlandOrder === -1 ? { flatlandOrder: meta.flatlandOrder } : {}),
+                ...(meta.selectionSurface === true ? { selectionSurface: true } : {}),
                 ...(meta.movementLocked === true ? { movementLocked: true } : {})
             };
             const entity = await entities.api.spawn('core:module', data, { placement: true });
@@ -1163,6 +1165,7 @@ export class InventoryManager {
                 ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
+                ...(prepared.selectionSurface === true ? { selectionSurface: true } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.mutationAccess != null
                     ? { mutationAccess: JSON.parse(JSON.stringify(prepared.mutationAccess)) }
@@ -1199,6 +1202,7 @@ export class InventoryManager {
                 ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.flatlandPresentation === 'ground' ? { flatlandPresentation: 'ground' } : {}),
                 ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
+                ...(prepared.selectionSurface === true ? { selectionSurface: true } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.displayLabel
                     ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }

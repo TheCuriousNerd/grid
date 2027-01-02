@@ -1897,6 +1897,18 @@ test('open Properties windows refresh movement lock changes from menus, history,
         reason: 'remote-transform'
     });
     assert.equal(lockInput()?.checked, false);
+    const surface = () => win.content.querySelector('.entity-properties-selection-surface-toggle');
+    assert.equal(surface().checked, false);
+    surface().checked = true;
+    surface().dispatch('change');
+    assert.equal(object.data.selectionSurface, true);
+    assert.equal(lockInput().checked, false);
+    await interactions.history.undo();
+    assert.equal(surface().checked, false);
+    assert.equal(Object.hasOwn(object.data, 'selectionSurface'), false);
+    await interactions.history.redo();
+    assert.equal(surface().checked, true);
+    assert.equal(object.data.movementLocked, false);
     interactions.destroy();
 });
 
@@ -2298,7 +2310,7 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
         win.content.children
             .map((candidate) => candidate.children[1]?.children[0]?.textContent)
             .filter(Boolean),
-        ['Visible', 'Lock movement', 'Spinner', 'Rotate X', 'Rotate Y', 'Rotate Z', 'Bobbing'],
+        ['Visible', 'Lock movement', 'Selection surface', 'Spinner', 'Rotate X', 'Rotate Y', 'Rotate Z', 'Bobbing'],
         'only toggles exposed by every selected object are shown'
     );
 
@@ -6335,12 +6347,8 @@ test('shift box selection toggles selected objects while adding unselected objec
     assert.equal(interactions.boxState.el.style.border, '1px dashed #123456');
     assert.equal(interactions.boxState.el.style.background, 'rgba(18,52,86,0.12)');
     interactions._onBoxMouseUp({ button: 0, shiftKey: false });
-    assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
-        'the marquee ignores movement-locked objects inside its bounds');
-
-    const lockedHelper = new THREE.BoxHelper(locked.mesh, 0x44aaff);
-    scene.add(lockedHelper);
-    interactions.selection.set(locked.id, { entity: locked, helper: lockedHelper });
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'locked', 'right'],
+        'movement lock only prevents pickup');
     interactions._selectInRect(
         screenX(locked) - 2, 0, screenX(locked) + 2, 100, { toggle: true });
     assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
@@ -6351,7 +6359,7 @@ test('shift box selection toggles selected objects while adding unselected objec
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
-test('a locked wall starts a marquee but shields hidden objects, including during Shift toggles', async t => {
+test('a designated wall starts a marquee but shields hidden objects, including during Shift toggles', async t => {
     const harness = createHarness(t);
     window.innerWidth = window.innerHeight = 100;
     const camera = new THREE.PerspectiveCamera(90, 1, 0.1, 100);
@@ -6367,7 +6375,7 @@ test('a locked wall starts a marquee but shields hidden objects, including durin
         return entity;
     };
     const wall = add('wall', 0, -5, 4);
-    wall.data.movementLocked = true;
+    wall.data.selectionSurface = true;
     add('inside', -0.8, -3);
     add('behind', 0, -10);
     add('peeking', 3.9, -10, 2);
@@ -6394,11 +6402,11 @@ test('a locked wall starts a marquee but shields hidden objects, including durin
     assert.deepEqual([...wi.selection.keys()], ['behind']);
     wi._clearSelection();
 
-    wall.data.movementLocked = false;
+    wall.data.selectionSurface = false;
     wi._selectInRect(0, 0, 100, 100);
     assert.ok(wi.selection.has('wall'));
-    assert.ok(wi.selection.has('behind'), 'unlocked surfaces allow selection through them');
-    wall.data.movementLocked = true;
+    assert.ok(wi.selection.has('behind'), 'ordinary surfaces allow selection through them');
+    wall.data.selectionSurface = true;
 
     wall.mesh.layers.set(1);
     wi._selectInRect(0, 0, 100, 100);
@@ -6414,7 +6422,7 @@ test('a locked wall starts a marquee but shields hidden objects, including durin
     await new Promise(resolve => setTimeout(resolve, 0));
 });
 
-test('overlapping attached parts select together until the front part is locked', t => {
+test('overlapping attached parts select together unless the front part is a selection surface', t => {
     const { parent, child, harness } = makeAttachedPair(t, 'back-part');
     const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
     camera.position.z = 6;
@@ -6435,10 +6443,12 @@ test('overlapping attached parts select together until the front part is locked'
     assert.deepEqual(select(), [parent.id, child.id]);
     assert.equal(child.mesh.position.z, -2);
     parent.data.movementLocked = true;
-    assert.deepEqual(select(), [], 'the locked parent shields its attached child');
+    assert.deepEqual(select(), [parent.id, child.id], 'movement lock has no effect on selection');
+    parent.data.selectionSurface = true;
+    assert.deepEqual(select(), [], 'the designated parent shields its attached child');
     parent.rotation.y = Math.PI;
     parent.mesh.rotation.copy(parent.rotation);
-    assert.deepEqual(select(), [child.id], 'the same child is selectable in front of the locked parent');
+    assert.deepEqual(select(), [child.id], 'the same child is selectable in front of the designated parent');
     assert.deepEqual(child.data.components, before);
     wi._clearSelection();
     for (const { mesh } of [parent, child]) {

@@ -887,7 +887,7 @@ test('click selection preserves click actions and supports single and group drag
     });
     const press = h.event({ target: h.canvas, isTrusted: true });
     const release = async event => {
-        wi._onBoxMouseUp(event); // capture phase, including stationary locked-surface clicks
+        wi._onBoxMouseUp(event); // capture phase, including stationary selection-surface clicks
         scene.onWindowMouseUp(event);
         await wi._onDragMouseUp(event);
         scene.onCanvasClick(event);
@@ -933,16 +933,17 @@ test('click selection preserves click actions and supports single and group drag
     await release(press);
     assert.deepEqual([...wi.selection.keys()], ['one']);
 
-    entities[0].data.movementLocked = true;
+    entities[0].data.selectionSurface = true;
     wi._clearSelection();
     scene.onCanvasMouseDown(press);
-    assert.ok(wi.boxState, 'a locked object arms the marquee');
+    assert.ok(wi.boxState, 'a selection surface arms the marquee');
     await release(press);
-    assert.deepEqual([...wi.selection.keys()], ['one'], 'a stationary click still selects the locked object');
+    assert.deepEqual([...wi.selection.keys()], ['one'], 'a stationary click still selects the surface');
     scene.onCanvasMouseDown({ ...press, shiftKey: true });
     await release({ ...press, shiftKey: true });
     assert.equal(wi.selection.size, 0, 'Shift-click still deselects it');
 
+    entities[0].data.selectionSurface = false;
     let mediaToggles = 0, mediaActions = 0;
     entities[0].type = 'core:file';
     entities[0].isMediaFile = () => true;

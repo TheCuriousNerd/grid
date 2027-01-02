@@ -89,7 +89,7 @@ function sameTransform(entity, applied) {
  *   rotateX, rotateZ, rotationSpeed, bob,
  *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, playbackRate,
  *   presentationEpoch, volume, showBezel,
- *   movementLocked, visible, color, opacity, hash, lastModified, children }.
+ *   movementLocked, selectionSurface, visible, color, opacity, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -496,6 +496,7 @@ export class DirectoryEntity extends Entity {
                 ...(child.flatlandOrder === 1 || child.flatlandOrder === -1 ? { flatlandOrder:child.flatlandOrder } : {}),
                 ...this._childBooleanProperties(child, [
                     'visible',
+                    'selectionSurface',
                     'movementLocked',
                     'animate',
                     // `rotate` is the Y axis; X and Z are separate flags.
