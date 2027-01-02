@@ -181,6 +181,29 @@ test('drawings that do not meet, older saves, and other objects keep the anchor 
         'an empty outline around a drawing does not lift it over furniture');
 });
 
+test('only drawings whose ink or fill really meets are lifted', async () => {
+    const lifted = async (older, newer) => {
+        const [first, second] = [await stroke('older', ...older), await stroke('newer', ...newer)];
+        return stacking([first, second]).at(-1) === 'newer';
+    };
+    const filled = { strokeFill: '#ffcc00' };
+    const slope = [[0, 10], [10, 0]];
+    assert.equal(await lifted([slope, 1], [[[0, 9], [9, 0]], 2]), false, 'parallel diagonals overlap only in their boxes');
+    assert.equal(await lifted([slope, 1], [[[0, 9.97], [9.97, 0]], 2]), true, 'pen widths that touch do meet');
+    assert.equal(await lifted([slope, 1], [[[3, 3], [8, 8]], 2]), true, 'crossing ink');
+    const triangle = [[0, 10], [10, 0], [0, 0], [0, 10]];
+    assert.equal(await lifted([triangle, 1, filled], [[[8, 8], [9, 9]], 2]), false, 'beside a slanted fill');
+    assert.equal(await lifted([triangle, 1, filled], [[[2, 2], [3, 3]], 2]), true, 'wholly inside a fill');
+    assert.equal(await lifted([[[5, 8], [6, 8]], 1], [box(0, 0, 10, 10), 2, filled]), true, 'a fill drawn around older ink');
+    const ring = { strokeRegion: true, strokeBreaks: [4] };
+    const frame = [[0, 10], [10, 10], [10, 0], [0, 0], [3, 7], [7, 7], [7, 3], [3, 3]];
+    assert.equal(await lifted([frame, 1, ring], [[[4, 5], [6, 5]], 2]), false, 'inside the hole of a composite fill');
+    assert.equal(await lifted([frame, 1, ring], [[[1, 5], [2, 5]], 2]), true, 'on its painted part');
+    const inner = [[4, 9.98], [9.98, 9.98], [9.98, 0.02], [0.02, 0.02], [0.02, 9.98]];
+    assert.equal(await lifted([box(0, 10, 10, 0), 1], [inner.map(([x, z]) => [x, z]), 2, { strokeRegion: true }]), false,
+        'a bucket fill that only shares an edge with its outline');
+});
+
 test('stacking follows a drawing that is moved or filled after it was measured', async () => {
     const depth = new FlatlandDepthManager();
     const card = await stroke('card', box(0, 5, 10, 15), 1);

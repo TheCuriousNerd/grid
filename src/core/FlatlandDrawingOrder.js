@@ -54,7 +54,7 @@ export class FlatlandDrawingOrder {
             const { geometry, matrixWorld } = record.entity.mesh;
             if (!geometry.boundingBox) geometry.computeBoundingBox();
             return { ...record, own: record.z, rank: strokeOrder(record.entity.data.strokeOrder),
-                box: geometry.boundingBox.clone().applyMatrix4(matrixWorld), ink: null };
+                box: geometry.boundingBox.clone().applyMatrix4(matrixWorld), shape: null };
         }).sort((a, b) => a.rank - b.rank);
         for (let i = 1; i < items.length; i++) {
             const item = items[i];
@@ -62,7 +62,7 @@ export class FlatlandDrawingOrder {
                 const older = items[j];
                 if (older.rank === item.rank || older.z <= item.z || older.order !== item.order
                     || !this._overlaps(older.box, item.box)
-                    || !this._meets(older, item.box) || !this._meets(item, older.box)) continue;
+                    || !this._meet(older, item)) continue;
                 item.z = older.z;
             }
             if (item.z !== item.own) lifted.set(item.id, item.z);
@@ -74,21 +74,73 @@ export class FlatlandDrawingOrder {
         return a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.z <= b.max.z && a.max.z >= b.min.z;
     }
 
-    // An empty outline does not meet something that only sits inside it.
-    _meets(item, box) {
-        if (isFilled(item.entity)) return true;
-        item.ink ??= this._segments(item.entity);
-        return item.ink.some(segment => this._overlaps(segment, box));
+    // Boxes only rule pairs out; the drawn shapes decide. An empty outline does
+    // not meet something that sits inside it, and parallel ink never meets.
+    _meet(a, b) {
+        a.shape ??= drawnShape(a.entity);
+        b.shape ??= drawnShape(b.entity);
+        const reach = a.shape.radius + b.shape.radius - TOUCH_SLACK;
+        const near = b.shape.segments.filter(segment => this._overlaps(segment.box, a.box));
+        return a.shape.segments.some(segment => this._overlaps(segment.box, b.box)
+                && near.some(other => this._overlaps(segment.box, other.box)
+                    && segmentDistance(segment, other) < reach))
+            || b.shape.starts.some(point => contains(a.shape.rings, point))
+            || a.shape.starts.some(point => contains(b.shape.rings, point));
     }
+}
 
-    _segments({ data, mesh }) {
-        const points = data.strokePoints.map(point => new THREE.Vector3(...point).applyMatrix4(mesh.matrixWorld));
-        const breaks = new Set(data.strokeBreaks || []);
-        const radius = (data.strokeWidth || 0.04) * mesh.matrixWorld.getMaxScaleOnAxis() / 2;
-        return points.map((point, index) => {
-            const box = new THREE.Box3().setFromPoints(
-                index && !breaks.has(index) ? [points[index - 1], point] : [point]);
-            return box.expandByScalar(radius);
-        });
+// A bucket fill ends where its surrounding ink begins. Sharing that edge is
+// not an overlap, so ignore contact within coordinate rounding.
+const TOUCH_SLACK = 0.001;
+
+/** A drawing's ink and filled outline in world X/Z. */
+function drawnShape(entity) {
+    const { data, mesh } = entity;
+    const region = data.strokeRegion === true;
+    // A region's points are its edge; it has no pen line of its own.
+    const radius = region ? 0 : (data.strokeWidth || 0.04) * mesh.matrixWorld.getMaxScaleOnAxis() / 2;
+    const breaks = new Set(data.strokeBreaks || []);
+    const paths = [];
+    data.strokePoints.forEach((point, index) => {
+        if (!index || breaks.has(index)) paths.push([]);
+        const { x, z } = new THREE.Vector3(...point).applyMatrix4(mesh.matrixWorld);
+        paths.at(-1).push({ x, z });
+    });
+    const segments = paths.flatMap(path => {
+        const pairs = path.slice(1).map((end, index) => [path[index], end]);
+        if (region) pairs.push([path.at(-1), path[0]]);
+        return pairs.length ? pairs : [[path[0], path[0]]];
+    }).map(([from, to]) => ({ from, to, box: {
+        min: { x: Math.min(from.x, to.x) - radius, z: Math.min(from.z, to.z) - radius },
+        max: { x: Math.max(from.x, to.x) + radius, z: Math.max(from.z, to.z) + radius }
+    } }));
+    return { radius, segments, starts: paths.map(path => path[0]), rings: isFilled(entity) ? paths : [] };
+}
+
+/** Even-odd test, so the holes of a composite fill stay empty. */
+function contains(rings, { x, z }) {
+    let inside = false;
+    for (const ring of rings) {
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            const a = ring[i], b = ring[j];
+            if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) inside = !inside;
+        }
     }
+    return inside;
+}
+
+const side = (a, b, p) => (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x);
+
+function pointDistance(p, { from, to }) {
+    const dx = to.x - from.x, dz = to.z - from.z;
+    const length = dx * dx + dz * dz;
+    const t = length ? Math.min(1, Math.max(0, ((p.x - from.x) * dx + (p.z - from.z) * dz) / length)) : 0;
+    return Math.hypot(p.x - from.x - t * dx, p.z - from.z - t * dz);
+}
+
+function segmentDistance(a, b) {
+    if (side(a.from, a.to, b.from) * side(a.from, a.to, b.to) < 0
+        && side(b.from, b.to, a.from) * side(b.from, b.to, a.to) < 0) return 0;
+    return Math.min(pointDistance(a.from, b), pointDistance(a.to, b),
+        pointDistance(b.from, a), pointDistance(b.to, a));
 }
